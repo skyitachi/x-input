@@ -39,6 +39,40 @@ const LOGICAL_H: i32 = 512;
 /// 避免它自己用最近邻放大（HiDPI 下会看到明显的格子）。
 const EMOJI_LOGICAL: f32 = 18.0;
 
+/// 正文字号（逻辑像素），与 `ui/candidate.slint` 里 `Theme.font-size: 14px` 一致。
+/// 只用于估算网格列宽，不参与实际排版。
+const FONT_LOGICAL: f32 = 14.0;
+
+/// 网格统一列宽（逻辑像素）。
+///
+/// Slint 不对外暴露文字测量，这里按字符类别估一个上限：CJK 取 1em、
+/// ASCII 取 0.62em、彩色 emoji 取图片边长。宁可宽一两像素也不能窄——
+/// 窄了 Slint 会把候选省略成「…」。宽度只影响格子大小，不影响别的。
+fn grid_cell_w(cands: &[String], item_pad_x: f32) -> f32 {
+    // 序号是「1 」（font-size - 2 号字），两位数字也放得下
+    const NUM_W: f32 = 12.0;
+    let mut widest: f32 = 0.0;
+    for cand in cands {
+        // 左右内边距 + 序号 + Chip 内 HorizontalLayout 的 3px 间距
+        let mut w = item_pad_x * 2.0 + NUM_W + 3.0;
+        for ch in cand.chars() {
+            if ch == '\u{FE0F}' || ch == '\u{FE0E}' {
+                continue; // 变体选择符零宽
+            }
+            let cp = ch as u32;
+            if crate::emoji_vec::has(cp) || crate::emoji::Glyphs::get().lookup(cp).is_some() {
+                w += EMOJI_LOGICAL;
+            } else if cp < 0x2E80 {
+                w += FONT_LOGICAL * 0.62;
+            } else {
+                w += FONT_LOGICAL;
+            }
+        }
+        widest = widest.max(w);
+    }
+    (widest + 1.0).ceil()
+}
+
 struct SlintPlatform {
     window: Rc<MinimalSoftwareWindow>,
     start: Instant,
@@ -230,6 +264,8 @@ pub struct SlintUi {
     /// 当前形态与列数（render 时按它决定走一维还是二维模型）
     layout: Layout,
     cols: i32,
+    /// 候选左右内边距，估算网格列宽时要用
+    item_pad_x: f32,
 }
 
 impl SlintUi {
@@ -259,6 +295,7 @@ impl SlintUi {
             out_h: 0,
             layout,
             cols,
+            item_pad_x: style.theme.metrics.item_pad_x as f32,
         };
         sl.set_scale(scale);
         Some(sl)
@@ -268,6 +305,7 @@ impl SlintUi {
     pub fn reload(&mut self, style: &Style) {
         self.layout = to_slint_layout(style.layout);
         self.cols = style.cols.max(1) as i32;
+        self.item_pad_x = style.theme.metrics.item_pad_x as f32;
         write_style(&self.ui, style, self.layout, self.cols);
     }
 
@@ -310,6 +348,8 @@ impl SlintUi {
                 self.ui.set_candidates(ModelRc::from(Rc::new(VecModel::from(model))));
             }
             Layout::Grid => {
+                // 列宽统一按本页最长的候选算，单元格等宽，列才会竖着对齐。
+                self.ui.set_grid_cell_w(grid_cell_w(cands, self.item_pad_x));
                 // 网格：按 cols 切成行，交给 .slint 里的嵌套 for 遍历。
                 // Slint 的 [[[Seg]]] 对应 Rust 的 ModelRc<ModelRc<ModelRc<Seg>>>：
                 // 最外层是「行」，中间是「一条候选」，最内层是「一条候选里的段」。

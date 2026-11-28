@@ -87,16 +87,22 @@ component Chip inherits Rectangle {
     in property <bool> selected: false;
     // 横排/竖排用「1.」带点序号，网格用「1 」空格序号（对齐 fcitx5）
     in property <bool> with-dot: true;
+    // 网格用：统一列宽。横排/竖排留 0，宽度仍由内容撑开。
+    in property <length> cell-w: 0px;
+    in property <bool> fixed-w: false;
 
     height: Theme.row-height;
     border-radius: Theme.hl-radius;
     background: selected ? Theme.sel-bg : transparent;
+    // 同一列必须等宽，否则每行按自己的内容排，列在竖直方向上就错开了。
+    width: fixed-w ? cell-w : inner.preferred-width;
 
-    HorizontalLayout {
+    inner := HorizontalLayout {
         padding-left: Theme.item-pad-x;
         padding-right: Theme.item-pad-x;
         spacing: 3px;
-        alignment: center;
+        // 网格里格子等宽，内容必须靠左；居中会让同一列的序号随词长左右浮动
+        alignment: start;
 
         Text {
             text: with-dot ? "\{index}." : "\{index} ";
@@ -118,6 +124,8 @@ export component CandidateBar inherits Window {
     in property <[[[Seg]]]> rows: [];
     in-out property <Layout> layout: Layout.horizontal;
     in property <int> cols: 3;
+    // 网格统一列宽，由 Rust 侧按最长候选算好传进来（Slint 不暴露文字测量 API）
+    in property <length> grid-cell-w: 0px;
     // 翻页提示：有上一页/下一页时在候选列表两端显示箭头
     in property <bool> has-prev: false;
     in property <bool> has-next: false;
@@ -231,6 +239,8 @@ export component CandidateBar inherits Window {
                     segments: c;
                     selected: i == 0 && j == 0;
                     with-dot: false;
+                    cell-w: grid-cell-w;
+                    fixed-w: true;
                 }
             }
             if has-next : Text {
