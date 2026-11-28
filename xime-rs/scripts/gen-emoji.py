@@ -18,6 +18,13 @@
 
 - data/emoji.txt      每行 `<emoji>\\t<key...>`，供 mkemoji 读字符、也便于人查
 - data/emoji-keys.bin 字母序键索引，运行时二分查前缀
+- data/emoji-vs16.bin 必须带 VS16 才有彩色表现的码点表（升序 u32）
+
+VS16 表为什么单独存：`© ® ™ ❤` 这些码点默认是**文字表现**，只有后面跟一个
+U+FE0F 才由客户端按彩色 emoji 渲染。词表和键索引都以单码点为单位（u32），
+塞不下第二个码点，所以生成期把「需要 VS16」的码点单独记一份，运行期检索命中
+时把 U+FE0F 补回候选字符串——否则候选窗里是彩色、上屏却变成黑白文字符号。
+这份表和 CLDR 无关，只要有 emoji-test.txt 就能重建。
 
 只收单字形 emoji（单码点，或 码点+VS16 这种组合），ZWJ 序列与国旗这类多码点
 合成全部跳过：候选窗按码点逐个查图集，画不了合成序列，硬收只会变成几个
@@ -129,6 +136,28 @@ def parse_emoji_test(path):
     return items
 
 
+def need_vs16(path):
+    """返回「必须带 U+FE0F 才有彩色表现」的码点集合。
+
+    `© ® ™ ❤` 这类码点默认走文字表现，只有后面跟 VS16 才按彩色 emoji 渲染。
+    Unicode 的 fully-qualified 形态本身就是「码点 + VS16」，所以直接读它即可。
+    与 CLDR 无关，缺中文注解时也能单独重建。
+    """
+    out = set()
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#") or ";" not in line:
+                continue
+            codes, rest = line.split(";", 1)
+            if rest.split("#", 1)[0].strip() != "fully-qualified":
+                continue
+            cps = [int(x, 16) for x in codes.split()]
+            if len(cps) == 2 and cps[1] == VS16:
+                out.add(cps[0])
+    return out
+
+
 def keys_for(eng, cn_list, pinyins):
     """一个 emoji 的全部检索键。"""
     ks = set()
@@ -155,10 +184,27 @@ def main():
     ap.add_argument("--dict", default=DICT_BIN)
     ap.add_argument("--out-txt", default=os.path.join(ROOT, "data", "emoji.txt"))
     ap.add_argument("--out-keys", default=os.path.join(ROOT, "data", "emoji-keys.bin"))
+    ap.add_argument("--vs16-out", default=os.path.join(ROOT, "data", "emoji-vs16.bin"))
+    ap.add_argument(
+        "--vs16-only",
+        action="store_true",
+        help="只重建 VS16 码点表（不碰词表/键索引，缺 CLDR 时也能跑）",
+    )
     a = ap.parse_args()
 
     if not os.path.exists(a.emoji_test):
         sys.exit(f"找不到 {a.emoji_test}（Ubuntu 上来自 unicode-data 包）")
+
+    if a.vs16_only:
+        vs16 = sorted(need_vs16(a.emoji_test))
+        with open(a.vs16_out, "wb") as f:
+            f.write(b"XIMEWV01")
+            f.write(struct.pack("<I", len(vs16)))
+            for cp in vs16:
+                f.write(struct.pack("<I", cp))
+        print(f"  VS16 码点 {len(vs16)} 个 -> {a.vs16_out}")
+        return
+
     pinyins = load_dict_pinyin(a.dict)
 
     cn_map = {}
@@ -208,6 +254,15 @@ def main():
     print(f"  emoji {len(rows)} 个（有键 {uniq}），键 {len(pairs)} 条")
     print(f"  词表 -> {a.out_txt}")
     print(f"  键索引 -> {a.out_keys}（{os.path.getsize(a.out_keys)} 字节）")
+
+    # VS16 表：只看 emoji-test，与 CLDR 无关，缺 CLDR 也能单独重建
+    vs16 = sorted(need_vs16(a.emoji_test))
+    with open(a.vs16_out, "wb") as f:
+        f.write(b"XIMEWV01")
+        f.write(struct.pack("<I", len(vs16)))
+        for cp in vs16:
+            f.write(struct.pack("<I", cp))
+    print(f"  VS16 码点 {len(vs16)} 个 -> {a.vs16_out}（{os.path.getsize(a.vs16_out)} 字节）")
 
 
 if __name__ == "__main__":

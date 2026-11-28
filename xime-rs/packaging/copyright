@@ -17,3 +17,16 @@ Files: data/atlas.bin
 Comment: 构建期由 tools/mkfont 从系统 CJK 字体烘焙的字形点阵，
  随字体自身许可证（常见为 SIL OFL 1.1）分发。
 License: SIL-OFL-1.1
+License: SIL-OFL-1.1
+
+Files: data/emoji.bin
+Comment: 构建期由 tools/mkemoji 从系统彩色 emoji 位图字体（NotoColorEmoji, CBDT）
+ 抽取的点阵图集，随字体自身许可证（SIL OFL 1.1）分发。
+License: SIL-OFL-1.1
+
+Files: data/emoji-vec.bin
+Comment: 构建期由 tools/mkemoji-vec 从 Twemoji Mozilla（COLRv0 矢量彩色字体）
+ 抽取的轮廓路径与调色板颜色。运行时按 DPI 重新光栅化，不再有固定像素档位。
+ Twemoji 图形 (c) Twitter, Inc and other contributors，CC-BY 4.0，
+ 见 https://github.com/mozilla/twemoji-colr 与 https://github.com/jdecked/twemoji
+License: CC-BY-4.0

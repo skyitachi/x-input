@@ -4635,12 +4635,14 @@ dependencies = [
 
 [[package]]
 name = "xime"
-version = "0.3.1"
+version = "0.3.3"
 dependencies = [
  "futures-lite",
  "libc",
  "slint",
  "slint-build",
+ "tiny-skia",
+ "x11rb",
  "zbus 6.3.0",
 ]
 

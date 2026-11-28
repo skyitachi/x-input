@@ -292,7 +292,8 @@ src/
 ├── fuzzy.rs    模糊音与拼写错：音节表 + 音节级替换 + 编辑距离 1
 ├── render.rs   软光栅：圆角矩形 + 字形 alpha 叠加 + 彩色 emoji 合成 + BMP 输出
 ├── font.rs     字形图集解析
-├── emoji.rs    彩色 emoji：ARGB 图集 + 拼音/英文前缀检索
+├── emoji.rs    彩色 emoji 词表检索 + CBDT 位图图集（矢量缺字时回退）
+├── emoji_vec.rs 矢量 emoji：COLRv0 轮廓按目标 DPI 光栅化（tiny-skia）
 ├── popup.rs    候选条布局与配色
 ├── en.rs       英文前缀补全：字母序二分 + 词频排序
 ├── zh.rs       简繁转换：单字映射 + 词级例外 + 词条可见性
@@ -308,9 +309,11 @@ data/
 ├── en-words.txt  英文原始词表（按词频降序，75KB）
 ├── zh.bin      简繁转换表（275KB）
 ├── atlas.bin   9033 字形 8bpp 图集（4.4MB）
-├── emoji.bin   1375 个彩色 emoji 的 32bpp 图集（3.2MB）
+├── emoji-vec.bin  1355 个 emoji 的矢量轮廓 + 调色板（1.4MB，主路径）
+├── emoji.bin   1375 个彩色 emoji 的 32bpp 位图图集（3.2MB，回退用）
 ├── emoji.txt   emoji 词表：每行的 emoji + 它的检索键
 ├── emoji-keys.bin  emoji 键索引（字母序，93KB，供前缀二分）
+├── emoji-vs16.bin  需要 U+FE0F 才有彩色表现的码点表（207 个，840 字节）
 └── hant-chars.txt  繁体字符集（供 mkfont 烘焙字形）
 ```
 
@@ -324,18 +327,39 @@ data/
 emoji 插在候选第 6、7 格——不抢首位（打 `xiaolian` 首选仍是「笑脸」），
 但三种候选窗形态都在第一页看得见。
 
-颜色是自带的，不靠系统字体：
+颜色和形状都是自带的，不靠系统字体，而且**按目标 DPI 现算**：
 
-- `tools/mkemoji.c` 在构建期用 FreeType 读 NotoColorEmoji 的 CBDT 位图，
-  双线性缩放到 20px 后存成**预乘 ARGB** 图集。正文那套 8bpp alpha 掩码装不下颜色。
+- 主路径是**矢量**：`tools/mkemoji-vec.c` 在构建期从 COLRv0 彩色字体
+  （Twemoji Mozilla）里把每个 emoji 的图层轮廓用 FreeType 解成路径
+  （move/line/quad/cubic + 调色板颜色），存成 `data/emoji-vec.bin`
+  （1355 个码点、7566 个图层、1.4MB）。运行期 `emoji_vec::render(cp, px)`
+  用 tiny-skia 按目标**物理**像素重新填充，1x/2x/3x 都是原生清晰度——
+  不再是「固定像素档位放大」。tiny-skia 是纯 Rust crate，静态链接，
+  不破坏"运行时零依赖"。
+- 回退路径是位图：COLRv0 字体没有的新码点（Unicode 15/16 的 20 个）走
+  `tools/mkemoji.c` 从 NotoColorEmoji 的 CBDT 位图烘出来的 32bpp 图集
+  （`data/emoji.bin`，正文那套 8bpp alpha 掩码装不下颜色）。
+  `XIME_EMOJI_VEC=0` 可整体关掉矢量路径，用来做画质对照。
 - `scripts/gen-emoji.py` 生成词表：英文键来自 Unicode 的 emoji-test.txt 名称，
   拼音键来自 CLDR 中文注解（`😀 -> 笑脸`）再过一遍词库反查单字读音。
 - 两条渲染路径都已接上：手写 Canvas 直接按预乘像素 `blend_into`；
   Slint 那条把 emoji 切成独立图片段（Slint 的软件渲染器只认轮廓字体，
-  彩色位图交给它只会描出黑色外形）。
+  彩色位图交给它只会描出黑色外形）。Slint 对图片缩放是**最近邻**，所以
+  矢量图按「逻辑尺寸 × scale」出物理像素、再 1:1 贴图；回退到 CBDT 位图时
+  同样在 Rust 侧先双线性重采样，HiDPI 下都不会出现方块状锯齿。
+- `© ® ™ ❤` 这 207 个码点默认是**文字表现**，必须补一个 U+FE0F（VS16）客户端
+  才按彩色 emoji 渲染。词表/键索引以单码点为索引单位，塞不下第二个码点，
+  于是单独存 `emoji-vs16.bin`，检索命中时再补回去——否则候选窗是彩色、
+  上屏却变成黑白文字符号。重建只需 `scripts/gen-emoji.py --vs16-only`，
+  不依赖 CLDR，也不会动词表。
 
 只收单字形 emoji（单码点或「码点 + VS16」），ZWJ 合成序列（👨‍👩‍👧）与国旗跳过：
-候选窗按码点逐格查图集，画不了合成序列，硬收只会变成几个 emoji 并排。
+候选窗按码点逐个取字形，画不了合成序列，硬收只会变成几个 emoji 并排。
+
+矢量数据来自 Twemoji Mozilla（COLRv0），图形版权 Twitter, Inc and other
+contributors，CC-BY 4.0；字体文件本身不进仓库，重建数据时用
+`XIME_EMOJI_VEC_FONT=/path/Twemoji.Mozilla.ttf scripts/gen-data.sh`，
+文件名见 `packaging/copyright`。
 
 ### 3.2 为什么自己写 wire 协议
 
@@ -685,6 +709,59 @@ DDE/lightdm 两条继承链。环境变量登录时读取，改完注销重登�
 `QT_IM_MODULE=fcitx5 应用名`。X11 应用还依赖 `fcitx5-frontend-all`
 （包的 `Recommends`），缺了运行 `sudo apt install fcitx5-frontend-all`。
 
+#### X11 自绘候选窗
+
+DBus 前端默认走协议里的 `ClientSideInputPanel`：候选窗交给客户端（Qt/GTK 插件）
+自绘，观感跟着每个应用自己的主题走——同一个输入法在终端、WPS、微信里各长一样，
+而且没有序号。
+
+X11 下现在默认改由 xime 自己画（`src/x11_popup.rs`）：一个 override-redirect 的
+32 位 ARGB 窗口，位置取客户端 `SetCursorRect` 给的光标矩形，像素仍由
+`popup::measure` / `popup::paint` 产出——和 Wayland 那条链完全同一套渲染，
+所以形态、配色、序号在两端一致。不抢焦点、不进 WM，也不发
+`UpdateClientSideUI`（否则会和客户端自绘叠成两层）；提交/失焦/密码框自动收窗。
+
+```sh
+xime --popup-x11-test 400,400 '你好|世界|候选窗'   # 不接 DBus，直接看外观
+```
+
+开关在配置里（默认 `self`）：
+
+```ini
+[xime]
+x11_popup = client   ; 改回客户端自绘；或临时 XIME_X11_POPUP=client xime --dbus
+```
+
+回退条件（任一满足即退回客户端自绘，输入不受影响）：连不上 X、服务器没有
+depth 32 的 ARGB visual、或客户端从没报过光标矩形。
+
+#### 端到端验证（真实按键）
+
+`xime --popup-x11-test` 只证明「能画」；要证明「真能打字且候选窗贴对了地方」，
+在 X11 会话里跑：
+
+```sh
+sudo -v                              # 缓存密码，注入那一步要用 /dev/uinput
+xime-rs/tools/x11-e2e-uinput.py      # nihao -> 你好，四步断言
+```
+
+它用 `/dev/uinput` 造一台虚拟键盘，走完整链路：内核 evdev → X 服务器 → GTK 应用
+→ fcitx5-gtk 模块 → DBus → xime → 自绘候选窗 → 上屏，然后断言四件事：
+
+1. 探针窗口收到 `PREEDIT`（按键真的进了输入法）
+2. `xime-popup` 窗口已映射（override-redirect + depth 32），并把截图路径打出来
+3. 空格上屏后 GtkEntry 文本等于期望值
+4. 上屏后候选窗收起
+
+没有 `/dev/uinput`（比如容器里）或不想动 root 时，用 XTEST 兜底：
+
+```sh
+xime-rs/tools/x11-e2e-uinput.py --injector xtest
+```
+
+Wayland 会话会被直接拒绝：那里客户端声明 `RelativeRect`，光标矩形是窗口内相对
+坐标，跑这个脚本只会得到错误的位置结论。
+
 ### 调试与自检
 
 ```sh
@@ -697,7 +774,9 @@ xime --query hel --en             # 英文前缀补全（hel -> help/held/hello�
 xime --bench                      # 解码性能 + 词库查询微基准
 xime --keymap-test /tmp/keymap.txt # 抽查 keymap 解析结果
 xime --render-test out.bmp nihao  # 候选条渲染成 BMP
+xime --popup-x11-test 400,400 '你好|世界'  # X11 自绘候选窗外观自测（8 秒）
 xime-rs/tools/deepin-probe.sh     # deepin/X11：DBus + uinput 模拟按键分层诊断
+xime-rs/tools/x11-e2e-uinput.py   # X11 全链路端到端：uinput 真实键盘 + 自绘窗断言
 xime --verbose                    # 打印协议绑定与每次 preedit/commit
 ```
 

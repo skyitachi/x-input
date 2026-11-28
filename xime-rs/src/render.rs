@@ -1,10 +1,14 @@
 //! 软光栅渲染：直接往 ARGB8888 缓冲写像素，该缓冲可原样交给 wl_shm。
 //!
-//! 只有圆角矩形和字形 alpha 叠加两种操作，所以不引入任何 2D 库——
-//! 这也是"运行时零依赖"的一部分。
+//! 只有圆角矩形、字形 alpha 叠加、彩色 emoji 三种操作。前两者是纯手写像素循环；
+//! 彩色 emoji 若是矢量字形（COLRv0）则由 `emoji_vec` 用 tiny-skia 光栅化后再叠。
+//! tiny-skia 是纯 Rust crate，静态链接、不引入系统库，"运行时零依赖"依旧成立。
 
 use crate::emoji::Glyphs;
 use crate::font::Atlas;
+
+/// 矢量 emoji 在 24px 字形格里的绘制边长，与 CBDT 图集里的 20px 字形对齐。
+const EMOJI_BOX: i32 = 20;
 
 pub struct Canvas {
     pub px: Vec<u32>,
@@ -115,6 +119,11 @@ impl Canvas {
         s.chars()
             .map(|c| {
                 let cp = c as u32;
+                // 变体选择符没有字形也没有宽度：emoji 的宽度已经算在它前面的码点上，
+                // 这里返回 0，否则每多一个 VS16 就多出一格空白（还会画成缺字占位）
+                if c == crate::emoji::VS16 || c == crate::emoji::VS15 {
+                    return 0;
+                }
                 // emoji 走彩色图集，宽度取它自己的 advance
                 if let Some((_, adv)) = e.lookup(cp) {
                     return adv as i32;
@@ -132,8 +141,37 @@ impl Canvas {
 
         for ch in s.chars() {
             let cp = ch as u32;
-            // 彩色 emoji：整格像素是预乘 ARGB，直接叠上去，不经过 alpha 图集
+            // 变体选择符只影响客户端的表现选择，这里既没有字形也不占宽度，跳过
+            if ch == crate::emoji::VS16 || ch == crate::emoji::VS15 {
+                continue;
+            }
+            // 彩色 emoji：优先走矢量路径（COLRv0 轮廓按 DPI 现算），
+            // 矢量表缺这个码点时退回 CBDT 图集
             if let Some((cell, adv)) = e.lookup(cp) {
+                if let Some(r) = crate::emoji_vec::render(cp, EMOJI_BOX) {
+                    let ox = cursor + (adv as i32 - r.w) / 2;
+                    let oy = y_top + (e.cell as i32 - r.w) / 2;
+                    for gy in 0..r.w {
+                        let py = oy + gy;
+                        if py < 0 || py >= self.h {
+                            continue;
+                        }
+                        let row = (py * self.w) as usize;
+                        for gx in 0..r.w {
+                            let px = ox + gx;
+                            if px < 0 || px >= self.w {
+                                continue;
+                            }
+                            let src = r.argb[(gy * r.w + gx) as usize];
+                            if src >> 24 == 0 {
+                                continue;
+                            }
+                            blend_into(&mut self.px[row + px as usize], src, 255);
+                        }
+                    }
+                    cursor += adv as i32;
+                    continue;
+                }
                 for gy in 0..e.cell {
                     let py = y_top + gy;
                     if py < 0 || py >= self.h {
@@ -251,6 +289,31 @@ mod tests {
         }
         assert!(opaque > 100, "笑脸几乎没画出来: {opaque}");
         assert!(warm > 50, "笑脸不是黄色系（彩色渲染没生效）: warm={warm}");
+    }
+
+    #[test]
+    fn emoji_and_digits_share_the_same_vertical_centre() {
+        // 墨迹的竖直中心：emoji 与序号若不同轴，候选行看起来就是"飘"的
+        fn ink_centre(c: &Canvas, x0: i32, x1: i32) -> f32 {
+            let (mut top, mut bot) = (i32::MAX, -1);
+            for y in 0..c.h {
+                for x in x0..x1.min(c.w) {
+                    if c.px[(y * c.w + x) as usize] >> 24 > 8 {
+                        top = top.min(y);
+                        bot = bot.max(y);
+                    }
+                }
+            }
+            assert!(bot >= top, "区域 {}..{} 里没有墨迹", x0, x1);
+            (top + bot) as f32 / 2.0
+        }
+
+        let mut c = Canvas::new(60, 40);
+        c.text(2, 6, "1", argb(255, 0, 0, 0));
+        c.text(26, 6, "😀", argb(255, 0, 0, 0));
+        let d = ink_centre(&c, 2, 26);
+        let e = ink_centre(&c, 26, 60);
+        assert!((d - e).abs() <= 2.0, "emoji 与数字的竖直中位线差 {} px", d - e);
     }
 
     #[test]

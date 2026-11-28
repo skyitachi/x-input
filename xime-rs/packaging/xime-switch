@@ -39,6 +39,9 @@ XIME_UNIT=xime.service
 LOG=${XDG_STATE_HOME:-${HOME}/.local/state}/xime.log
 
 say() { printf '%s\n' "$*"; }
+# 走 stderr：这些提示出现在被 $(...) 捕获的函数里（如 kde_xime_desktop），
+# 混进 stdout 会把「desktop 路径」污染成半句话。
+warn() { printf '%s\n' "$*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 running() { pgrep -x "$1" >/dev/null 2>&1; }
 
@@ -96,7 +99,28 @@ fcitx_desktop() {
     printf '%s' "${FCITX}"
 }
 
+# KDE 下「当前输入法」的权威来源是 kwinrc 的 [Wayland] InputMethod，不是进程表。
+# 两者经常脱节：KWin 可能配着 fcitx5.desktop 而 fcitx5 根本没跑（没装、崩了），
+# 也可能 xime 是被 systemd 单元拉起来的而 KWin 仍指向 fcitx5。
+# 若这种情况下用 pgrep 判当前状态，无参数切换会给出与预期相反的结果 ——
+# 装完新版敲 xime-switch，它却说「当前已是 fcitx5，无需切换」，然后把 xime 进程
+# 当成「当前状态」去切 fcitx5，实际什么都没变。
+kde_im_kind() {
+    _kind_im=$(kde_current_im)
+    case "${_kind_im##*/}" in
+        *xime*) printf '%s' xime ;;
+        *fcitx*) printf '%s' fcitx5 ;;
+        *) printf '%s' none ;;
+    esac
+}
+
+# current [kde]：不带参数按进程判（X11/Wayland 通用逻辑）；
+# 传 kde 时按 kwinrc 判，与 kde_switch 的决策依据保持一致。
 current() {
+    if [ "${1:-}" = kde ]; then
+        kde_im_kind
+        return
+    fi
     if running xime; then
         echo xime
     elif running fcitx5; then
@@ -249,13 +273,42 @@ kde_current_im() {
     fi
 }
 
+# 取 desktop 的 Exec 第一个词（够用：Exec 里带参数的常见写法是 `env FOO=1 /path/bin`，
+# 这种情况取到的是 env，随后 -x 校验会通过，不影响判断）
+desktop_exec() {
+    sed -n 's/^Exec=//p' "$1" 2>/dev/null | head -n1 | awk '{print $1}'
+}
+
 # 找 xime 的 desktop 文件（KDE 切换只认 .desktop，不认裸二进制路径）。
+# 机器上可能并存两套安装（~/.local/bin 的开发版 + /usr/bin 的发行版），
+# 两套各有一份 desktop。选错的那份会让 KWin 拉起另一套二进制，表现为
+# 「装了新版却还是旧行为」。所以优先选 Exec 与 $XIME 同目录的 desktop；
+# Exec 指向不存在的文件时直接跳过——那种 desktop 给 KWin 只会拉起一个
+# 立刻死掉的进程（本机 ~/.local/bin/xime-both 是 11-27 的旧副本，
+# 里面的 fd 重定向写法在 dash 下直接报错退出）。
 kde_xime_desktop() {
+    _want_dir=$(dirname "$XIME")
+    _fallback=""
     for d in "${XIME_DESKTOP:-}" \
              "${HOME}/.local/share/applications/xime.desktop" \
              /usr/share/applications/xime.desktop; do
-        [ -n "$d" ] && [ -f "$d" ] && { printf '%s' "$d"; return 0; }
+        [ -n "$d" ] && [ -f "$d" ] || continue
+        _ex=$(desktop_exec "$d")
+        if [ -n "$_ex" ] && [ ! -x "$_ex" ]; then
+            warn "KDE: 跳过 $d（Exec=$_ex 不存在或不可执行）"
+            continue
+        fi
+        if [ -z "$_ex" ] || [ "$(dirname "$_ex")" = "$_want_dir" ]; then
+            printf '%s' "$d"
+            return 0
+        fi
+        [ -z "$_fallback" ] && _fallback=$d
     done
+    if [ -n "$_fallback" ]; then
+        warn "KDE: 注意 $_fallback 的 Exec 与 $XIME 不是同一套安装"
+        printf '%s' "$_fallback"
+        return 0
+    fi
     # 没有 desktop 就临时造一个。Exec 指向 xime-both：由它同起 Wayland 与 DBus
     # 两个前端（找不到 xime-both 时 XIME_BOTH 已回退成二进制本身）。
     # 注意别在 Exec 里写 `--dbus`：那样 KWin 拉起的这份就不实现 Wayland 前端了。
@@ -277,7 +330,7 @@ X-KDE-StartupNotify=false
 X-KDE-Wayland-VirtualKeyboard=true
 EOF
     have update-desktop-database && update-desktop-database "$(dirname "$d")" >/dev/null 2>&1 || true
-    say "KDE: 已自动创建 $d（Exec=$XIME_BOTH）"
+    warn "KDE: 已自动创建 $d（Exec=$XIME_BOTH）"
     printf '%s' "$d"
 }
 
@@ -293,8 +346,16 @@ kde_switch() {
     fi
 
     if [ "$im" = "$im_now" ]; then
-        say "KDE: 当前已是 $im，无需切换"
-        return 0
+        # 配置一样 ≠ 真的可用：KWin 可能拒绝加载、进程也可能崩过，此时 kwinrc
+        # 仍写着目标 desktop 而进程根本不存在。早退会让人以为切好了，实际输入法
+        # 没起来（本机就撞到过：kwinrc 指 fcitx5 而 fcitx5 从未运行）。
+        _alive=0
+        if pgrep -x "$target" >/dev/null 2>&1; then _alive=1; fi
+        if [ "$_alive" = 1 ]; then
+            say "KDE: 当前已是 $im，无需切换"
+            return 0
+        fi
+        say "KDE: 配置已是 $im 但进程未运行，强制重载让 KWin 重新拉起"
     fi
 
     # KWin 6.6 对单次 InputMethod 变更经常不重载；两段式（先切到对端再切回目标）
@@ -337,12 +398,21 @@ usage() {
 EOF
 }
 
+# 会话类型在推导 target 之前就要确定：KDE 的「当前是哪个输入法」判据不同
+# （见 current 的注释），无参数取反必须用同一套判据，否则会和 kde_switch 打架。
+_desk_raw=$(printf '%s' "${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}" | tr '[:upper:]' '[:lower:]')
+case "$_desk_raw" in
+    *kde*|*plasma*) _desk=kde ;;
+    *gnome*) _desk=gnome ;;
+    *) _desk=other ;;
+esac
+
 target=${1:-}
 case "$target" in
     -h|--help) usage; exit 0 ;;
     xime|fcitx5) ;;
     "")
-        case "$(current)" in
+        case "$(current "$_desk")" in
             xime) target=fcitx5 ;;
             *) target=xime ;;
         esac
@@ -350,13 +420,12 @@ case "$target" in
     *) usage; exit 2 ;;
 esac
 
-d=$(printf '%s' "${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}" | tr '[:upper:]' '[:lower:]')
-case "$d" in
-    *kde*|*plasma*)
+case "$_desk" in
+    kde)
         kde_switch "$target"
         exit $?
         ;;
-    *gnome*)
+    gnome)
         if [ "$target" = xime ]; then
             say "GNOME/Mutter 不支持 zwp_input_method_v2，xime 在 GNOME 上不可用。"
             exit 1

@@ -1,0 +1,345 @@
+//! X11 自绘候选窗（fcitx5 DBus 前端专用）。
+//!
+//! 为什么需要它：DBus 前端默认把候选窗交给客户端自绘（协议里的
+//! `ClientSideInputPanel`），观感由各应用自己的 Qt/GTK 主题决定——同一个输入法
+//! 在终端、WPS、微信里长得完全不一样，而且普遍没有序号、间距也随应用变。
+//!
+//! 这里把 Wayland 那条已经调好的渲染链搬到 X11：`popup::measure` + `popup::paint`
+//! （画进 `render::Canvas`）本来就与平台无关，Slint 只是 Wayland 那层的包装。
+//! 于是候选窗的外观回到 xime 自己手里，X11 和 Wayland 一致。
+//!
+//! 窗口形态：
+//! - **override-redirect**：不进 WM、没有标题栏、不会被平铺，也不改变输入焦点；
+//! - **depth 32（ARGB visual）**：圆角外是透明的，跟着合成器走，不用 Shape 扩展；
+//! - 位置由 `SetCursorRect` 给的光标矩形算出，并夹到屏幕内。
+//!
+//! 线程模型：X11 连接放在独立线程，DBus 侧只通过 channel 发「显示/隐藏」。
+//! 这样 zbus 的异步循环完全不受 X11 阻塞影响。
+//!
+//! 依赖只有 `x11rb`（纯 Rust，不引 C 库），维持「静态链接、运行时零依赖」。
+
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
+
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::wrapper::ConnectionExt as _;
+use x11rb::protocol::xproto::{
+    AtomEnum, ColormapAlloc, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
+    EventMask, Gcontext, ImageFormat, ImageOrder, PropMode, Screen, StackMode, VisualClass,
+    Visualid, Window, WindowClass,
+};
+use x11rb::rust_connection::RustConnection;
+use x11rb::protocol::Event;
+
+use crate::popup::{self, Mode, Style};
+use crate::render::Canvas;
+
+/// 候选窗与光标之间的间隙
+const GAP: i32 = 2;
+/// 一条横排最多展示几条：再多也会被屏幕宽度截掉
+const MAX_ITEMS: usize = 9;
+/// 窗口与屏幕边缘至少留这么多
+const EDGE: i32 = 8;
+
+pub struct Popup {
+    tx: Sender<Cmd>,
+}
+
+enum Cmd {
+    Show {
+        /// 光标矩形（根窗口坐标）：x, y, w, h
+        rect: (i32, i32, i32, i32),
+        cands: Vec<String>,
+        sel: usize,
+        mode: Mode,
+    },
+    Hide,
+}
+
+impl Popup {
+    /// 起一个 X11 线程并建好窗口。连不上、没有 ARGB visual、线程起不来都返回
+    /// `None`——调用方据此回退到客户端自绘，不影响输入本身。
+    pub fn spawn(style: Style) -> Option<Popup> {
+        let (tx, rx) = channel();
+        let (ok_tx, ok_rx) = channel();
+        let spawned = thread::Builder::new()
+            .name("xime-x11-popup".into())
+            .spawn(move || match Win::new(style) {
+                Ok(mut win) => {
+                    let _ = ok_tx.send(true);
+                    win.run(rx);
+                }
+                Err(e) => {
+                    eprintln!("xime-dbus: X11 自绘候选窗不可用（{e}），回退客户端自绘");
+                    let _ = ok_tx.send(false);
+                }
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        match ok_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(true) => Some(Popup { tx }),
+            _ => None,
+        }
+    }
+
+    pub fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
+        let _ = self.tx.send(Cmd::Show { rect, cands: cands.to_vec(), sel, mode });
+    }
+
+    pub fn hide(&self) {
+        let _ = self.tx.send(Cmd::Hide);
+    }
+}
+
+struct Win {
+    conn: RustConnection,
+    win: Window,
+    gc: Gcontext,
+    depth: u8,
+    screen_w: i32,
+    screen_h: i32,
+    style: Style,
+    size: (u16, u16),
+    mapped: bool,
+    pixels: Vec<u32>,
+}
+
+impl Win {
+    fn new(style: Style) -> Result<Win, String> {
+        let (conn, screen_num) =
+            x11rb::connect(None).map_err(|e| format!("连不上 X11: {e}"))?;
+        let setup = conn.setup();
+        // 像素按 u32 直接投递，要求服务器是低位字节序（x86 / arm64 都满足）
+        if setup.image_byte_order != ImageOrder::LSB_FIRST {
+            return Err("X 服务器是大端序，暂不支持".into());
+        }
+        let screen: &Screen = &setup.roots[screen_num];
+        let (screen_w, screen_h) = (screen.width_in_pixels as i32, screen.height_in_pixels as i32);
+        let (depth, visual) = pick_visual(screen)
+            .ok_or("找不到 depth 32 的 ARGB visual（没有合成器？）")?;
+
+        let cmap = conn.generate_id().map_err(|e| e.to_string())?;
+        conn.create_colormap(ColormapAlloc::NONE, cmap, screen.root, visual)
+            .map_err(|e| e.to_string())?;
+
+        let win = conn.generate_id().map_err(|e| e.to_string())?;
+        let aux = CreateWindowAux::new()
+            .override_redirect(1u32)
+            .background_pixel(0)
+            .border_pixel(0)
+            .colormap(cmap)
+            .event_mask(EventMask::EXPOSURE);
+        conn.create_window(
+            depth,
+            win,
+            screen.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &aux,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 起个名字：override-redirect 窗口不进 WM，但名字会让 `xwininfo -root -tree`
+        // 一眼能认出来，端到端测试也靠它定位自绘窗（否则只能遍历窗口猜哪个是）。
+        let _ = conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"xime-popup",
+        );
+        let _ = conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"xime\0Xime\0",
+        );
+
+        let gc = conn.generate_id().map_err(|e| e.to_string())?;
+        conn.create_gc(gc, win, &CreateGCAux::new())
+            .map_err(|e| e.to_string())?;
+        conn.flush().map_err(|e| e.to_string())?;
+
+        // 借用到这里结束，才允许把 conn 移进结构体
+        let _ = screen;
+
+        Ok(Win {
+            conn,
+            win,
+            gc,
+            depth,
+            screen_w,
+            screen_h,
+            style,
+            size: (1, 1),
+            mapped: false,
+            pixels: Vec::new(),
+        })
+    }
+
+    fn run(&mut self, rx: Receiver<Cmd>) {
+        loop {
+            // 没有点击事件要处理，但 EXPOSE 会要求重画（比如被遮挡后重现）
+            loop {
+                match self.conn.poll_for_event() {
+                    Ok(Some(Event::Expose(e))) if e.count == 0 => {
+                        let _ = self.blit();
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Cmd::Show { rect, cands, sel, mode }) => {
+                    let _ = self.show(rect, cands, sel, mode);
+                }
+                Ok(Cmd::Hide) => {
+                    let _ = self.hide();
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn show(
+        &mut self,
+        rect: (i32, i32, i32, i32),
+        cands: Vec<String>,
+        sel: usize,
+        mode: Mode,
+    ) -> Result<(), String> {
+        if cands.is_empty() {
+            return self.hide();
+        }
+        // 屏幕装不下就少显示几条：从尾部砍，但保证选中项一定在
+        let mut shown: Vec<String> = cands.iter().take(MAX_ITEMS).cloned().collect();
+        let (mut w, mut h) = self.measure(&shown);
+        let max_w = self.screen_w - EDGE * 2;
+        while shown.len() > 1 && w > max_w && shown.len() > sel + 1 {
+            shown.pop();
+            let (nw, nh) = self.measure(&shown);
+            w = nw;
+            h = nh;
+        }
+        if w <= 0 || h <= 0 {
+            return self.hide();
+        }
+
+        let mut canvas = Canvas::new(w, h);
+        popup::paint(&mut canvas, &shown, &self.style, mode);
+        self.pixels = canvas.px;
+        self.size = (w as u16, h as u16);
+
+        let (cx, cy, _cw, ch) = rect;
+        let mut x = cx;
+        let mut y = cy + ch + GAP;
+        if y + h > self.screen_h - EDGE {
+            // 光标贴着屏幕底部：翻到光标上方
+            y = cy - h - GAP;
+        }
+        x = x.clamp(0, (self.screen_w - w).max(0));
+        y = y.clamp(0, (self.screen_h - h).max(0));
+
+        self.conn
+            .configure_window(
+                self.win,
+                &ConfigureWindowAux::new()
+                    .x(x)
+                    .y(y)
+                    .width(self.size.0 as u32)
+                    .height(self.size.1 as u32)
+                    // override-redirect 窗口不受 WM 管理，想让它在最上面只能自己抬
+                    .stack_mode(StackMode::ABOVE),
+            )
+            .map_err(|e| e.to_string())?;
+        if !self.mapped {
+            self.conn.map_window(self.win).map_err(|e| e.to_string())?;
+            self.mapped = true;
+        }
+        self.blit()
+    }
+
+    fn hide(&mut self) -> Result<(), String> {
+        if self.mapped {
+            self.conn.unmap_window(self.win).map_err(|e| e.to_string())?;
+            self.conn.flush().map_err(|e| e.to_string())?;
+            self.mapped = false;
+        }
+        Ok(())
+    }
+
+    fn measure(&self, cands: &[String]) -> (i32, i32) {
+        let probe = Canvas::new(1, 1);
+        popup::measure(&probe, cands, &self.style)
+    }
+
+    /// 把 `pixels` 送上屏。按 `max_request_bytes` 分横条投递，避免请求超长
+    /// （九条候选的整窗约 150KB，正好在 256KB 边界上）。
+    fn blit(&mut self) -> Result<(), String> {
+        let (w, h) = self.size;
+        if self.pixels.is_empty() || w == 0 || h == 0 {
+            return Ok(());
+        }
+        let row_bytes = w as usize * 4;
+        let all: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                self.pixels.as_ptr() as *const u8,
+                self.pixels.len() * 4,
+            )
+        };
+        let budget = self.conn.maximum_request_bytes().saturating_sub(64);
+        let rows_per = (budget / row_bytes.max(1)).max(1);
+        let mut row = 0usize;
+        while row < h as usize {
+            let n = rows_per.min(h as usize - row);
+            let from = row * row_bytes;
+            let to = from + n * row_bytes;
+            self.conn
+                .put_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.win,
+                    self.gc,
+                    w,
+                    n as u16,
+                    0,
+                    row as i16,
+                    0,
+                    self.depth,
+                    &all[from..to],
+                )
+                .map_err(|e| e.to_string())?;
+            row += n;
+        }
+        self.conn.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// 找 depth 32 + ARGB 掩码的 TrueColor visual。合成器在的话一定有。
+fn pick_visual(screen: &Screen) -> Option<(u8, Visualid)> {
+    for d in &screen.allowed_depths {
+        if d.depth != 32 {
+            continue;
+        }
+        for v in &d.visuals {
+            if v.class == VisualClass::TRUE_COLOR
+                && v.red_mask == 0x00ff_0000
+                && v.green_mask == 0x0000_ff00
+                && v.blue_mask == 0x0000_00ff
+            {
+                return Some((d.depth, v.visual_id));
+            }
+        }
+    }
+    None
+}

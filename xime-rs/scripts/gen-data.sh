@@ -127,9 +127,31 @@ if [ -n "$emoji_font" ] && pkg-config --exists freetype2 2>/dev/null; then
     if [ ! -s "$here/data/emoji.txt" ]; then
         python3 "$here/scripts/gen-emoji.py" || true
     fi
+    # VS16 码点表只依赖 emoji-test.txt，缺了就单独补一份；
+    # 不走整条 gen-emoji.py，避免没有 CLDR 注解时把中文拼音键洗掉。
+    [ -s "$here/data/emoji-vs16.bin" ] || \
+        python3 "$here/scripts/gen-emoji.py" --vs16-only || true
     cc -O2 $(pkg-config --cflags freetype2) -o "$here/build/mkemoji" \
        "$here/tools/mkemoji.c" $(pkg-config --libs freetype2) -lm
     "$here/build/mkemoji" "$here/data/emoji.txt" "$emoji_font" "$here/data/emoji.bin" 20
 else
     echo "  跳过 emoji 图集（找不到彩色 emoji 字体或 freetype2），沿用已有的 data/emoji.bin" >&2
+fi
+
+# 矢量 emoji：COLRv0 字体（Twemoji）里每个 emoji 是「实心轮廓图层 + 调色板颜色」，
+# 抽成路径表后运行期按 DPI 现算，2x/3x 屏不再拉伸位图。
+# 字体本身不随仓库分发（图形 CC-BY 4.0，二进制里保留署名），缺字体就沿用已有数据。
+vec_font="${XIME_EMOJI_VEC_FONT:-$here/tools/fonts/Twemoji.Mozilla.ttf}"
+if [ ! -f "$vec_font" ]; then
+    vec_font=$(fc-list -f '%{file}\n' 2>/dev/null | grep -i twemoji | head -1 || true)
+fi
+if [ -n "$vec_font" ] && [ -f "$vec_font" ] && pkg-config --exists freetype2 2>/dev/null; then
+    echo "  矢量 emoji -> data/emoji-vec.bin（源字体 $vec_font）"
+    cc -O2 $(pkg-config --cflags freetype2) -o "$here/build/mkemoji-vec" \
+       "$here/tools/mkemoji-vec.c" $(pkg-config --libs freetype2) -lm
+    "$here/build/mkemoji-vec" "$here/data/emoji.txt" "$vec_font" "$here/data/emoji-vec.bin"
+else
+    echo "  跳过矢量 emoji（没找到 COLRv0 字体），沿用已有的 data/emoji-vec.bin" >&2
+    echo "    指定方式：XIME_EMOJI_VEC_FONT=/path/Twemoji.Mozilla.ttf" >&2
+    echo "    下载：https://github.com/mozilla/twemoji-colr/releases" >&2
 fi

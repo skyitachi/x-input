@@ -66,6 +66,7 @@ impl InputContext {
                 sensitive: false,
                 shift_pending: false,
                 last_consumed: false,
+                cursor: None,
             }),
         }
     }
@@ -136,6 +137,10 @@ impl InputContext {
             st.reset_all();
             st.shift_pending = false;
         }
+        // 自绘窗口不归客户端管，失焦得自己收
+        if let Some(popup) = self.global.popup() {
+            popup.hide();
+        }
         self.global.log(&format!("ic{} FocusOut", self.id));
     }
 
@@ -145,14 +150,23 @@ impl InputContext {
             st.shift_pending = false;
             st.last_consumed = false;
         }
+        if let Some(popup) = self.global.popup() {
+            popup.hide();
+        }
     }
 
     async fn set_cursor_rect(&self, x: i32, y: i32, w: i32, h: i32) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.cursor = Some((x, y, w, h));
+        }
         self.global
             .log(&format!("ic{} 光标矩形 {}x{} @{x},{y}", self.id, w, h));
     }
 
     async fn set_cursor_rect_v2(&self, x: i32, y: i32, w: i32, h: i32, scale: f64) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.cursor = Some((x, y, w, h));
+        }
         self.global
             .log(&format!("ic{} 光标矩形 {}x{} @{x},{y} 缩放{scale}", self.id, w, h));
     }
@@ -253,14 +267,14 @@ impl InputContext {
         // 表现为插入文本后光标跳回行首。
         if let Some(snap) = out.ui {
             if has_commit {
-                self.push_ui_client(&emitter, &snap).await;
+                self.push_ui_commit(&emitter, &snap).await;
             } else {
                 self.push_ui(&emitter, snap).await;
             }
         } else if toggled {
             let empty = Snapshot::empty();
             if has_commit {
-                self.push_ui_client(&emitter, &empty).await;
+                self.push_ui_commit(&emitter, &empty).await;
             } else {
                 self.push_ui(&emitter, empty).await;
             }
@@ -379,8 +393,40 @@ impl InputContext {
         self.push_formatted(emitter, &snap).await;
     }
 
+    /// 自绘模式下：拿到了光标矩形和弹窗句柄，就由 xime 自己出窗
+    fn drawn_here(&self) -> Option<(std::sync::Arc<crate::x11_popup::Popup>, (i32, i32, i32, i32))> {
+        let popup = self.global.popup()?;
+        let rect = self.inner.lock().ok().and_then(|st| st.cursor)?;
+        Some((popup, rect))
+    }
+
+    /// 提交前的 UI 收尾。自绘模式下直接收窗：候选马上失效，画出来只会闪一下。
+    /// 客户端自绘模式保持原样——先把高亮项推给客户端，再发 CommitString。
+    async fn push_ui_commit(&self, emitter: &SignalEmitter<'_>, snap: &Snapshot) {
+        if let Some((popup, _)) = self.drawn_here() {
+            popup.hide();
+            return;
+        }
+        self.push_ui_client(emitter, snap).await;
+    }
+
     /// 只发 UpdateClientSideUI（候选窗、辅助行、像素级定位）
     async fn push_ui_client(&self, emitter: &SignalEmitter<'_>, snap: &Snapshot) {
+        // 自己画候选窗时完全不发这条信号：客户端一旦收到就会画它自己那套，
+        // 两边同时出窗会叠成两层。没有光标矩形（客户端没报过）则照旧交给客户端。
+        if let Some((popup, rect)) = self.drawn_here() {
+            if snap.cands.is_empty() {
+                popup.hide();
+            } else {
+                let mode = if self.global.chinese() {
+                    crate::popup::Mode::Zh
+                } else {
+                    crate::popup::Mode::En
+                };
+                popup.show(rect, &snap.cands, snap.sel, mode);
+            }
+            return;
+        }
         let preedit = if snap.preedit.is_empty() {
             Vec::new()
         } else {
@@ -627,6 +673,28 @@ impl Controller {
 
 pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
     let global = Global::new(variant, verbose, "xime-dbus");
+
+    // X11 下默认由 xime 自己画候选窗（观感与 Wayland 一致，带序号、主题统一）。
+    // 连不上 X / 没有 ARGB visual 时 spawn 返回 None，自动退回客户端自绘。
+    let cfg = crate::config::Settings::load();
+    if cfg.x11_popup {
+        let style = crate::popup::Style {
+            layout: cfg.layout,
+            cols: cfg.cols,
+            dark: cfg.theme.dark,
+            theme: cfg.theme,
+        };
+        match crate::x11_popup::Popup::spawn(style) {
+            Some(p) => {
+                global.set_popup(Some(std::sync::Arc::new(p)));
+                eprintln!("xime-dbus: 候选窗由 xime 自绘（x11_popup=self）");
+            }
+            None => eprintln!("xime-dbus: 自绘候选窗不可用，改由客户端自绘"),
+        }
+    } else {
+        eprintln!("xime-dbus: 候选窗交给客户端自绘（x11_popup=client）");
+    }
+
     let im = InputMethod {
         global: global.clone(),
         variant,

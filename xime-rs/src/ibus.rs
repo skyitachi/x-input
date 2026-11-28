@@ -135,6 +135,8 @@ impl IbusEngine {
                 sensitive: false,
                 shift_pending: false,
                 last_consumed: false,
+                // IBus 的候选窗由面板进程画，不需要光标矩形
+                cursor: None,
             }),
         }
     }

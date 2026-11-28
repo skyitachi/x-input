@@ -371,11 +371,14 @@ pub struct Settings {
     pub layout: Layout,
     pub cols: usize,
     pub theme: Theme,
+    /// X11（DBus 前端）下是否由 xime 自己画候选窗。
+    /// `false` 时走协议默认行为：发 `UpdateClientSideUI`，让客户端自绘。
+    pub x11_popup: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { layout: Layout::Horizontal, cols: 3, theme: Theme::light() }
+        Settings { layout: Layout::Horizontal, cols: 3, theme: Theme::light(), x11_popup: true }
     }
 }
 
@@ -414,6 +417,14 @@ impl Settings {
             t.colors.sel_text = ini.color("colors", "selected_text", self.theme.colors.sel_text);
             self.theme.colors = t.colors;
         }
+        // X11 候选窗由谁画：true/1/self → xime 自绘；false/0/client → 客户端自绘
+        if let Some(v) = ini.get("xime", "x11_popup") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "no" | "off" | "client" => self.x11_popup = false,
+                "1" | "true" | "yes" | "on" | "self" => self.x11_popup = true,
+                other => eprintln!("xime: x11_popup={other} 无法识别，可选 self/client"),
+            }
+        }
         if ini.map.contains_key("metrics") {
             let cur = self.theme.metrics;
             self.theme.metrics = Metrics {
@@ -447,6 +458,10 @@ impl Settings {
                 Some(t) => s.theme = t,
                 None => eprintln!("xime: XIME_THEME={v} 找不到对应主题，沿用默认"),
             }
+        }
+        // 临时开关：改配置要重装/重登，调试观感时用环境变量更省事
+        if let Ok(v) = std::env::var("XIME_X11_POPUP") {
+            s.x11_popup = !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "client");
         }
         s
     }

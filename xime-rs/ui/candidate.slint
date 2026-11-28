@@ -58,13 +58,17 @@ component SegView inherits Rectangle {
 
     background: transparent;
     width: inner.preferred-width;
-    height: inner.preferred-height;
+    // 撑满行高，否则这个固定高度的矩形在候选行里会被顶对齐，
+    // 图标整体比序号高出一截（图标 26 行高里只占 18，差值全落到上边）。
+    height: Theme.row-height;
 
     inner := HorizontalLayout {
         Image {
             source: seg.icon;
+            // 高度交给整行，宽度保持正方形：image-fit: contain 会按宽度等比
+            // 缩成 18×18 并在竖直方向居中，图标与序号就落在同一条中线上。
             width: seg.is-icon ? Theme.font-size + 4px : 0px;
-            height: seg.is-icon ? Theme.font-size + 4px : 0px;
+            height: seg.is-icon ? Theme.row-height : 0px;
             image-fit: contain;
         }
         Text {

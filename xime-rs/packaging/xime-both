@@ -148,8 +148,11 @@ start_dbus() {
         _i=$((_i + 1))
     done
     if ! kill -0 "$DBUS_CHILD" 2>/dev/null; then
-        say "DBus 前端启动后立即退出，多半是 org.fcitx.Fcitx5 被抢占（fcitx5 被激活？）"
-        say "  日志尾部：$(tail -n 3 "$DBUS_LOG" 2>/dev/null | tr '\n' ' ')"
+        # 不在这里断言原因：二进制起不来（glibc 不匹配）和 fcitx5 抢服务名
+        # 都会走到这里，具体原因由调用方的统一失败块按日志判定。
+        say "DBus 前端启动后立即退出，日志尾部："
+        _l=$(tail -n 3 "$DBUS_LOG" 2>/dev/null | tr '\n' ' ')
+        [ -n "$_l" ] && say "  $_l"
         DBUS_CHILD=
         return 0
     fi
@@ -243,7 +246,24 @@ if [ "$MODE" = dbus ]; then
     elif find_dbus_pid >/dev/null; then
         say "DBus 前端由其它实例提供，本进程退出"
     else
-        say "DBus 前端未能启动；若已装 fcitx5，请先 xime-switch fcitx5 或停掉 fcitx5"
+        say "DBus 前端未能启动（xime 进程已退出）"
+        if [ -r "$DBUS_LOG" ]; then
+            _tail=$(tail -n 3 "$DBUS_LOG" 2>/dev/null || true)
+            if [ -n "$_tail" ]; then
+                printf '%s\n' "$_tail" | sed 's/^/    /'
+                case "$_tail" in
+                    *GLIBC_*not\ found*)
+                        say ""
+                        say "  这是二进制与本机 glibc 版本不匹配（构建机比本机新）。"
+                        say "  换用在旧发行版容器里重新构建的 deb 安装即可。"
+                        ;;
+                esac
+            fi
+        fi
+        say ""
+        say "  其它可能原因："
+        say "    - fcitx5 仍占着 org.fcitx.Fcitx5 服务名：pkill -x fcitx5 后重试"
+        say "    - 想切回 fcitx5 输入法：xime-switch fcitx5"
         exit 1
     fi
     exit 0

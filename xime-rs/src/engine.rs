@@ -242,8 +242,7 @@ impl Engine {
         if self.input.len() >= 2 && self.cands.len() < CAND_MAX {
             let mut slot = self.cands.len().min(EMOJI_SLOT);
 
-            for ch in crate::emoji::Keys::get().search(&self.input, EMOJI_CANDS) {
-                let s = ch.to_string();
+            for s in crate::emoji::Keys::get().search(&self.input, EMOJI_CANDS) {
                 if self.cands.iter().any(|x| *x == s) {
                     continue;
                 }

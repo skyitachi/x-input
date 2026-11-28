@@ -71,6 +71,9 @@ pub(crate) struct GlobalInner {
     /// DBus 客户端唯一名 → 它创建的 input context 路径列表。
     /// 客户端断开（唯一名被总线回收）时据此销毁它的全部 IC，避免 busctl tree 残留。
     pub(crate) contexts: HashMap<String, Vec<String>>,
+    /// X11 自绘候选窗。仅 DBus 前端会装；Wayland 前端用 input_popup_surface，
+    /// ibus 前端由面板负责。`None` 表示回退到客户端自绘（`UpdateClientSideUI`）。
+    pub(crate) x11_popup: Option<Arc<crate::x11_popup::Popup>>,
 }
 
 /// 英文态的前缀补全是否开启（`XIME_EN_COMPLETION=1` 时恢复旧行为）。
@@ -97,8 +100,21 @@ impl Global {
                 tag,
                 next_id: 0,
                 contexts: HashMap::new(),
+                x11_popup: None,
             }),
         })
+    }
+
+    /// 装上 X11 自绘候选窗（DBus 前端启动时调用一次）
+    pub(crate) fn set_popup(&self, popup: Option<Arc<crate::x11_popup::Popup>>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.x11_popup = popup;
+        }
+    }
+
+    /// 取弹窗句柄；`None` 表示这个前端不自己画
+    pub(crate) fn popup(&self) -> Option<Arc<crate::x11_popup::Popup>> {
+        self.inner.lock().ok().and_then(|g| g.x11_popup.clone())
     }
 
     pub(crate) fn log(&self, msg: &str) {
@@ -304,6 +320,9 @@ pub(crate) struct CtxInner {
     /// 上一次「按下」是否被消费。松开事件跟着它走，避免「按下吞了、松开没吞」
     /// 导致客户端把字符又插进缓冲区。
     pub(crate) last_consumed: bool,
+    /// 客户端最近一次 `SetCursorRect` 给的光标矩形（根窗口坐标）。
+    /// X11 自绘候选窗靠它定位；`None` 表示客户端还没报过，此时只能回退客户端自绘。
+    pub(crate) cursor: Option<(i32, i32, i32, i32)>,
 }
 
 impl CtxInner {

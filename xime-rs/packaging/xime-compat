@@ -119,9 +119,55 @@ wait_for_xime() {
     return 1
 }
 
+# XIME_BIN 与 xime-both 的约定一致：显式指定就不再去 /usr/bin 找。
+resolve_xime() {
+    if [ -n "${XIME_BIN:-}" ] && [ -x "$XIME_BIN" ]; then
+        printf '%s\n' "$XIME_BIN"
+        return 0
+    fi
+    for _b in /usr/bin/xime /usr/local/bin/xime "${HOME}/.local/bin/xime"; do
+        [ -x "$_b" ] && { printf '%s\n' "$_b"; return 0; }
+    done
+    return 1
+}
+
+# 二进制根本跑不起来时（最常见是 glibc 版本不匹配），先用 --version 拦下来，
+# 把动态链接器的原文打出来；否则只能看到 xime-both 含糊的「前端未能启动」。
+# 只用启动器 / 源码安装时找不到 /usr/bin/xime，此时跳过检查。
+precheck_xime_bin() {
+    _bin=$(resolve_xime) || return 0
+    if _out=$("$_bin" --version 2>&1); then
+        say "  xime 二进制可执行：$_out"
+        return 0
+    else
+        # 在 else 分支里 $? 才是上面那条命令的状态；放到 fi 之后取会变成 0。
+        _rc=$?
+    fi
+    say "  ⚠ xime 二进制无法执行（退出码 $_rc）：" >&2
+    printf '%s\n' "$_out" | head -n 5 | sed 's/^/    /' >&2
+    case "$_out" in
+        *GLIBC_*not\ found*)
+            say "    本机 glibc 比构建机旧。换用旧发行版容器构建的 deb，或在本机源码构建。" >&2
+            ;;
+    esac
+    return 1
+}
+
+# 日志是追加写的，上一次失败的报错会一直留在文件里误导判断。
+# 启动前轮转成 .prev，既清空当次输出，又保留现场可查。
+rotate_logs() {
+    running xime && return 0
+    for _f in "$LOG" "$STATE_DIR/xime-dbus.log"; do
+        [ -s "$_f" ] || continue
+        mv -f "$_f" "$_f.prev" 2>/dev/null || true
+    done
+}
+
 # xime-both 在 X11 会自动只起 DBus 前端；显式传 --dbus-only 更稳。
 # 如果只有裸 xime 二进制（源码安装），参数要换成 --dbus。
 start_xime() {
+    precheck_xime_bin || return 1
+    rotate_logs
     _mode=$(session_type)
     case "$XIME_BOTH" in
         *xime-both)
@@ -240,6 +286,19 @@ show_status() {
     fi
 
     say "进程:"
+    if _bin=$(resolve_xime); then
+        if _v=$("$_bin" --version 2>&1); then
+            say "  xime 二进制: $_bin（$_v）"
+        else
+            say "  xime 二进制: $_bin ⚠ 无法执行"
+            printf '%s\n' "$_v" | head -n 3 | sed 's/^/    /'
+            case "$_v" in
+                *GLIBC_*not\ found*) say "    → 本机 glibc 比构建机旧，需换兼容构建的 deb" ;;
+            esac
+        fi
+    else
+        say "  xime 二进制: 未找到 /usr/bin/xime"
+    fi
     if pgrep -a -x xime >/dev/null 2>&1; then
         pgrep -a -x xime | sed 's/^/  /'
     else

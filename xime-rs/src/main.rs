@@ -2,6 +2,7 @@ mod ngram;
 mod config;
 mod dict;
 mod emoji;
+mod emoji_vec;
 mod en;
 mod engine;
 mod fcitx_dbus;
@@ -18,6 +19,7 @@ mod shm;
 mod single_instance;
 mod ui_slint;
 mod wire;
+mod x11_popup;
 mod zh;
 
 use engine::Engine;
@@ -1744,6 +1746,7 @@ fn usage() {
     println!("  --query 拼音        打印该拼音串的候选与解码代价（调参用）");
     println!("  --render-test PATH [拼音] [页码]  把候选窗渲染成 BMP（可用 --popup/--theme 预览各形态）");
     println!("  --ui-probe PATH [拼音] [scale] [页码]  用 Slint 软件渲染器画候选条写 BMP（可指定缩放/页码）");
+    println!("  --popup-x11-test [x,y] ['候选|候选']  把 X11 自绘候选窗贴到指定位置亮 8 秒（不接 DBus）");
     println!("  --probe             枚举合成器提供的全局对象");
     println!("  --bench             解码性能测试");
     println!("  --keymap-test PATH  解析一份 XKB keymap 并抽查按键");
@@ -1935,6 +1938,10 @@ fn main() {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
         ui_probe(path, input, scale, page, &style);
+        return;
+    }
+    if args.iter().any(|a| a == "--popup-x11-test") {
+        popup_x11_test(&args, style.clone());
         return;
     }
     if args.iter().any(|a| a == "--probe") {
@@ -2302,6 +2309,43 @@ fn render_test(path: &str, input: &str, page: usize, style: &popup::Style, varia
 /// Slint 候选条渲染探针：用 Slint 软件渲染器画一条候选并写 BMP，供肉眼校验。
 /// scale 参数用于验证 HiDPI 缩放（逻辑布局不变，输出物理像素按比例放大）。
 /// 形态/主题跟随命令行 --popup / --popup-cols / --theme。
+/// X11 自绘候选窗的外观自测：不接 DBus，直接把候选条贴到指定位置亮 8 秒。
+/// 用法：`xime --popup-x11-test 200,300 '你好|世界|候选窗'`
+/// 参数可省（默认位置 200,300、三条示例候选）。形态/主题跟随常规选项。
+fn popup_x11_test(args: &[String], style: popup::Style) {
+    let i = args
+        .iter()
+        .position(|a| a == "--popup-x11-test")
+        .unwrap_or(0);
+    let pos = args
+        .get(i + 1)
+        .and_then(|s| {
+            let (x, y) = s.split_once(',')?;
+            Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))
+        })
+        .unwrap_or((200, 300));
+    let cands: Vec<String> = match args.get(i + 2) {
+        Some(s) => s.split('|').map(|x| x.to_string()).collect(),
+        None => vec!["你好".into(), "世界".into(), "候选窗".into()],
+    };
+    let popup = match x11_popup::Popup::spawn(style) {
+        Some(p) => p,
+        None => {
+            eprintln!("xime: X11 自绘候选窗不可用（检查 DISPLAY 与合成器）");
+            std::process::exit(1);
+        }
+    };
+    popup.show((pos.0, pos.1, 2, 20), &cands, 0, popup::Mode::Zh);
+    println!(
+        "候选窗已显示在 {},{}  {} 条候选，8 秒后收起",
+        pos.0,
+        pos.1,
+        cands.len()
+    );
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    popup.hide();
+}
+
 fn ui_probe(path: &str, input: &str, scale: f32, page: usize, style: &popup::Style) {
     dict::init();
     let mut e = Engine::new();

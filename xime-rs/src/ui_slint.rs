@@ -33,6 +33,12 @@ slint::include_modules!();
 const LOGICAL_W: i32 = 1024;
 const LOGICAL_H: i32 = 512;
 
+/// emoji 图片的逻辑边长，必须与 `ui/candidate.slint` 里
+/// `width: seg.is-icon ? Theme.font-size + 4px : 0px` 保持一致（14 + 4）。
+/// Rust 侧按这个逻辑尺寸乘 scale 生成物理像素图，Slint 再 1:1 贴上去，
+/// 避免它自己用最近邻放大（HiDPI 下会看到明显的格子）。
+const EMOJI_LOGICAL: f32 = 18.0;
+
 struct SlintPlatform {
     window: Rc<MinimalSoftwareWindow>,
     start: Instant,
@@ -73,16 +79,47 @@ fn to_slint_color(pm: u32) -> slint::Color {
 ///
 /// Slint 的软件渲染器只认轮廓字体，彩色的 CBDT 位图交给它只会描出黑色外形，
 /// 所以这里直接把自带图集里的像素搬进 Image，由 .slint 按段当图片画。
-fn emoji_image(ch: char) -> Option<slint::Image> {
+///
+/// `px` 是**物理像素**边长（逻辑尺寸 × scale）。图集一格 24px，按目标像素做
+/// 双线性重采样：Slint 对图片的缩放是最近邻，直接用 24px 源在 2x 屏上放大
+/// 会呈现明显的方块，先在这里算好就能按 1:1 贴图。
+fn emoji_image(ch: char, px: i32) -> Option<slint::Image> {
+    // 矢量优先：COLRv0 轮廓按「逻辑尺寸 × scale」现算，任意 DPI 都是原生清晰度
+    if crate::emoji_vec::has(ch as u32) {
+        if let Some(r) = crate::emoji_vec::render(ch as u32, px) {
+            let n = r.w as u32;
+            let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(n, n);
+            let dst = buf.make_mut_bytes();
+            for (i, p) in r.argb.iter().enumerate() {
+                let a = p >> 24;
+                if a == 0 {
+                    continue;
+                }
+                let un = |v: u32| ((v * 255 / a).min(255)) as u8;
+                let o = i * 4;
+                dst[o] = un((p >> 16) & 0xFF);
+                dst[o + 1] = un((p >> 8) & 0xFF);
+                dst[o + 2] = un(p & 0xFF);
+                dst[o + 3] = a as u8;
+            }
+            return Some(slint::Image::from_rgba8(buf));
+        }
+    }
+
+    // 回退：CBDT 位图图集（矢量表缺这个码点时）
     let g = crate::emoji::Glyphs::get();
     let (cell, _) = g.lookup(ch as u32)?;
-    let n = g.cell.max(1) as u32;
+    let n = px.clamp(1, 256) as u32;
     let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(n, n);
     let dst = buf.make_mut_bytes();
+    let step = g.cell as f32 / n as f32;
 
     for y in 0..n as i32 {
+        // 采样点取像素中心，避免整体偏移半个源像素
+        let fy = (y as f32 + 0.5) * step - 0.5;
         for x in 0..n as i32 {
-            let p = g.pixel(cell, x, y);
+            let fx = (x as f32 + 0.5) * step - 0.5;
+            let p = g.bilerp(cell, fx, fy);
             let a = (p >> 24) & 0xFF;
             if a == 0 {
                 continue; // 缓冲初始就是全 0
@@ -100,7 +137,10 @@ fn emoji_image(ch: char) -> Option<slint::Image> {
 
 /// 把一条候选切成若干段：连续的普通字符合成一个文本段，emoji 各自成图片段。
 /// 绝大多数候选不含 emoji，结果就是「一个文本段」，与改造前完全一样。
-fn segments_of(text: &str) -> ModelRc<Seg> {
+///
+/// 变体选择符（VS16/VS15）不参与分段：它只影响客户端选彩色还是文字表现，
+/// Slint 没有它的字形，塞进文本段会渲染成一个豆腐块。
+fn segments_of(text: &str, px: i32) -> ModelRc<Seg> {
     let mut segs: Vec<Seg> = Vec::new();
     let mut run = String::new();
 
@@ -117,7 +157,10 @@ fn segments_of(text: &str) -> ModelRc<Seg> {
     }
 
     for ch in text.chars() {
-        match emoji_image(ch) {
+        if ch == crate::emoji::VS16 || ch == crate::emoji::VS15 {
+            continue;
+        }
+        match emoji_image(ch, px) {
             Some(img) => {
                 flush(&mut run, &mut segs);
                 segs.push(Seg {
@@ -258,9 +301,12 @@ impl SlintUi {
     pub fn render(&mut self, cands: &[String], has_prev: bool, has_next: bool) -> (i32, i32) {
         self.ui.set_has_prev(has_prev);
         self.ui.set_has_next(has_next);
+        // emoji 图片按物理像素生成：Slint 对图片缩放是最近邻，交给它放大 2x 会成块
+        let emoji_px = (EMOJI_LOGICAL * self.scale).round().max(1.0) as i32;
         match self.layout {
             Layout::Horizontal | Layout::Vertical => {
-                let model: Vec<ModelRc<Seg>> = cands.iter().map(|s| segments_of(s)).collect();
+                let model: Vec<ModelRc<Seg>> =
+                    cands.iter().map(|s| segments_of(s, emoji_px)).collect();
                 self.ui.set_candidates(ModelRc::from(Rc::new(VecModel::from(model))));
             }
             Layout::Grid => {
@@ -271,7 +317,8 @@ impl SlintUi {
                 let row_models: Vec<ModelRc<ModelRc<Seg>>> = cands
                     .chunks(cols)
                     .map(|row| {
-                        let v: Vec<ModelRc<Seg>> = row.iter().map(|s| segments_of(s)).collect();
+                        let v: Vec<ModelRc<Seg>> =
+                            row.iter().map(|s| segments_of(s, emoji_px)).collect();
                         ModelRc::from(Rc::new(VecModel::from(v)))
                     })
                     .collect();
