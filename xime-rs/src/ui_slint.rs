@@ -498,11 +498,15 @@ impl SlintUi {
             Layout::Grid => {
                 let cols = self.cols.max(1) as usize;
                 let rows: Vec<&[f32]> = widths.chunks(cols).collect();
+                // 网格里格子是等宽的（render 按本页最长候选统一设 grid-cell-w），
+                // 行宽是 n × cell 而不是这一行自己那几条的宽度之和：某行若有短词，
+                // 按 widths 求和会估窄，然后贴边重画一轮。这里直接用同一个函数。
+                let cell = grid_cell_w(cands, item_pad);
                 let w = pad_x * 2.0
                     + rows
                         .iter()
                         .map(|r| {
-                            r.iter().sum::<f32>() + item_gap * r.len().saturating_sub(1) as f32
+                            cell * r.len() as f32 + item_gap * r.len().saturating_sub(1) as f32
                         })
                         .fold(0.0, f32::max);
                 let n = rows.len() as f32;
