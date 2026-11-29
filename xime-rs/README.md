@@ -716,10 +716,12 @@ DBus 前端默认走协议里的 `ClientSideInputPanel`：候选窗交给客户�
 而且没有序号。
 
 X11 下现在默认改由 xime 自己画（`src/x11_popup.rs`）：一个 override-redirect 的
-32 位 ARGB 窗口，位置取客户端 `SetCursorRect` 给的光标矩形，像素仍由
-`popup::measure` / `popup::paint` 产出——和 Wayland 那条链完全同一套渲染，
-所以形态、配色、序号在两端一致。不抢焦点、不进 WM，也不发
-`UpdateClientSideUI`（否则会和客户端自绘叠成两层）；提交/失焦/密码框自动收窗。
+32 位 ARGB 窗口，位置取客户端 `SetCursorRect` 给的光标矩形。渲染默认走 **Slint
+软件渲染**（与 Wayland 前端同一套 `.slint` 布局 + 系统字体，支持 HiDPI），
+所以形态、配色、序号在两端一致。`XIME_POPUP_RENDER=canvas` 可显式回退到构建期
+烘焙的 8bpp 字形图集（`render::Canvas`，固定 18px）；Slint 初始化失败时也会自动回退。
+不抢焦点、不进 WM，也不发 `UpdateClientSideUI`（否则会和客户端自绘叠成两层）；
+提交/失焦/密码框自动收窗。
 
 ```sh
 xime --popup-x11-test 400,400 '你好|世界|候选窗'   # 不接 DBus，直接看外观

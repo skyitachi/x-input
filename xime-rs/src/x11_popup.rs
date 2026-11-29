@@ -4,8 +4,8 @@
 //! `ClientSideInputPanel`），观感由各应用自己的 Qt/GTK 主题决定——同一个输入法
 //! 在终端、WPS、微信里长得完全不一样，而且普遍没有序号、间距也随应用变。
 //!
-//! 这里把 Wayland 那条已经调好的渲染链搬到 X11：`popup::measure` + `popup::paint`
-//! （画进 `render::Canvas`）本来就与平台无关，Slint 只是 Wayland 那层的包装。
+//! 这里把 Wayland 那条已经调好的渲染链搬到 X11：默认同样走 Slint 软件渲染，
+//! Canvas（`popup::measure` + `popup::paint`）只在 Slint 初始化失败或显式 opt-out 时回退。
 //! 于是候选窗的外观回到 xime 自己手里，X11 和 Wayland 一致。
 //!
 //! 窗口形态：
@@ -105,7 +105,7 @@ struct Win {
     size: (u16, u16),
     mapped: bool,
     pixels: Vec<u32>,
-    /// 可选：Slint 离屏渲染器。`XIME_POPUP_RENDER=slint` 时启用，默认 None 走 Canvas。
+    /// Slint 离屏渲染器，默认启用；`XIME_POPUP_RENDER=canvas` 时置 None 走位图图集。
     ui: Option<SlintUi>,
 }
 
@@ -174,11 +174,16 @@ impl Win {
         // 借用到这里结束，才允许把 conn 移进结构体
         let _ = screen;
 
-        // 渲染后端开关：默认沿用 Canvas（atlas 位图，固定 18px）。
-        // 设 XIME_POPUP_RENDER=slint 则改用 Slint 软件渲染器——字体来自系统、
-        // 按 scale 光栅化，不再受图集分辨率限制。产物同样是 ARGB8888 的 Vec<u32>，
-        // 所以后续 configure_window / blit 一行都不用改。
-        let ui = if std::env::var("XIME_POPUP_RENDER").ok().as_deref() == Some("slint") {
+        // 渲染后端：默认 Slint 软件渲染（系统字体 + HiDPI），与 Wayland 前端一致。
+        // Canvas 位图图集只作初始化失败回退，或显式 XIME_POPUP_RENDER=canvas 时启用。
+        // 两条路产物都是 ARGB8888 的 Vec<u32>，后续 configure_window / blit 不用改。
+        let backend = std::env::var("XIME_POPUP_RENDER")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        let force_canvas = matches!(backend.as_deref(), Some("canvas" | "legacy" | "atlas"));
+        let ui = if force_canvas {
+            None
+        } else {
             let scale = std::env::var("XIME_SCALE")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
@@ -186,16 +191,14 @@ impl Win {
                 .unwrap_or(1.0);
             match SlintUi::new(scale, &style) {
                 Some(u) => {
-                    eprintln!("xime-dbus: 候选窗改用 Slint 渲染（scale={scale}）");
+                    eprintln!("xime-dbus: 候选窗使用 Slint 软件渲染（scale={scale}）");
                     Some(u)
                 }
                 None => {
-                    eprintln!("xime-dbus: Slint 平台初始化失败，候选窗回退 Canvas");
+                    eprintln!("xime-dbus: Slint 初始化失败，候选窗回退 Canvas 位图图集");
                     None
                 }
             }
-        } else {
-            None
         };
 
         Ok(Win {

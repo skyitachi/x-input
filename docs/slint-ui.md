@@ -161,3 +161,12 @@ XIME_SCALE=2 ./target/release/xime --verbose
   列位置是编译期常量，动态列数只能退化为「竖排套横排」的嵌套布局）。
 - `set_cursor_rect`（应用报告光标位置）事件仍未在 `on_im` 中处理，popup 定位完全
   依赖合成器的隐式行为。
+
+## 9. X11 / DBus 前端也默认走 Slint
+
+`src/x11_popup.rs` 的自绘候选窗与 Wayland 前端共用同一套 `SlintUi`：默认启用 Slint
+软件渲染，系统字体按 `XIME_SCALE` 光栅化，产物仍是 ARGB8888 的 `Vec<u32>`，
+后续 `configure_window` / `blit` 完全不变。`XIME_POPUP_RENDER=canvas|legacy|atlas`
+只作为显式 opt-out，回退到构建期烘焙的 8bpp 字形图集（`render::Canvas`，固定 18px）；
+Slint 平台初始化失败时也会自动回退。因此 X11 下不再需要开关就能获得与 Wayland
+一致的形态、配色、序号和 HiDPI 缩放。
