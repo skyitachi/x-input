@@ -34,6 +34,7 @@ use x11rb::protocol::Event;
 
 use crate::popup::{self, Mode, Style};
 use crate::render::Canvas;
+use crate::ui_slint::SlintUi;
 
 /// 候选窗与光标之间的间隙
 const GAP: i32 = 2;
@@ -104,6 +105,8 @@ struct Win {
     size: (u16, u16),
     mapped: bool,
     pixels: Vec<u32>,
+    /// 可选：Slint 离屏渲染器。`XIME_POPUP_RENDER=slint` 时启用，默认 None 走 Canvas。
+    ui: Option<SlintUi>,
 }
 
 impl Win {
@@ -171,6 +174,30 @@ impl Win {
         // 借用到这里结束，才允许把 conn 移进结构体
         let _ = screen;
 
+        // 渲染后端开关：默认沿用 Canvas（atlas 位图，固定 18px）。
+        // 设 XIME_POPUP_RENDER=slint 则改用 Slint 软件渲染器——字体来自系统、
+        // 按 scale 光栅化，不再受图集分辨率限制。产物同样是 ARGB8888 的 Vec<u32>，
+        // 所以后续 configure_window / blit 一行都不用改。
+        let ui = if std::env::var("XIME_POPUP_RENDER").ok().as_deref() == Some("slint") {
+            let scale = std::env::var("XIME_SCALE")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0);
+            match SlintUi::new(scale, &style) {
+                Some(u) => {
+                    eprintln!("xime-dbus: 候选窗改用 Slint 渲染（scale={scale}）");
+                    Some(u)
+                }
+                None => {
+                    eprintln!("xime-dbus: Slint 平台初始化失败，候选窗回退 Canvas");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Win {
             conn,
             win,
@@ -182,6 +209,7 @@ impl Win {
             size: (1, 1),
             mapped: false,
             pixels: Vec::new(),
+            ui,
         })
     }
 
@@ -221,6 +249,7 @@ impl Win {
         if cands.is_empty() {
             return self.hide();
         }
+        let trace = std::env::var_os("XIME_POPUP_TRACE").is_some();
         // 屏幕装不下就少显示几条：从尾部砍，但保证选中项一定在
         let mut shown: Vec<String> = cands.iter().take(MAX_ITEMS).cloned().collect();
         let (mut w, mut h) = self.measure(&shown);
@@ -235,9 +264,38 @@ impl Win {
             return self.hide();
         }
 
-        let mut canvas = Canvas::new(w, h);
-        popup::paint(&mut canvas, &shown, &self.style, mode);
-        self.pixels = canvas.px;
+        // 两条路径都产出 ARGB8888 的像素数组，尺寸也都在这里最终确定。
+        match self.ui.as_mut() {
+            Some(ui) => {
+                // 上面那轮裁剪用的是 Canvas 度量（atlas 18px 定宽），Slint 走系统字体、
+                // 还可能带 scale，实际宽度与估算并不一致——2x 下 6 条长候选实测画到
+                // 3236px，比 2560 的屏幕还宽，右侧直接被推出屏外。所以画完必须按**真实**
+                // 宽度再裁一次：从尾部丢候选重画，保证选中项还在。
+                let mut n = shown.len();
+                let (mut rw, mut rh) = ui.render(&shown, false, false);
+                while rw > max_w && n > 1 && n > sel + 1 {
+                    n -= 1;
+                    shown.truncate(n);
+                    let (w2, h2) = ui.render(&shown, false, false);
+                    rw = w2;
+                    rh = h2;
+                }
+                if rw <= 0 || rh <= 0 {
+                    return self.hide();
+                }
+                if trace {
+                    eprintln!("xime-dbus: [popup] slint 渲染 {rw}x{rh}（上限 {max_w}）");
+                }
+                self.pixels = ui.out().to_vec();
+                w = rw;
+                h = rh;
+            }
+            None => {
+                let mut canvas = Canvas::new(w, h);
+                popup::paint(&mut canvas, &shown, &self.style, mode);
+                self.pixels = canvas.px;
+            }
+        }
         self.size = (w as u16, h as u16);
 
         let (cx, cy, _cw, ch) = rect;

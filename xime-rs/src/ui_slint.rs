@@ -8,8 +8,17 @@
 //!
 //! 尺寸的确定：MinimalSoftwareWindow 不会根据内容自动撑开，而 .slint 的
 //! preferred-width 对含 for 循环的布局求值不可靠（实测会给出 22px 这种
-//! 明显偏小的值）。因此改为先在一块足够大的画布上渲染，再扫描 alpha 通道
-//! 求非透明内容的包围盒——panel 是不透明的圆角矩形，包围盒就是它的范围。
+//! 明显偏小的值）。因此改为渲染后扫描 alpha 通道求非透明内容的包围盒——
+//! panel 是不透明的圆角矩形，包围盒就是它的范围。
+//!
+//! 画布大小按内容给：先用候选文本长度估个逻辑尺寸（只画这一小块），渲染完
+//! 若包围盒贴到画布边缘，说明被裁了，就把该维度翻倍重画，最多几轮。
+//!
+//! 早先固定 1024×512 的画布有两个毛病：一是像素浪费（一条 404×38 的候选条
+//! 只用到 3% 的面积，2 MiB 缓冲 vs 现在的 63 KiB）；二是 1024 逻辑像素是硬
+//! 上限，长候选会被直接裁掉。注意省下的主要是「清屏 + alpha 扫描」这点开销
+//! （百万级像素也就几百微秒），真正的大头是 Slint 的排版与字形光栅，与画布
+//! 大小无关——所以这项改动换来的是正确性和内存，不是肉眼可见的延迟下降。
 //!
 //! 形态与主题：layout（横排/竖排/网格）、列数、颜色、度量都从 popup::Style
 //! 映射进 .slint 的 Theme global 与组件属性，配置热重载时经 reload 重新写入。
@@ -27,11 +36,16 @@ use crate::popup::Style;
 
 slint::include_modules!();
 
-/// 逻辑画布尺寸（逻辑像素，scale=1 时的取值）。横排单行最宽也就十几条候选；
-/// 竖排/网格最多 9 条，9×行高(26) + 间距 ≈ 262px 高，所以高给到 512 留足余量。
-/// 物理画布 = 逻辑画布 × scale，在高 DPI 屏上字体/间距按比例放大而不裁切。
-const LOGICAL_W: i32 = 1024;
-const LOGICAL_H: i32 = 512;
+/// 画布尺寸的上限（逻辑像素）。每次贴边增长最多翻倍，撞上限后就接受裁剪，
+/// 只为防止异常输入（超长候选 / 巨量候选）把画布撑到 OOM。
+const MAX_LOGICAL_W: f32 = 4096.0;
+const MAX_LOGICAL_H: f32 = 2048.0;
+/// 首次渲染的最小画布（逻辑像素）。比一条候选略小，宁可少画不可多画——
+/// 少了只是多一轮重画，多了则是整块画布的白算。
+const MIN_LOGICAL_W: f32 = 96.0;
+const MIN_LOGICAL_H: f32 = 40.0;
+/// 估小了之后的增长轮数上限（96 → 4096 只需 6 轮，给 8 足够）。
+const MAX_GROW_PASSES: usize = 8;
 
 /// emoji 图片的逻辑边长，必须与 `ui/candidate.slint` 里
 /// `width: seg.is-icon ? Theme.font-size + 4px : 0px` 保持一致（14 + 4）。
@@ -252,7 +266,7 @@ pub struct SlintUi {
     ui: CandidateBar,
     /// 当前缩放因子（逻辑像素 → 物理像素）
     scale: f32,
-    /// 物理画布尺寸 = ceil(逻辑画布 × scale)
+    /// 当前物理画布尺寸（按内容估算，见 render 的增长逻辑）；0 表示尚未分配
     canvas_w: i32,
     canvas_h: i32,
     /// 大画布的渲染缓冲（预乘 RGBA8），按物理像素分配
@@ -285,10 +299,11 @@ impl SlintUi {
         let mut sl = SlintUi {
             window,
             ui,
-            // 设成 0.0 强制首次 set_scale 走完整分配（包括 scale=1.0 的情况）
+            // 设成 0.0 强制首次 set_scale 生效（包括 scale=1.0 的情况）
             scale: 0.0,
-            canvas_w: LOGICAL_W,
-            canvas_h: LOGICAL_H,
+            // 0 表示画布未分配，首次 render 时按内容估算
+            canvas_w: 0,
+            canvas_h: 0,
             buf: Vec::new(),
             out: Vec::new(),
             out_w: 0,
@@ -309,7 +324,7 @@ impl SlintUi {
         write_style(&self.ui, style, self.layout, self.cols);
     }
 
-    /// 设置缩放因子。通知 Slint 按逻辑像素布局，并按物理像素重新分配画布。
+    /// 设置缩放因子。通知 Slint 按逻辑像素布局，并丢弃旧画布待下次按需重建。
     /// scale 来自合成器（fractional scale / wl_output）或 XIME_SCALE 环境变量。
     pub fn set_scale(&mut self, scale: f32) {
         // 过滤非法值；1.0~4.0 之外的极端缩放在真实显示器上不出现，夹紧防止 OOM。
@@ -323,12 +338,10 @@ impl SlintUi {
         self.window.window().dispatch_event(WindowEvent::ScaleFactorChanged {
             scale_factor: scale,
         });
-        self.canvas_w = (LOGICAL_W as f32 * scale).ceil() as i32;
-        self.canvas_h = (LOGICAL_H as f32 * scale).ceil() as i32;
-        self.buf = vec![
-            PremultipliedRgbaColor { red: 0, green: 0, blue: 0, alpha: 0 };
-            (self.canvas_w * self.canvas_h) as usize
-        ];
+        // 画布尺寸由内容决定，缩放变了只需让下一帧重新估算（清空即触发重建）。
+        self.canvas_w = 0;
+        self.canvas_h = 0;
+        self.buf = Vec::new();
     }
 
     pub fn scale(&self) -> f32 {
@@ -368,47 +381,209 @@ impl SlintUi {
             }
         }
 
-        // 在物理画布上渲染。set_size 传物理尺寸，Slint 已知道 scale，
-        // 会把逻辑布局放大到这块物理画布上（字体、圆角、间距都按比例）。
-        let (cw, ch) = (self.canvas_w, self.canvas_h);
+        // 画布按内容给：先估逻辑尺寸，渲染后若包围盒贴到边缘就说明被裁了，
+        // 把该维度翻倍重画。绝大多数情况下第一轮就命中，只画实际内容那么大。
+        // （panel 贴在 0,0，所以包围盒左上角恒为原点，只需看右下角。）
+        let (mut lw, mut lh) = self.estimate(cands, has_prev, has_next);
+        // 估算准不准只能靠观察重画次数；排查「怎么画了两轮」时打开 XIME_POPUP_TRACE
+        let trace = std::env::var_os("XIME_POPUP_TRACE").is_some();
+        let mut last = (0, 0);
+        for pass in 1..=MAX_GROW_PASSES {
+            let (cw, ch) = self.ensure_canvas(lw, lh);
+            let Some((x1, y1)) = self.draw_bbox(cw, ch) else {
+                // 无内容：清空输出
+                self.out.clear();
+                self.out_w = 0;
+                self.out_h = 0;
+                return (0, 0);
+            };
+            let clip_x = x1 >= cw - 1;
+            let clip_y = y1 >= ch - 1;
+            if trace {
+                eprintln!(
+                    "xime: [slint] 第 {pass} 轮 画布 {cw}x{ch} 内容 {}x{} 贴边 x={clip_x} y={clip_y}",
+                    x1 + 1,
+                    y1 + 1
+                );
+            }
+            if !clip_x && !clip_y {
+                return self.crop(x1, y1, cw);
+            }
+            last = (x1, y1);
+            // 只在真的贴边的那一维上翻倍，另一维保持——避免无谓地把画布面积翻番
+            let mut grew = false;
+            if clip_x && lw < MAX_LOGICAL_W {
+                lw = (lw * 2.0).min(MAX_LOGICAL_W);
+                grew = true;
+            }
+            if clip_y && lh < MAX_LOGICAL_H {
+                lh = (lh * 2.0).min(MAX_LOGICAL_H);
+                grew = true;
+            }
+            // 已到上限：接受裁剪，不再重画
+            if !grew {
+                return self.crop(last.0, last.1, cw);
+            }
+        }
+        self.crop(last.0, last.1, self.canvas_w)
+    }
+
+    /// 按候选内容估算需要的逻辑画布尺寸。
+    ///
+    /// 这里不做精确排版（真排版在 Slint 里），只求「略微高估」：估小了会多一轮
+    /// 重画，估大了只是多画几条空白像素列。系数按实测标定（font=14、1x）：
+    /// 汉字 14px/字（1em）、半角约 0.56em、emoji 约 22px、序号「1.」约 15px。
+    fn estimate(&self, cands: &[String], has_prev: bool, has_next: bool) -> (f32, f32) {
+        let th = self.ui.global::<Theme>();
+        let font = th.get_font_size();
+        let row_h = th.get_row_height();
+        let pad_x = th.get_pad_x();
+        let pad_y = th.get_pad_y();
+        let item_pad = th.get_item_pad_x();
+        let item_gap = th.get_item_gap();
+        let row_gap = th.get_row_gap();
+        // 翻页箭头是 font-2 的单个符号
+        let arrow_w = (font - 2.0) * 0.6 + item_gap;
+        // 竖排/网格里上下各一行箭头
+        let arrow_h = if has_prev || has_next { font - 2.0 + row_gap } else { 0.0 };
+
+        // 单条候选宽度 = 内边距 + 序号（font-2 的数字加点）+ 各段 + 段间距 3px
+        let widths: Vec<f32> = cands
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let seq_w = (i.to_string().len() as f32 + 1.0) * (font - 2.0) * 0.62;
+                let mut w = item_pad * 2.0 + seq_w + 3.0;
+                for ch in text.chars() {
+                    w += if crate::emoji_vec::has(ch as u32)
+                        || crate::emoji::Glyphs::get().lookup(ch as u32).is_some()
+                    {
+                        font + 8.0
+                    } else if ch.is_ascii() {
+                        font * 0.56
+                    } else {
+                        font
+                    };
+                }
+                w
+            })
+            .collect();
+
+        let (mut w, mut h) = match self.layout {
+            Layout::Horizontal => {
+                // 横排箭头在行内，不影响高度
+                let mut w = pad_x * 2.0;
+                if has_prev {
+                    w += arrow_w;
+                }
+                if has_next {
+                    w += arrow_w;
+                }
+                for (i, cw) in widths.iter().enumerate() {
+                    if i > 0 {
+                        w += item_gap;
+                    }
+                    w += cw;
+                }
+                (w, row_h + pad_y * 2.0)
+            }
+            Layout::Vertical => {
+                let w = pad_x * 2.0 + widths.iter().copied().fold(0.0, f32::max);
+                let n = cands.len() as f32;
+                let h = pad_y * 2.0 + arrow_h * 2.0
+                    + n * row_h
+                    + (n - 1.0).max(0.0) * row_gap;
+                (w, h)
+            }
+            Layout::Grid => {
+                let cols = self.cols.max(1) as usize;
+                let rows: Vec<&[f32]> = widths.chunks(cols).collect();
+                let w = pad_x * 2.0
+                    + rows
+                        .iter()
+                        .map(|r| {
+                            r.iter().sum::<f32>() + item_gap * r.len().saturating_sub(1) as f32
+                        })
+                        .fold(0.0, f32::max);
+                let n = rows.len() as f32;
+                let h = pad_y * 2.0 + arrow_h * 2.0
+                    + n * row_h
+                    + (n - 1.0).max(0.0) * row_gap;
+                (w, h)
+            }
+        };
+        // 留 2px 余量：估得刚好时，贴着边缘的像素容易被误判成「被裁」而多画一轮
+        w += 2.0;
+        h += 2.0;
+        (
+            w.clamp(MIN_LOGICAL_W, MAX_LOGICAL_W),
+            h.clamp(MIN_LOGICAL_H, MAX_LOGICAL_H),
+        )
+    }
+
+    /// 按逻辑尺寸分配物理画布（尺寸没变就复用并清零），返回物理宽高。
+    fn ensure_canvas(&mut self, logical_w: f32, logical_h: f32) -> (i32, i32) {
+        let cw = ((logical_w * self.scale).ceil() as i32).max(1);
+        let ch = ((logical_h * self.scale).ceil() as i32).max(1);
+        if self.canvas_w != cw || self.canvas_h != ch || self.buf.len() != (cw * ch) as usize {
+            self.canvas_w = cw;
+            self.canvas_h = ch;
+            self.buf = vec![
+                PremultipliedRgbaColor { red: 0, green: 0, blue: 0, alpha: 0 };
+                (cw * ch) as usize
+            ];
+        } else {
+            // 复用旧缓冲时必须先清空：上一帧的像素会被 alpha 包围盒算进来
+            for p in self.buf.iter_mut() {
+                *p = PremultipliedRgbaColor { red: 0, green: 0, blue: 0, alpha: 0 };
+            }
+        }
+        (cw, ch)
+    }
+
+    /// 在给定物理画布上画一帧，返回内容包围盒的右下角（左上角恒为 0,0）。
+    /// None 表示整块画布全透明，即没有可显示的内容。
+    fn draw_bbox(&mut self, cw: i32, ch: i32) -> Option<(i32, i32)> {
+        // set_size 传物理尺寸，Slint 已知道 scale，会把逻辑布局放大到这块
+        // 物理画布上（字体、圆角、间距都按比例）。
         self.window.window().set_size(PhysicalSize::new(cw as u32, ch as u32));
         self.window.request_redraw();
         let win = self.window.clone();
+        let buf = &mut self.buf[..];
         win.draw_if_needed(|renderer| {
-            renderer.render(&mut self.buf[..], cw as usize);
+            renderer.render(buf, cw as usize);
         });
 
-        // 扫描 alpha 求内容包围盒（panel 不透明，其余全透明）。
-        let (mut x0, mut y0, mut x1, mut y1) = (cw, ch, -1, -1);
+        let (mut x1, mut y1) = (-1, -1);
         for y in 0..ch {
             let row = (y * cw) as usize;
             for x in 0..cw {
                 if self.buf[row + x as usize].alpha > 0 {
-                    if x < x0 { x0 = x; }
-                    if x > x1 { x1 = x; }
-                    if y < y0 { y0 = y; }
-                    if y > y1 { y1 = y; }
+                    if x > x1 {
+                        x1 = x;
+                    }
+                    if y > y1 {
+                        y1 = y;
+                    }
                 }
             }
         }
         if x1 < 0 {
-            // 无内容：清空输出
-            self.out.clear();
-            self.out_w = 0;
-            self.out_h = 0;
-            return (0, 0);
+            None
+        } else {
+            Some((x1, y1))
         }
+    }
 
-        // 裁出内容区并转 ARGB8888（预乘值原样搬运，不二次预乘）。
-        let w = x1 - x0 + 1;
-        let h = y1 - y0 + 1;
+    /// 把包围盒内的像素裁成 ARGB8888 输出（预乘值原样搬运，不二次预乘）。
+    fn crop(&mut self, x1: i32, y1: i32, cw: i32) -> (i32, i32) {
+        let (w, h) = (x1 + 1, y1 + 1);
         self.out.clear();
         self.out.reserve((w * h) as usize);
-        for y in y0..=y1 {
+        for y in 0..h {
             let row = (y * cw) as usize;
-            for x in x0..=x1 {
-                let p = &self.buf[row + x as usize];
-                self.out.push(to_argb(*p));
+            for x in 0..w {
+                self.out.push(to_argb(self.buf[row + x as usize]));
             }
         }
         self.out_w = w;
