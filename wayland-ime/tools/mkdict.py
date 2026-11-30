@@ -29,7 +29,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(ROOT, ".cache", "dict")
 OUT = os.path.join(ROOT, "src", "dict_gen.h")
 
-MAX_SAME_KEY = 6            # 同一拼音最多保留多少候选（必须与 engine.rs 的 HITS 一致）
+MAX_SAME_CHAR = 20          # 同一拼音键保留多少单字候选（见 engine.rs 的 HITS_SINGLE）
+MAX_SAME_KEY = 6            # 同一拼音键保留多少词候选（必须与 engine.rs 的 HITS 一致）
+EXTRA_CHAR_RANK = 4000      # 单字第 7 个起的槽位只给「组词量前 4000」的字，挡生僻字
 MAX_LEN_CLASSES = 3         # 同一键内优先保证几个不同字数各有一条
 MAX_INITIALS_WORDS = 32000  # 简拼索引最多收录多少词条
 MAX_INI_PER_KEY = 4         # 同一简拼串保留几个候选（nh -> 你好/南海/女孩/...）
@@ -402,6 +404,21 @@ def build_rows():
     for ch, _ in sorted(char_freq.items(), key=lambda kv: -kv[1])[:COMMON_CHAR_RANK]:
         common_chars.add(ch)
 
+    # 单字「常用度」另算一套：按「出现在多少词组里」排，而不是单字计数。
+    #
+    # 单字计数这套在 jieba 词表里是失真的：它对每个生僻字也给几千次，
+    # 槸 27455 与 衣 27275 几乎同分、排名 1109 与 1118，靠它根本分不出常用字。
+    # 一个字到底常用不常用，看它组词多不多更可靠——槸 几乎不组词，
+    # 衣/艺/宜 则出现在衣服/艺术/便宜里，量级差三四个数量级。
+    # 这套排序只用于「单字候选的前 N 个之外还能再放几个」这道门，
+    # 不动 clean_word（那是既有行为，改它会牵动词条收录）。
+    char_usage = defaultdict(int)
+    for w, n in freqs.items():
+        if len(w) > 1 and all(is_han(c) for c in w):
+            for c in set(w):
+                char_usage[c] += n
+    by_usage = {c for c, _ in sorted(char_usage.items(), key=lambda kv: -kv[1])[:EXTRA_CHAR_RANK]}
+
     def clean_word(word):
         """没有语料证据的词，必须全部由常用字组成；有证据的照收（可能是专名）。"""
         return all(c in common_chars for c in word)
@@ -511,22 +528,44 @@ def build_rows():
         # 键是拼音串，"yue" 既可以是单字（月/越/约）也可以是双字词（余额/豫鄂）。
         # 单字的词频比词组高一个量级，纯按词频取前 N 条时整个键会被单字占满，
         # 余额这类词永远进不了候选——用户看到的就是「基本词没有」。
-        # 所以先保证每个字数类各留一条最好的，再按词频补满剩余槽位。
-        # 只对「同键存在多种字数」的情况生效：像 "yizhi" 全是双字词，行为不变。
+        # 所以先保证每个字数类各留一条最好的，再按字数分别配额补满。
+        #
+        # 单字与词分开配额：单字的候选价值随深度衰减得很慢（打 "yi" 找不到
+        # 「义/医/衣」是硬伤），而词到第 6 个基本就是噪声了。原先共用 6 个槽位时
+        # 单字被自己的高频挤到只剩 5~6 个，一个音节几十个常用字，翻到底也找不到。
+        # 单字配额由 engine.rs 的 HITS_SINGLE 在「输入恰好一个完整音节」时用满。
+        cap = MAX_SAME_CHAR + MAX_SAME_KEY
         picked, have_len = [], set()
         for r in rows:
-            if len(picked) >= MAX_SAME_KEY:
+            if len(picked) >= cap:
                 break
             if r[4] not in have_len and len(have_len) < MAX_LEN_CLASSES:
                 picked.append(r)
                 have_len.add(r[4])
+        n_char = sum(1 for r in picked if r[4] == 1)
+        n_word = len(picked) - n_char
         for r in rows:
-            if len(picked) >= MAX_SAME_KEY:
+            if len(picked) >= cap:
                 break
-            if r not in picked:
-                picked.append(r)
+            if r in picked:
+                continue
+            if r[4] == 1:
+                if n_char >= MAX_SAME_CHAR:
+                    continue
+                # 前 MAX_SAME_KEY 个单字照旧（它们就是本音节最高频的几个，窄候选
+                # 窗口下用户真正会选的都在这几个里）；再往后的槽位只收常用字。
+                # 不加这层，扩出来的 20 个槽位会被读音表里的生僻字填满——
+                # 实测「一」这个键多出 㟥/乢/俫 这类字，图集白长 1271 个字形。
+                if n_char >= MAX_SAME_KEY and r[1] not in by_usage:
+                    continue
+                n_char += 1
+            else:
+                if n_word >= MAX_SAME_KEY:
+                    continue
+                n_word += 1
+            picked.append(r)
         picked.sort(key=lambda r: -r[2])
-        final.extend(picked[:MAX_SAME_KEY])
+        final.extend(picked)
     final.sort(key=lambda r: (r[0], -r[2]))
 
     syllables = set()

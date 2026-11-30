@@ -30,6 +30,22 @@ const BEST: usize = 27; // 每个位置保留几条路径（决定候选总数�
 const EDGES: usize = 96; // 每个位置最多几条边
 const MAX_KEY: usize = 32; // 词条拼音键最长字节数
 
+/// 输入恰好是一个完整音节时（`ni`、`shi`、`liang`），同音候选的上限。
+///
+/// HITS=6 是为「网格搜索」定的：每个位置都取 6 条同音边，再乘上位置数就是
+/// 边总量，取大了整句解码直接翻倍。但单音节只有一层网格、一条边就结束，
+/// 放宽的代价是几十次字典遍历（微秒级），收益却是候选窗能翻出第二、第三页字。
+/// 「一」这个音节常用字超过 30 个，6 条只够铺满一页，用户翻到底也找不到
+/// 「亦」「疑」「仪」。
+///
+/// 值必须等于 mkdict.py 的 `MAX_SAME_CHAR + MAX_SAME_KEY`（单字配额 + 词配额）：
+/// 词库构建期存了多少，运行期才拿得到多少，多存了不显示、少存了拿不齐。
+const HITS_SINGLE: usize = 26;
+
+/// 单音节时的路径上限。单音节输入的每条路径都是一个字，路径数就等于可见候选数，
+/// 所以这个值直接决定候选总数（BEST=27 在单音节下只剩 27 个字）。
+const BEST_SINGLE: usize = 36;
+
 /// 词频总和的对数（9，词频 = 概率×1e9 的归一化项）+ 插入惩罚（1，每多切一个词
 /// 多付一次，让整词天然优于逐字拼）。上下文消歧由三元模型承担（见
 /// `ngram::context_cost`），但插入惩罚这部分模型替代不了——语言模型衡量
@@ -70,6 +86,10 @@ pub struct Engine {
     edges: Vec<Edge>,
     /// 词库查表结果缓冲，复用
     hits: Vec<dict::Hit>,
+    /// 本次重算的精确同音上限 / 路径上限。默认是 HITS / BEST，单音节输入
+    /// 放宽到 HITS_SINGLE / BEST_SINGLE（见 `recompute` 开头的判定）。
+    hits_cap: usize,
+    best_cap: usize,
     /// 音节切分缓冲（fuzzy::split 的输出）
     syl: [usize; MAX_INPUT + 1],
     /// 上下文代价的直映缓存：(prev2, prev1, w) -> cost。代价是纯函数，可以跨按键
@@ -96,6 +116,8 @@ impl Engine {
             paths: Vec::new(),
             edges: Vec::with_capacity(EDGES),
             hits: Vec::with_capacity(HITS),
+            hits_cap: HITS,
+            best_cap: BEST,
             syl: [0; MAX_INPUT + 1],
             cost_cache: vec![(0, 0, 0, f32::NAN); 1 << 16],
             ctx_cache: vec![(u32::MAX, u32::MAX - 1, ngram::Ctx::empty()); 1 << 13],
@@ -176,6 +198,18 @@ impl Engine {
         self.preedit = self.input.clone();
 
         let len = self.input.len();
+        // 输入恰好是一个完整音节（`ni`、`shi`、`liang`）时必然是单字，放宽候选上限。
+        // 判定用 fuzzy::split 而不是「长度 ≤ 6」这类近似：它给出的是同一个音节表
+        // 定义的切分，`zhong`/`xian` 算一个音节，`nihao`/`women` 算两个，`nih`
+        // 的尾巴会落到 bad 上——三种情况都不会被误判成单字。
+        // 半截音节（`zhon`、`lia`）不算：那是用户还在打字，此时铺一屏同音字反而碍事。
+        let single = len > 0 && {
+            let mut b = [0usize; MAX_INPUT + 1];
+            let sp = fuzzy::split(&self.input, &mut b);
+            sp.n == 1 && sp.bad.is_none()
+        };
+        self.hits_cap = if single { HITS_SINGLE } else { HITS };
+        self.best_cap = if single { BEST_SINGLE } else { BEST };
         // 复用路径表：容量在多次重算之间保留，避免每键都重新分配 len+1 个 Vec
         if self.paths.len() < len + 1 {
             self.paths.resize_with(len + 1, Vec::new);
@@ -202,6 +236,7 @@ impl Engine {
             let mask = cache.len() - 1;
             let ctx_cache = &mut self.ctx_cache;
             let ctx_mask = ctx_cache.len() - 1;
+            let best = self.best_cap;
             for (pcost, ptext, plast, psecond) in cur.iter() {
                 // 同一上下文对所有出边只预热一次；跨按键也复用（上下文是纯函数）
                 let h = psecond.wrapping_mul(0x9E37_79B1).wrapping_add(plast.wrapping_mul(0x85EB_CA77));
@@ -210,7 +245,7 @@ impl Engine {
                 for e in self.edges.iter() {
                     let slot = &mut right[e.to - (i + 1)];
                     let c = ctx_cost(cache, mask, &ctx, *psecond, *plast, e.val_id, e.uni);
-                    push_path(slot, ptext, e.val, pcost + e.cost + CTX_WEIGHT * c, e.val_id, *plast);
+                    push_path(slot, best, ptext, e.val, pcost + e.cost + CTX_WEIGHT * c, e.val_id, *plast);
                 }
             }
         }
@@ -262,7 +297,10 @@ impl Engine {
 
         for l in 1..=rem.min(MAX_KEY) {
             let Some(sub) = self.input.get(i..i + l) else { continue };
-            dict::exact_into(sub, HITS, self.variant, &mut self.hits);
+            // 只有「整个输入就是一个完整音节」时才会走到放宽的 cap；其余情况
+            // l 等于全长意味着多音节输入的最后一段，仍是 HITS。
+            let cap = if l == len && i == 0 { self.hits_cap } else { HITS };
+            dict::exact_into(sub, cap, self.variant, &mut self.hits);
             for h in &self.hits {
                 self.edges.push(Edge {
                     to: i + l,
@@ -391,19 +429,20 @@ fn word_cost(freq: u32) -> f32 {
     LOG_TOTAL - ((freq as f32) + 1.0).log10()
 }
 
-/// 保持按代价升序、文本去重、最多 BEST 条。
+/// 保持按代价升序、文本去重、最多 `cap` 条（常态 BEST=27，单音节 BEST_SINGLE）。
 ///
 /// 先按代价剪枝再拼接文本：绝大多数 (路径, 边) 组合进不了前 6 名，
 /// 省掉这些拼接是热路径上最大的一笔开销。
 fn push_path(
     list: &mut Vec<(f32, String, u32, u32)>,
+    cap: usize,
     a: &str,
     b: &str,
     cost: f32,
     val_id: u32,
     second: u32,
 ) {
-    if list.len() >= BEST && cost >= list[list.len() - 1].0 {
+    if list.len() >= cap && cost >= list[list.len() - 1].0 {
         return;
     }
     let mut text = String::with_capacity(a.len() + b.len());
@@ -414,7 +453,7 @@ fn push_path(
     if list.iter().any(|(_, t, v, v2)| t == &text && *v == val_id && *v2 == second) {
         return;
     }
-    if list.len() >= BEST {
+    if list.len() >= cap {
         list.pop();
     }
     let idx = list.iter().position(|(c, _, _, _)| cost < *c).unwrap_or(list.len());
@@ -489,10 +528,39 @@ mod tests {
     fn context_disambiguation() {
         assert_eq!(top("daodazhongdian"), "到达终点");
         assert_eq!(top("shijianzhongdian"), "时间重点");
-        // 「一会」在书面语里几乎总写「一会儿」，语料里「我们一会」0 次、
-        // 「我们也会」15 次，三元模型据此选「也会」；「我们一会」仍在第二候选。
-        assert_eq!(top("womenyihui"), "我们也会");
+        // 这一条曾经判给「我们也会」（语料里「我们也会」15 次、「我们一会」0 次）。
+        // 现在判给「我们一会」，原因不在解码器，而在语料切分：5d7c1c9 合入 Rime
+        // 高频补词时收进了「我们也」这个三字词，语料里的「我们也会」于是被切成
+        // 「我们也|会」，「我们+也会」这个二元对在统计里归零——三元再没有证据，
+        // 只剩词频（一会 65527 > 也会 8000）。这里改为断言当前排序作回归护栏，
+        // 并盯着「我们也会」不许掉出前五：它现在只差 0.6，词库或模型一动就会变。
+        assert_eq!(top("womenyihui"), "我们一会");
+        let c = all("womenyihui");
+        assert!(
+            c.iter().take(5).any(|x| x == "我们也会"),
+            "「我们也会」掉出前五，上下文证据进一步流失: {c:?}"
+        );
         assert_eq!(top("dalianrenmin"), "大连人民");
+    }
+
+    /// 整个输入就是一个完整音节时，候选要从 6 条铺到两页以上。
+    ///
+    /// 一个音节通常有几十个常用字（「一」这个音节能数出 30 多个），原来的
+    /// HITS=6 只够铺满一页，用户翻到底也找不到「义/依/衣」。放宽只对
+    /// 「一个完整音节」生效，多音节与半截音节都不受影响的理由见 HITS_SINGLE。
+    #[test]
+    fn single_syllable_expands_char_candidates() {
+        let yi = all("yi");
+        assert!(yi.len() >= 20, "yi 只有 {} 条候选", yi.len());
+        for w in ["义", "依", "易", "衣", "仪"] {
+            assert!(yi.iter().any(|x| x == w), "yi 里没有「{w}」: {yi:?}");
+        }
+        // 首位仍是词频最高的那个字，放宽上限不改变排序
+        assert_eq!(yi[0], "一");
+        // 半截音节（还在打字）不铺一屏同音字
+        assert!(all("zhon").len() < all("zhong").len(), "半截音节也被放宽了");
+        // 多音节输入的候选上限仍是 BEST + emoji
+        assert!(all("jintiantianqihenhao").len() <= BEST + EMOJI_CANDS);
     }
 
     /// 三元确实在工作：同一个「词」，给两个词的前缀能让代价明显变低。
