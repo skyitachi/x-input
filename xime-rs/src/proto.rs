@@ -19,6 +19,8 @@ pub const IFACE_INPUT_METHOD_V1: &str = "zwp_input_method_v1";
 /// v1 的候选窗角色。v1 没有 input_popup_surface，候选窗靠它贴到光标旁边。
 pub const IFACE_INPUT_PANEL: &str = "zwp_input_panel_v1";
 pub const IFACE_OUTPUT: &str = "wl_output";
+/// 桌面壳的 overlay 层。启动器、通知中心都在这一层，候选窗若不在这里就会被它们盖住。
+pub const IFACE_LAYER_SHELL: &str = "zwlr_layer_shell_v1";
 pub const IFACE_FRACTIONAL_SCALE: &str = "wp_fractional_scale_manager_v1";
 pub const IFACE_VIEWPORTER: &str = "wp_viewporter";
 
@@ -100,6 +102,11 @@ pub fn surface_attach(c: &mut Conn, surf: u32, buffer: Option<u32>, x: i32, y: i
     c.send(surf, 1, Msg::new().u32(b).i32(x).i32(y))
 }
 
+/// wl_surface.destroy（request 0，析构）
+pub fn surface_destroy(c: &mut Conn, surf: u32) -> io::Result<()> {
+    c.send(surf, 0, &Msg::new())
+}
+
 pub fn surface_damage(c: &mut Conn, surf: u32, x: i32, y: i32, w: i32, h: i32) -> io::Result<()> {
     // request 2
     c.send(surf, 2, Msg::new().i32(x).i32(y).i32(w).i32(h))
@@ -119,6 +126,77 @@ pub fn surface_damage_buffer(c: &mut Conn, surf: u32, x: i32, y: i32, w: i32, h:
     // request 9（since v4）：按缓冲像素坐标标脏，比 surface 坐标更适合高 DPI
     c.send(surf, 9, Msg::new().i32(x).i32(y).i32(w).i32(h))
 }
+
+/// wl_surface.set_buffer_scale（request 8，since v1）：缓冲像素 = 逻辑尺寸 × scale。
+/// 候选窗按 scale 渲染、再让合成器缩回去，HiDPI 下字形才不会糊。
+pub fn surface_set_buffer_scale(c: &mut Conn, surf: u32, scale: i32) -> io::Result<()> {
+    c.send(surf, 8, Msg::new().i32(scale))
+}
+
+// --- zwlr_layer_shell_v1（wlroots 的桌面壳协议，Hyprland / sway / river 都实现）
+//
+// 候选窗为什么必须用它：DBus 前端的应用（微信、WPS、Electron）在 Wayland 会话里
+// 是 XWayland 客户端，xime 自绘的 X11 窗口落在「普通窗口」层，而启动器是全屏的
+// overlay 层——层级低的永远在下，没有窗口规则能救。只有把候选窗自己送进 overlay
+// 层，才谈得上「压住启动器」。
+
+/// 层级：background=0, bottom=1, top=2, overlay=3
+pub const LAYER_OVERLAY: u32 = 3;
+/// 锚点位：top=1, bottom=2, left=4, right=8。
+/// 只锚 top|left（不锚 right/bottom）时，合成器按 margin 摆放，等价于「绝对坐标」。
+pub const ANCHOR_TOP: u32 = 1;
+pub const ANCHOR_LEFT: u32 = 4;
+/// 键盘交互：0=none。候选窗不吃键盘，否则会抢走应用焦点。
+pub const KEYBOARD_NONE: u32 = 0;
+
+// request 0: get_layer_surface(id new_id, surface object, output object, layer uint, namespace string)
+pub fn layer_get_surface(
+    c: &mut Conn,
+    shell: u32,
+    id: u32,
+    surface: u32,
+    output: u32,
+    layer: u32,
+    namespace: &str,
+) -> io::Result<()> {
+    c.send(
+        shell,
+        0,
+        Msg::new().new_id(id).u32(surface).u32(output).u32(layer).string(namespace),
+    )
+}
+
+// --- zwlr_layer_surface_v1
+// request 0: set_size(width uint, height uint)；0 表示「由合成器决定」
+pub fn layer_set_size(c: &mut Conn, ls: u32, w: u32, h: u32) -> io::Result<()> {
+    c.send(ls, 0, Msg::new().u32(w).u32(h))
+}
+
+// request 1: set_anchor(anchor uint)
+pub fn layer_set_anchor(c: &mut Conn, ls: u32, anchor: u32) -> io::Result<()> {
+    c.send(ls, 1, Msg::new().u32(anchor))
+}
+
+// request 3: set_margin(top int, right int, bottom int, left int)
+pub fn layer_set_margin(c: &mut Conn, ls: u32, top: i32, right: i32, bottom: i32, left: i32) -> io::Result<()> {
+    c.send(ls, 3, Msg::new().i32(top).i32(right).i32(bottom).i32(left))
+}
+
+// request 4: set_keyboard_interactivity(interactivity uint)
+pub fn layer_set_keyboard(c: &mut Conn, ls: u32, mode: u32) -> io::Result<()> {
+    c.send(ls, 4, Msg::new().u32(mode))
+}
+
+// request 6: ack_configure(serial uint)。不 ack 的话合成器不会把 surface 映射出来。
+pub fn layer_ack(c: &mut Conn, ls: u32, serial: u32) -> io::Result<()> {
+    c.send(ls, 6, Msg::new().u32(serial))
+}
+
+// request 7: destroy（析构）
+pub fn layer_destroy(c: &mut Conn, ls: u32) -> io::Result<()> {
+    c.send(ls, 7, &Msg::new())
+}
+
 
 // --- wp_fractional_scale_manager_v1
 pub fn get_fractional_scale(c: &mut Conn, mgr: u32, surf: u32, id: u32) -> io::Result<()> {

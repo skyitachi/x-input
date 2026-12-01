@@ -11,6 +11,7 @@ mod fuzzy;
 mod ibus;
 mod im_state;
 mod keymap;
+mod layer_popup;
 mod popup;
 mod proto;
 mod render;
@@ -1747,6 +1748,7 @@ fn usage() {
     println!("  --render-test PATH [拼音] [页码]  把候选窗渲染成 BMP（可用 --popup/--theme 预览各形态）");
     println!("  --ui-probe PATH [拼音] [scale] [页码]  用 Slint 软件渲染器画候选条写 BMP（可指定缩放/页码）");
     println!("  --popup-x11-test [x,y] ['候选|候选']  把 X11 自绘候选窗贴到指定位置亮 8 秒（不接 DBus）");
+    println!("  --popup-layer-test [x,y] ['候选|候选']  同上，走 layer-shell overlay 层（能压住启动器）");
     println!("  --probe             枚举合成器提供的全局对象");
     println!("  --bench             解码性能测试");
     println!("  --keymap-test PATH  解析一份 XKB keymap 并抽查按键");
@@ -1942,6 +1944,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--popup-x11-test") {
         popup_x11_test(&args, style.clone());
+        return;
+    }
+    if args.iter().any(|a| a == "--popup-layer-test") {
+        popup_layer_test(&args, style.clone());
         return;
     }
     if args.iter().any(|a| a == "--probe") {
@@ -2338,6 +2344,45 @@ fn popup_x11_test(args: &[String], style: popup::Style) {
     popup.show((pos.0, pos.1, 2, 20), &cands, 0, popup::Mode::Zh);
     println!(
         "候选窗已显示在 {},{}  {} 条候选，8 秒后收起",
+        pos.0,
+        pos.1,
+        cands.len()
+    );
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    popup.hide();
+}
+
+/// layer-shell 候选窗外观自测：不接 DBus，直接把候选条贴到指定位置亮 8 秒。
+/// 用法：`xime --popup-layer-test 200,300 '你好|世界|候选窗'`
+///
+/// 与 `--popup-x11-test` 的区别是走 `zwlr_layer_shell_v1` 的 overlay 层：
+/// 打开启动器（overlay 全屏遮罩）后候选条仍应可见——这正是用它验证的点。
+fn popup_layer_test(args: &[String], style: popup::Style) {
+    let i = args
+        .iter()
+        .position(|a| a == "--popup-layer-test")
+        .unwrap_or(0);
+    let pos = args
+        .get(i + 1)
+        .and_then(|s| {
+            let (x, y) = s.split_once(',')?;
+            Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))
+        })
+        .unwrap_or((200, 300));
+    let cands: Vec<String> = match args.get(i + 2) {
+        Some(s) => s.split('|').map(|x| x.to_string()).collect(),
+        None => vec!["你好".into(), "世界".into(), "候选窗".into()],
+    };
+    let popup = match layer_popup::Popup::spawn(style) {
+        Some(p) => p,
+        None => {
+            eprintln!("xime: layer-shell 候选窗不可用（检查 WAYLAND_DISPLAY 与合成器）");
+            std::process::exit(1);
+        }
+    };
+    popup.show((pos.0, pos.1, 2, 20), &cands, 0, popup::Mode::Zh);
+    println!(
+        "layer-shell 候选窗已显示在 {},{}  {} 条候选，8 秒后收起",
         pos.0,
         pos.1,
         cands.len()

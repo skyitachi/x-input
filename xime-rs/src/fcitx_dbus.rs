@@ -30,6 +30,7 @@ use crate::session::{
     CtxInner, Global, Outcome, Snapshot, IM_EN, IM_ZH, KS_SHIFT_L, KS_SHIFT_R, LAYOUT_HORIZONTAL,
     PAGE_SIZE, pick, snapshot,
 };
+use crate::session::PopupSink;
 use crate::zh::Variant;
 
 const IM_PATH: &str = "/org/freedesktop/portal/inputmethod";
@@ -137,11 +138,15 @@ impl InputContext {
             st.reset_all();
             st.shift_pending = false;
         }
-        // 自绘窗口不归客户端管，失焦得自己收
-        if let Some(popup) = self.global.popup() {
-            popup.hide();
-        }
-        self.global.log(&format!("ic{} FocusOut", self.id));
+        // 自绘窗口不归客户端管，失焦得自己收——但**只能收自己的**。
+        // 候选窗是进程级唯一的，多个输入上下文（终端、浏览器、启动器各一个）
+        // 同时存在时，任一失焦都收窗会把别人正在显示的候选条一起抹掉，
+        // 表现为「候选窗偶发闪没」。
+        self.global.popup_hide_if_owner(self.id);
+        // 把候选窗归属一并记下来：排查「闪没」时要看清是谁把它收掉的
+        let owner = self.global.popup_owner();
+        self.global
+            .log(&format!("ic{} FocusOut（候选窗归属 {owner:?}）", self.id));
     }
 
     async fn reset(&self) {
@@ -150,9 +155,7 @@ impl InputContext {
             st.shift_pending = false;
             st.last_consumed = false;
         }
-        if let Some(popup) = self.global.popup() {
-            popup.hide();
-        }
+        self.global.popup_hide_if_owner(self.id);
     }
 
     async fn set_cursor_rect(&self, x: i32, y: i32, w: i32, h: i32) {
@@ -206,6 +209,9 @@ impl InputContext {
     async fn destroy_ic(&self, #[zbus(object_server)] server: &ObjectServer) {
         let path = format!("{IC_PREFIX}/{}", self.id);
         self.global.forget_context(&path);
+        // 上下文没了，它名下的候选窗归属也要一并清掉，否则下一个上下文
+        // 出窗时会被这条陈旧记录挡住收窗路径
+        self.global.popup_forget(self.id);
         let server = server.clone();
         let global = self.global.clone();
         let id = self.id;
@@ -394,7 +400,9 @@ impl InputContext {
     }
 
     /// 自绘模式下：拿到了光标矩形和弹窗句柄，就由 xime 自己出窗
-    fn drawn_here(&self) -> Option<(std::sync::Arc<crate::x11_popup::Popup>, (i32, i32, i32, i32))> {
+    fn drawn_here(
+        &self,
+    ) -> Option<(std::sync::Arc<dyn crate::session::PopupSink>, (i32, i32, i32, i32))> {
         let popup = self.global.popup()?;
         let rect = self.inner.lock().ok().and_then(|st| st.cursor)?;
         Some((popup, rect))
@@ -403,8 +411,8 @@ impl InputContext {
     /// 提交前的 UI 收尾。自绘模式下直接收窗：候选马上失效，画出来只会闪一下。
     /// 客户端自绘模式保持原样——先把高亮项推给客户端，再发 CommitString。
     async fn push_ui_commit(&self, emitter: &SignalEmitter<'_>, snap: &Snapshot) {
-        if let Some((popup, _)) = self.drawn_here() {
-            popup.hide();
+        if self.drawn_here().is_some() {
+            self.global.popup_hide_if_owner(self.id);
             return;
         }
         self.push_ui_client(emitter, snap).await;
@@ -416,13 +424,15 @@ impl InputContext {
         // 两边同时出窗会叠成两层。没有光标矩形（客户端没报过）则照旧交给客户端。
         if let Some((popup, rect)) = self.drawn_here() {
             if snap.cands.is_empty() {
-                popup.hide();
+                self.global.popup_hide_if_owner(self.id);
             } else {
                 let mode = if self.global.chinese() {
                     crate::popup::Mode::Zh
                 } else {
                     crate::popup::Mode::En
                 };
+                // 先登记归属再出窗：随后任何别的上下文失焦都不会把它收掉
+                self.global.popup_claim(self.id);
                 popup.show(rect, &snap.cands, snap.sel, mode);
             }
             return;
@@ -671,29 +681,58 @@ impl Controller {
 // 入口
 // ---------------------------------------------------------------------------
 
+/// 装候选窗：按后端优先级挑一个能用的。
+///
+/// 顺序不是随手排的：Wayland 会话里 layer-shell 是唯一能压住启动器（overlay 层）
+/// 的方案，X11 窗口永远在它下面；X11 会话里没有 layer-shell，只能走
+/// override-redirect。两者都失败就回到协议默认——`UpdateClientSideUI` 交客户端自绘。
+fn install_popup(
+    global: &Arc<Global>,
+    backend: crate::config::PopupBackend,
+    style: crate::popup::Style,
+) {
+    use crate::config::PopupBackend;
+    if matches!(backend, PopupBackend::Client) {
+        eprintln!("xime-dbus: 候选窗交给客户端自绘（popup_backend=client）");
+        return;
+    }
+
+    if matches!(backend, PopupBackend::Auto | PopupBackend::Layer) {
+        if let Some(p) = crate::layer_popup::Popup::spawn(style.clone()) {
+            eprintln!("xime-dbus: 候选窗由 xime 自绘（后端 {}，配置 popup_backend={}）", p.backend(), backend.label());
+            global.set_popup(Some(std::sync::Arc::new(p)));
+            return;
+        }
+        if matches!(backend, PopupBackend::Layer) {
+            eprintln!("xime-dbus: 指定的 layer-shell 不可用，候选窗交给客户端自绘");
+            return;
+        }
+        eprintln!("xime-dbus: layer-shell 不可用，退回 X11 自绘候选窗");
+    }
+
+    match crate::x11_popup::Popup::spawn(style) {
+        Some(p) => {
+            eprintln!(
+                "xime-dbus: 候选窗由 xime 自绘（后端 {}，配置 popup_backend={}）",
+                p.backend(),
+                backend.label()
+            );
+            global.set_popup(Some(std::sync::Arc::new(p)));
+        }
+        None => eprintln!("xime-dbus: 自绘候选窗不可用，改由客户端自绘"),
+    }
+}
+
 pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
     let global = Global::new(variant, verbose, "xime-dbus");
-
-    // X11 下默认由 xime 自己画候选窗（观感与 Wayland 一致，带序号、主题统一）。
-    // 连不上 X / 没有 ARGB visual 时 spawn 返回 None，自动退回客户端自绘。
     let cfg = crate::config::Settings::load();
-    if cfg.x11_popup {
-        let style = crate::popup::Style {
-            layout: cfg.layout,
-            cols: cfg.cols,
-            dark: cfg.theme.dark,
-            theme: cfg.theme,
-        };
-        match crate::x11_popup::Popup::spawn(style) {
-            Some(p) => {
-                global.set_popup(Some(std::sync::Arc::new(p)));
-                eprintln!("xime-dbus: 候选窗由 xime 自绘（x11_popup=self）");
-            }
-            None => eprintln!("xime-dbus: 自绘候选窗不可用，改由客户端自绘"),
-        }
-    } else {
-        eprintln!("xime-dbus: 候选窗交给客户端自绘（x11_popup=client）");
-    }
+    let style = crate::popup::Style {
+        layout: cfg.layout,
+        cols: cfg.cols,
+        dark: cfg.theme.dark,
+        theme: cfg.theme,
+    };
+    install_popup(&global, cfg.popup_backend, style);
 
     let im = InputMethod {
         global: global.clone(),

@@ -127,7 +127,15 @@ impl Conn {
         if let Some(fd) = inherited_socket() {
             return Ok(Conn::from_fd(fd));
         }
+        Conn::connect_client()
+    }
 
+    /// 一定新开一条连接，忽略 `WAYLAND_SOCKET`。
+    ///
+    /// 给「同一进程里额外要一条普通客户端连接」的场景用（比如 DBus 前端另开一条
+    /// 画 layer-shell 候选窗）。若走 `connect()`，在由合成器拉起的进程里会误接管
+    /// 输入法那一条独占 fd——把它的消息读走，输入法当场就不工作了。
+    pub fn connect_client() -> io::Result<Conn> {
         let path = socket_path()?;
         let cpath = std::ffi::CString::new(path.clone())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "路径含 NUL"))?;

@@ -94,6 +94,20 @@ impl Popup {
     }
 }
 
+impl crate::session::PopupSink for Popup {
+    fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
+        Popup::show(self, rect, cands, sel, mode);
+    }
+
+    fn hide(&self) {
+        Popup::hide(self);
+    }
+
+    fn backend(&self) -> &'static str {
+        "x11"
+    }
+}
+
 struct Win {
     conn: RustConnection,
     win: Window,

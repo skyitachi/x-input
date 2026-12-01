@@ -164,9 +164,12 @@ XIME_SCALE=2 ./target/release/xime --verbose
 
 ## 9. X11 / DBus 前端也默认走 Slint
 
-`src/x11_popup.rs` 的自绘候选窗与 Wayland 前端共用同一套 `SlintUi`：默认启用 Slint
-软件渲染，系统字体按 `XIME_SCALE` 光栅化，产物仍是 ARGB8888 的 `Vec<u32>`，
-后续 `configure_window` / `blit` 完全不变。`XIME_POPUP_RENDER=canvas|legacy|atlas`
+DBus 前端的自绘候选窗有两条后端，渲染链相同：`src/layer_popup.rs`（Wayland 会话，
+`zwlr_layer_shell_v1` overlay 层，能压住启动器）与 `src/x11_popup.rs`（X11 会话或
+合成器没有 layer-shell 时的回退，override-redirect 窗口）。两者与 Wayland 前端共用
+同一套 `SlintUi`：默认启用 Slint 软件渲染，系统字体按 `XIME_SCALE`（layer 后端还
+跟随 `wl_output.scale`）光栅化，产物仍是 ARGB8888 的 `Vec<u32>`，后续
+`shm.upload` / `put_image` 完全不变。`XIME_POPUP_RENDER=canvas|legacy|atlas`
 只作为显式 opt-out，回退到构建期烘焙的 8bpp 字形图集（`render::Canvas`，固定 18px）；
-Slint 平台初始化失败时也会自动回退。因此 X11 下不再需要开关就能获得与 Wayland
+Slint 平台初始化失败时也会自动回退。因此两条路都不再需要开关就能获得与 Wayland
 一致的形态、配色、序号和 HiDPI 缩放。

@@ -365,20 +365,59 @@ pub fn resolve_theme(spec: &str) -> Option<Theme> {
     None
 }
 
+/// 自绘候选窗用哪个后端（只影响 DBus 前端；Wayland 前端走 input_popup_surface）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PopupBackend {
+    /// 自动：Wayland 会话先用 layer-shell overlay（能压住启动器），
+    /// 不可用退 X11 override-redirect 窗口，再不行交回客户端自绘
+    Auto,
+    /// 只用 layer-shell；合成器不支持（GNOME）就交回客户端
+    Layer,
+    /// 只用 X11 override-redirect 窗口
+    X11,
+    /// 完全不画，发 `UpdateClientSideUI` 让客户端自绘
+    Client,
+}
+
+impl PopupBackend {
+    fn parse(s: &str) -> Option<PopupBackend> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" | "self" | "1" | "true" | "yes" | "on" => Some(PopupBackend::Auto),
+            "layer" | "layer-shell" | "wayland" => Some(PopupBackend::Layer),
+            "x11" | "xcb" => Some(PopupBackend::X11),
+            "client" | "none" | "0" | "false" | "no" | "off" => Some(PopupBackend::Client),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PopupBackend::Auto => "auto",
+            PopupBackend::Layer => "layer",
+            PopupBackend::X11 => "x11",
+            PopupBackend::Client => "client",
+        }
+    }
+}
+
 /// 最终生效的设置
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub layout: Layout,
     pub cols: usize,
     pub theme: Theme,
-    /// X11（DBus 前端）下是否由 xime 自己画候选窗。
-    /// `false` 时走协议默认行为：发 `UpdateClientSideUI`，让客户端自绘。
-    pub x11_popup: bool,
+    /// 候选窗由谁画、用哪个后端
+    pub popup_backend: PopupBackend,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { layout: Layout::Horizontal, cols: 3, theme: Theme::light(), x11_popup: true }
+        Settings {
+            layout: Layout::Horizontal,
+            cols: 3,
+            theme: Theme::light(),
+            popup_backend: PopupBackend::Auto,
+        }
     }
 }
 
@@ -417,12 +456,19 @@ impl Settings {
             t.colors.sel_text = ini.color("colors", "selected_text", self.theme.colors.sel_text);
             self.theme.colors = t.colors;
         }
-        // X11 候选窗由谁画：true/1/self → xime 自绘；false/0/client → 客户端自绘
-        if let Some(v) = ini.get("xime", "x11_popup") {
-            match v.trim().to_ascii_lowercase().as_str() {
-                "0" | "false" | "no" | "off" | "client" => self.x11_popup = false,
-                "1" | "true" | "yes" | "on" | "self" => self.x11_popup = true,
-                other => eprintln!("xime: x11_popup={other} 无法识别，可选 self/client"),
+        // 候选窗后端：auto / layer / x11 / client
+        if let Some(v) = ini.get("xime", "popup_backend") {
+            match PopupBackend::parse(v) {
+                Some(b) => self.popup_backend = b,
+                None => {
+                    eprintln!("xime: popup_backend={v} 无法识别，可选 auto/layer/x11/client")
+                }
+            }
+        } else if let Some(v) = ini.get("xime", "x11_popup") {
+            // 旧键保留：self → auto（现在优先 layer-shell），client → client
+            match PopupBackend::parse(v) {
+                Some(b) => self.popup_backend = b,
+                None => eprintln!("xime: x11_popup={v} 无法识别，可选 self/client"),
             }
         }
         if ini.map.contains_key("metrics") {
@@ -460,8 +506,13 @@ impl Settings {
             }
         }
         // 临时开关：改配置要重装/重登，调试观感时用环境变量更省事
-        if let Ok(v) = std::env::var("XIME_X11_POPUP") {
-            s.x11_popup = !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "client");
+        if let Ok(v) = std::env::var("XIME_POPUP_BACKEND") {
+            match PopupBackend::parse(&v) {
+                Some(b) => s.popup_backend = b,
+                None => eprintln!("xime: XIME_POPUP_BACKEND={v} 无法识别"),
+            }
+        } else if let Ok(v) = std::env::var("XIME_X11_POPUP") {
+            s.popup_backend = PopupBackend::parse(&v).unwrap_or(PopupBackend::Auto);
         }
         s
     }

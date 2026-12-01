@@ -54,6 +54,15 @@ pub(crate) const PAGE_SIZE: usize = 9;
 // 全局状态
 // ---------------------------------------------------------------------------
 
+/// 自绘候选窗的后端。DBus 前端在 Wayland 会话下用 layer-shell overlay，
+/// X11 会话下用 override-redirect 窗口——两者接口一致，由启动时探测决定用哪个。
+pub(crate) trait PopupSink: Send + Sync {
+    fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: crate::popup::Mode);
+    fn hide(&self);
+    /// 后端标识，写进日志与 `--status`，排查「候选窗到底由谁画」
+    fn backend(&self) -> &'static str;
+}
+
 pub(crate) struct Global {
     pub(crate) inner: Mutex<GlobalInner>,
 }
@@ -71,9 +80,15 @@ pub(crate) struct GlobalInner {
     /// DBus 客户端唯一名 → 它创建的 input context 路径列表。
     /// 客户端断开（唯一名被总线回收）时据此销毁它的全部 IC，避免 busctl tree 残留。
     pub(crate) contexts: HashMap<String, Vec<String>>,
-    /// X11 自绘候选窗。仅 DBus 前端会装；Wayland 前端用 input_popup_surface，
+    /// 自绘候选窗。仅 DBus 前端会装；Wayland 前端用 input_popup_surface，
     /// ibus 前端由面板负责。`None` 表示回退到客户端自绘（`UpdateClientSideUI`）。
-    pub(crate) x11_popup: Option<Arc<crate::x11_popup::Popup>>,
+    pub(crate) popup: Option<Arc<dyn PopupSink>>,
+    /// 当前「拥有」候选窗的 input context id。
+    ///
+    /// 候选窗是**进程级唯一**的：同一时刻只能显示一个。所以必须记住是谁让它出来的，
+    /// 否则任何一个上下文失焦都会把它收掉。实测踩过：Quickshell 的输入框在打字时，
+    /// 终端那边恰好发来 FocusOut，候选窗当场消失，看起来像「偶发闪没」。
+    pub(crate) popup_owner: Option<u32>,
 }
 
 /// 英文态的前缀补全是否开启（`XIME_EN_COMPLETION=1` 时恢复旧行为）。
@@ -100,21 +115,61 @@ impl Global {
                 tag,
                 next_id: 0,
                 contexts: HashMap::new(),
-                x11_popup: None,
+                popup: None,
+                popup_owner: None,
             }),
         })
     }
 
-    /// 装上 X11 自绘候选窗（DBus 前端启动时调用一次）
-    pub(crate) fn set_popup(&self, popup: Option<Arc<crate::x11_popup::Popup>>) {
+    /// 装上自绘候选窗（DBus 前端启动时调用一次）
+    pub(crate) fn set_popup(&self, popup: Option<Arc<dyn PopupSink>>) {
         if let Ok(mut g) = self.inner.lock() {
-            g.x11_popup = popup;
+            g.popup = popup;
         }
     }
 
     /// 取弹窗句柄；`None` 表示这个前端不自己画
-    pub(crate) fn popup(&self) -> Option<Arc<crate::x11_popup::Popup>> {
-        self.inner.lock().ok().and_then(|g| g.x11_popup.clone())
+    pub(crate) fn popup(&self) -> Option<Arc<dyn PopupSink>> {
+        self.inner.lock().ok().and_then(|g| g.popup.clone())
+    }
+
+    /// 当前候选窗归谁（`None` = 没显示）
+    pub(crate) fn popup_owner(&self) -> Option<u32> {
+        self.inner.lock().ok().and_then(|g| g.popup_owner)
+    }
+
+    /// 声明「这次候选窗是我让它出来的」。后续只有这个上下文能收窗。
+    pub(crate) fn popup_claim(&self, ic: u32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.popup_owner = Some(ic);
+        }
+    }
+
+    /// 收窗——仅当候选窗属于 `ic` 时才真的收。
+    ///
+    /// 这是「候选窗偶发闪没」的修法：多个输入上下文同时存在时，任一失焦都收窗
+    /// 会把别人正在显示的候选条一起抹掉。锁在收窗之前释放，避免与 `popup()`
+    /// 里的加锁互相等待。
+    pub(crate) fn popup_hide_if_owner(&self, ic: u32) {
+        let sink = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if g.popup_owner != Some(ic) {
+                return;
+            }
+            g.popup_owner = None;
+            g.popup.clone()
+        };
+        if let Some(p) = sink {
+            p.hide();
+        }
+    }
+
+    /// 丢弃某个上下文的候选窗归属（DestroyIC 时用），顺带收窗
+    pub(crate) fn popup_forget(&self, ic: u32) {
+        self.popup_hide_if_owner(ic);
     }
 
     pub(crate) fn log(&self, msg: &str) {
@@ -651,4 +706,63 @@ pub(crate) fn handle_key(
     };
     st.last_consumed = out.consumed;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 只记「被收了几次」的假候选窗，用来验证归属逻辑
+    struct FakeSink(AtomicUsize);
+
+    impl PopupSink for FakeSink {
+        fn show(&self, _r: (i32, i32, i32, i32), _c: &[String], _s: usize, _m: crate::popup::Mode) {}
+        fn hide(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn backend(&self) -> &'static str {
+            "fake"
+        }
+    }
+
+    /// 多个输入上下文共用同一个候选窗：只有「出窗的那个」失焦才允许收窗。
+    /// 不这样做时，任一旁路上下文 FocusOut 都会把别人正在看的候选条抹掉。
+    #[test]
+    fn only_owner_can_hide_popup() {
+        let g = Global::new(Variant::Hans, false, "test");
+        let sink = Arc::new(FakeSink(AtomicUsize::new(0)));
+        g.set_popup(Some(sink.clone()));
+
+        // ic1 出窗 → 归属 ic1
+        g.popup_claim(1);
+        assert_eq!(g.popup_owner(), Some(1));
+
+        // ic2 失焦：不该收
+        g.popup_hide_if_owner(2);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 0, "非归属者的失焦不能收窗");
+        assert_eq!(g.popup_owner(), Some(1), "归属不应被旁路清掉");
+
+        // ic1 自己收：收一次，归属清空
+        g.popup_hide_if_owner(1);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+        assert_eq!(g.popup_owner(), None);
+
+        // 重复收窗不应再发一次（避免无谓的 surface 提交）
+        g.popup_hide_if_owner(1);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// DestroyIC 之后归属要清掉，否则同一个 id 复用（不会复用，但语义要对）
+    /// 或残留记录都会挡住新上下文的收窗路径。
+    #[test]
+    fn forget_releases_ownership() {
+        let g = Global::new(Variant::Hans, false, "test");
+        let sink = Arc::new(FakeSink(AtomicUsize::new(0)));
+        g.set_popup(Some(sink.clone()));
+        g.popup_claim(7);
+        g.popup_forget(7);
+        assert_eq!(g.popup_owner(), None);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+    }
 }

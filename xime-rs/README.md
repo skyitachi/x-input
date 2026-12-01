@@ -300,6 +300,8 @@ src/
 ├── session.rs  三个前端共用的按键状态机（中英状态、组字串、翻页、共享状态文件）
 ├── fcitx_dbus.rs  DBus 前端：冒充 fcitx5 守护进程（`--dbus`）
 ├── ibus.rs     IBus 前端：Factory/Engine 对象 + IBUS_ADDRESS 解析（`--ibus`）
+├── layer_popup.rs  DBus 前端的自绘候选窗：layer-shell overlay（独立 Wayland 连接）
+├── x11_popup.rs    DBus 前端的自绘候选窗：X11 override-redirect（X11 会话 / 回退）
 └── shm.rs      memfd + mmap 提供 wl_shm 像素内存
 data/
 ├── dict.bin    35.2 万词条（10.5MB）
@@ -738,33 +740,64 @@ DDE/lightdm 两条继承链。环境变量登录时读取，改完注销重登�
 `QT_IM_MODULE=fcitx5 应用名`。X11 应用还依赖 `fcitx5-frontend-all`
 （包的 `Recommends`），缺了运行 `sudo apt install fcitx5-frontend-all`。
 
-#### X11 自绘候选窗
+#### 自绘候选窗：layer-shell（Wayland）/ X11
 
 DBus 前端默认走协议里的 `ClientSideInputPanel`：候选窗交给客户端（Qt/GTK 插件）
 自绘，观感跟着每个应用自己的主题走——同一个输入法在终端、WPS、微信里各长一样，
-而且没有序号。
+而且没有序号。所以默认改成由 xime 自己画，两个后端：
 
-X11 下现在默认改由 xime 自己画（`src/x11_popup.rs`）：一个 override-redirect 的
-32 位 ARGB 窗口，位置取客户端 `SetCursorRect` 给的光标矩形。渲染默认走 **Slint
-软件渲染**（与 Wayland 前端同一套 `.slint` 布局 + 系统字体，支持 HiDPI），
-所以形态、配色、序号在两端一致。`XIME_POPUP_RENDER=canvas` 可显式回退到构建期
-烘焙的 8bpp 字形图集（`render::Canvas`，固定 18px）；Slint 初始化失败时也会自动回退。
-不抢焦点、不进 WM，也不发 `UpdateClientSideUI`（否则会和客户端自绘叠成两层）；
-提交/失焦/密码框自动收窗。
+| 后端 | 窗口形态 | 用在 |
+|---|---|---|
+| `layer` | `zwlr_layer_shell_v1`，layer=overlay，anchor top\|left + margin 定位 | Wayland 会话（Hyprland / sway / river…） |
+| `x11` | override-redirect + depth 32 ARGB 窗口 | X11 会话，或合成器不提供 layer-shell |
+
+**为什么 Wayland 会话不能用 X11 窗口**：DBus 前端服务的应用（微信、WPS、
+Electron）在 Wayland 桌面上是 XWayland 客户端，xime 画的窗口落在合成器的
+**窗口层**；而启动器（Quickshell / rofi / fuzzel）用的是全屏 overlay 层。层级低的
+永远在下——实测打开 omarchy 启动器后，X11 候选条被全屏遮罩压成一片灰，光标在输入框
+里时更是完全看不见。窗口规则救不了：override-redirect 不进 WM，Wayland 也没有
+「置顶」请求。只能自己进 overlay 层。
+
+同一层内按 surface 映射顺序叠放：启动器先映射、候选窗后映射，于是候选窗在上。
 
 ```sh
-xime --popup-x11-test 400,400 '你好|世界|候选窗'   # 不接 DBus，直接看外观
+xime --popup-layer-test 400,400 '你好|世界|候选窗'  # layer-shell 自测（8 秒）
+xime --popup-x11-test   400,400 '你好|世界|候选窗'  # X11 自测（8 秒）
 ```
 
-开关在配置里（默认 `self`）：
+配置项 `popup_backend`（默认 `auto`）：
 
 ```ini
 [xime]
-x11_popup = client   ; 改回客户端自绘；或临时 XIME_X11_POPUP=client xime --dbus
+popup_backend = auto    ; auto | layer | x11 | client
+; auto：Wayland 下先试 layer，失败退 x11，再失败交回客户端
+; 旧键 x11_popup = self|client 仍然认，等价于 auto|client
+; 临时覆盖：XIME_POPUP_BACKEND=layer xime --dbus
 ```
 
-回退条件（任一满足即退回客户端自绘，输入不受影响）：连不上 X、服务器没有
-depth 32 的 ARGB visual、或客户端从没报过光标矩形。
+渲染与 Wayland 前端同一条链：默认 **Slint 软件渲染**（同一套 `.slint` 布局 +
+系统字体，支持 HiDPI），`XIME_POPUP_RENDER=canvas` 或 Slint 初始化失败时回退到构建期
+烘焙的 8bpp 字形图集（`render::Canvas`）。层表面不抢焦点（`keyboard_interactivity
+=none`）、输入区设空（鼠标穿透），也不发 `UpdateClientSideUI`（否则会和客户端自绘
+叠成两层）；提交/失焦/密码框自动收窗。
+
+**layer-shell 的两个坑**（都会让合成器直接断连接）：
+
+1. 收到 `configure` 之前 attach 缓冲 → `layerSurface was not configured, but a
+   buffer was attached`。正确顺序是：首次 commit 只提交尺寸 → 等 configure →
+   `ack_configure` → 再 attach 缓冲。
+2. **尺寸一变，「已配置」凭证就作废**。候选条宽度随候选词变化，每个键都变一次；
+   此时必须重新 `set_size` → 等新 configure → ack → 再挂缓冲。只提交尺寸不碰缓冲的
+   那次 commit 不会闪，因为旧缓冲还挂在表面上。
+
+回退条件（任一满足即换下一个后端，输入本身不受影响）：连不上 Wayland / 没有
+`zwlr_layer_shell_v1`（GNOME/Mutter 就没有）、连不上 X、X 服务器没有 depth 32 的
+ARGB visual、或客户端从没报过光标矩形。
+
+**候选窗归属**：候选窗是进程级唯一的，多个输入上下文（终端、浏览器、启动器各一个）
+同时存在时，任一失焦都收窗会把别人正在显示的候选条一起抹掉，现象是「候选窗偶发
+闪没」。现在 `Global` 记 `popup_owner`：出窗时登记，只有归属者自己的 FocusOut /
+Reset / DestroyIC 才收窗，旁路上下文失焦只清它自己的状态。
 
 #### 端到端验证（真实按键）
 
@@ -806,6 +839,7 @@ xime --bench                      # 解码性能 + 词库查询微基准
 xime --keymap-test /tmp/keymap.txt # 抽查 keymap 解析结果
 xime --render-test out.bmp nihao  # 候选条渲染成 BMP
 xime --popup-x11-test 400,400 '你好|世界'  # X11 自绘候选窗外观自测（8 秒）
+xime --popup-layer-test 400,400 '你好|世界'  # layer-shell 自绘候选窗自测（8 秒，可压住启动器）
 xime-rs/tools/deepin-probe.sh     # deepin/X11：DBus + uinput 模拟按键分层诊断
 xime-rs/tools/x11-e2e-uinput.py   # X11 全链路端到端：uinput 真实键盘 + 自绘窗断言
 xime --verbose                    # 打印协议绑定与每次 preedit/commit
