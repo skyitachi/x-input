@@ -8,6 +8,7 @@ mod engine;
 mod fcitx_dbus;
 mod font;
 mod fuzzy;
+mod history;
 mod ibus;
 mod im_state;
 mod keymap;
@@ -1894,6 +1895,52 @@ fn main() {
         println!("xime {VERSION}");
         return;
     }
+    if args.iter().any(|a| a == "--clear-history") {
+        history::init();
+        let ok = history::clear();
+        println!(
+            "{}",
+            if ok {
+                "上屏历史已清空"
+            } else {
+                "清空失败：没有可写的状态目录"
+            }
+        );
+        return;
+    }
+    if args.iter().any(|a| a == "--history") {
+        history::init();
+        let all = history::top(usize::MAX);
+        match history::path() {
+            Some(p) => println!("上屏历史 {}（{} 条）", p.display(), all.len()),
+            None => println!("上屏历史（找不到 XDG_STATE_HOME / HOME）"),
+        }
+        if all.is_empty() {
+            println!("  （还没有记录。上屏几个词再看。）");
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // 只显示最近时间，不显示绝对时间戳：这份数据是给排序用的，看粗细就够
+        for (i, (text, count, last)) in all.iter().take(20).enumerate() {
+            let days = now.saturating_sub(*last) / 86_400;
+            let when = if days == 0 {
+                "今天".to_string()
+            } else {
+                format!("{days} 天前")
+            };
+            println!("{:>2}. {:>6} 次  {when:<8} {text}", i + 1, count);
+        }
+        if all.len() > 20 {
+            println!("  …… 另有 {} 条", all.len() - 20);
+        }
+        return;
+    }
+    // 两个前端都要加载历史：Wayland 侧供候选提频，DBus 侧同理。
+    // 只读文件，几十 KB，放在这里对所有子命令都无害。
+    history::init();
     if args.iter().any(|a| a == "--bench") {
         bench(variant);
         return;

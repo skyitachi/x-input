@@ -577,7 +577,12 @@ pub(crate) fn key_en(st: &mut CtxInner, keyval: u32, state: u32) -> Outcome {
 }
 
 pub(crate) fn pick(idx: usize, cands: &[String]) -> Option<String> {
-    cands.get(idx).cloned()
+    let w = cands.get(idx)?.clone();
+    // 所有上屏路径（空格/数字键/回车/DBus 选词）都收敛在这里，记一次历史。
+    // 放在 pick 而不是各调用点：漏一个调用点就是「某些词永远学不到」，
+    // 这种 bug 不会报错，只会让人怀疑「怎么总是不按我习惯排」。
+    crate::history::record(&w);
+    Some(w)
 }
 
 /// 取一次 UI 快照。中文按页切片，英文本来就只够一页。
