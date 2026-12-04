@@ -25,7 +25,7 @@
 |---|---|
 | [`xime-rs/`](xime-rs/README.md) | **Rust 版（主攻）**。纯 Rust 手写 wire 协议 + 手解析 XKB keymap + musl 静态链接，产物 `ldd` 显示 `statically linked`，deb 无硬 `Depends`（Recommends fcitx5 客户端模块供 XWayland）。当前分支 `feat/slint-ui` 候选窗改用 Slint 软件渲染（见 [`docs/slint-ui.md`](docs/slint-ui.md)） |
 | [`wayland-ime/`](wayland-ime/README.md) | **C 版（冻结对照）**。同一方案的首版实现，依赖 libwayland-client / libxkbcommon / libm / libc 四个动态库，代码更短、便于审计。**自 2026-11 起冻结：不再添加新功能**，只修 bug 与跟随数据格式对齐 |
-| [`docs/`](docs/) | 跨实现文档：全链路原理、应用×合成器兼容矩阵、Slint 迁移、fcitx5 已知问题 |
+| [`docs/`](docs/) | 跨实现文档：全链路原理、应用×合成器兼容矩阵、Slint 迁移、fcitx5 已知问题、联想输入方案 |
 | [`fcitx5-preedit-fix/`](fcitx5-preedit-fix/README.md) | fcitx5 空预编辑丢更新的补丁（与 xime 无关，修的是 fcitx5 自身 bug） |
 | [`probe-rs/`](probe-rs/) | Wayland 协议探针（实验性质，用纯 Rust `wayland-backend`，目前为空壳） |
 | [`.workbuddy/`](.workbuddy/) | WorkBuddy 工具的本地记忆目录，与项目代码无关 |
@@ -93,6 +93,7 @@ XWayland / X11 程序 ❌；部分终端（alacritty 等自处理按键的）❌
 | [`docs/xime-app-matrix.md`](docs/xime-app-matrix.md) | Chrome / Konsole / 微信 / WorkBuddy 在 KDE 与 Hyprland 下能否用 xime（实测 + 判定模型） |
 | [`docs/slint-ui.md`](docs/slint-ui.md) | `feat/slint-ui` 分支：候选窗从手写软光栅迁移到 Slint 的约束、尺寸/缩放、验证 |
 | [`docs/fcitx5-known-issues.md`](docs/fcitx5-known-issues.md) | fcitx5 自身的问题清单（与 xime 无关），含空预编辑丢更新的根因与补丁 |
+| [`docs/xime-association.md`](docs/xime-association.md) | 上屏后联想：搜狗的四层流水线与熵触发、`ngram.bin` 前向索引的复用、缺的 `val_str`/`assoc` 两张表 |
 | [`xime-rs/README.md`](xime-rs/README.md) | Rust 版完整说明：零依赖的来龙去脉、三种候选窗形态、主题、英文补全、简繁 |
 | [`wayland-ime/README.md`](wayland-ime/README.md) | C 版完整说明（已冻结）：词库来源、代价模型、协议时序、构建验证 |
 
