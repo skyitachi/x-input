@@ -426,10 +426,14 @@ case "$_desk" in
         exit $?
         ;;
     gnome)
-        if [ "$target" = xime ]; then
-            say "GNOME/Mutter 不支持 zwp_input_method_v2，xime 在 GNOME 上不可用。"
-            exit 1
-        fi
+        # GNOME/Mutter 不实现 zwp_input_method_v2，xime 走 --ibus 前端：
+        # 由 ibus-daemon 读 component XML 按需拉起，不归 systemd/xime-switch 管。
+        # 切输入法要用 GNOME 的输入源，这里只给引导，不做进程级切换。
+        say "GNOME 下 xime 走 IBus 前端，无需也不通过 xime-switch 切换。"
+        say "  启用：ibus restart（或重新登录）后，"
+        say "        设置 → 键盘 → 输入源 → 添加 → 中文 → xime 拼音"
+        say "  切换：Super+Space 在输入源间轮换"
+        exit 0
         ;;
 esac
 

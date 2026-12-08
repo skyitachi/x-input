@@ -27,8 +27,8 @@ use zbus::Connection;
 use crate::en;
 use crate::engine::Engine;
 use crate::session::{
-    CtxInner, Global, Outcome, Snapshot, IM_EN, IM_ZH, KS_SHIFT_L, KS_SHIFT_R, LAYOUT_HORIZONTAL,
-    PAGE_SIZE, pick, snapshot,
+    CtxInner, FCITX_LAYOUT_HORIZONTAL, Global, IM_EN, IM_ZH, Outcome, PAGE_SIZE, Snapshot, pick,
+    snapshot,
 };
 use crate::session::PopupSink;
 use crate::zh::Variant;
@@ -91,6 +91,25 @@ impl InputContext {
             Err(_) => return Outcome::ignore(),
         };
         crate::session::handle_key(&self.global, &mut st, keyval, state, release)
+    }
+
+    /// Shift 单击判定：按下时只记了 `shift_pending`，松开这一拍才算
+    fn shift_click(&self, keyval: u32, release: bool) -> bool {
+        match self.inner.lock() {
+            Ok(mut st) => crate::session::shift_click(&mut st, keyval, release),
+            Err(_) => false,
+        }
+    }
+
+    /// 切中英并把残串带出来；提示在锁外弹（`flash_mode` 要拿 Global 的锁，
+    /// 还会起一条 900 ms 的收回线程，不该压在这个上下文的互斥量里）
+    fn toggle_keep_leftover(&self) -> Option<String> {
+        let (leftover, rect) = match self.inner.lock() {
+            Ok(mut st) => crate::session::toggle_keep_leftover(&self.global, &mut st),
+            Err(_) => return None,
+        };
+        self.global.flash_mode(rect);
+        leftover
     }
 }
 
@@ -246,29 +265,14 @@ impl InputContext {
         let out = self.handle_key(keyval, state, release);
 
         // 切换中英时先把残留的组字串取出来，随后原样提交 —— 与 fcitx5 一致，
-        // 用户按 Shift 不该把已经敲的拼音丢掉。
-        let mut leftover: Option<String> = None;
-        let toggled = self.shift_released(keyval, release);
-        if toggled {
-            self.global.toggle();
-            if let Ok(mut st) = self.inner.lock() {
-                let s = if st.engine.active() {
-                    st.engine.input.clone()
-                } else if st.en.active() {
-                    st.en.raw()
-                } else {
-                    String::new()
-                };
-                st.reset_all();
-                if !s.is_empty() {
-                    leftover = Some(s);
-                }
-            }
-            // 在光标处闪一下「中 / EN」。放在锁外调用：flash 内部要拿 Global 的锁，
-            // 且它会起一条 900 ms 的收回线程，不该压在这个上下文的互斥量里。
-            let rect = self.inner.lock().ok().and_then(|st| st.cursor);
-            self.global.flash_mode(rect);
-        }
+        // 用户按 Shift 不该把已经敲的拼音丢掉。判定与动作都在 session 里，
+        // 三个前端共用一份：IBus 以前漏了这段，GNOME 下按 Shift 切不动。
+        let toggled = self.shift_click(keyval, release);
+        let leftover = if toggled {
+            self.toggle_keep_leftover()
+        } else {
+            None
+        };
 
         let has_commit =
             out.commit.as_deref().is_some_and(|s| !s.is_empty()) || leftover.is_some();
@@ -365,21 +369,6 @@ impl InputContext {
         self.global.inner.lock().map(|g| g.verbose).unwrap_or(false)
     }
 
-    /// Shift 单击切换中英：按下时已记 shift_pending，这里判断松开
-    fn shift_released(&self, keyval: u32, release: bool) -> bool {
-        if !release || (keyval != KS_SHIFT_L && keyval != KS_SHIFT_R) {
-            return false;
-        }
-        match self.inner.lock() {
-            Ok(mut st) => {
-                let p = st.shift_pending;
-                st.shift_pending = false;
-                p
-            }
-            Err(_) => false,
-        }
-    }
-
     /// 翻页：中文候选最多 128 条而一屏只放 9 条，边界处不动（不循环）
     async fn shift_page(&self, emitter: &SignalEmitter<'_>, forward: bool) {
         let snap = {
@@ -461,7 +450,7 @@ impl InputContext {
             .take(PAGE_SIZE)
             .map(|c| (c.clone(), String::new()))
             .collect();
-        let hint = if cands.is_empty() { 0 } else { LAYOUT_HORIZONTAL };
+        let hint = if cands.is_empty() { 0 } else { FCITX_LAYOUT_HORIZONTAL };
         let _ = Self::update_client_side_ui(
             emitter,
             preedit,

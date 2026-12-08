@@ -80,7 +80,8 @@ XWayland / X11 程序 ❌；部分终端（alacritty 等自处理按键的）❌
 
 `--dbus` 前端可补上 X11/XWayland、微信 / WPS / Electron 这几块（代价：与 fcitx5
 互斥，且要求系统里有 `fcitx5-qt` / `fcitx5-gtk` 模块）；`--ibus` 前端补上 GNOME / X11
-（代价：候选窗由 gnome-shell 画，不是自绘）。
+（代价：候选窗由 gnome-shell 画，不是自绘——横排还是竖排取决于上报的
+`IBusLookupTable.orientation`，传 0 才是横排，传「交给系统默认」gnome-shell 就排成一列）。
 
 本机四个常用应用（Chrome / Konsole / 微信 / WorkBuddy）× KDE 的实测结论见
 [`docs/xime-app-matrix.md`](docs/xime-app-matrix.md)。

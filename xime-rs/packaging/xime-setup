@@ -488,8 +488,12 @@ case "$MODE" in
                 if [ "$(id -u)" -eq 0 ]; then kde_apply
                 else say "写入 /etc/xdg/kwinrc 需要 root：sudo xime-setup --kde-default"; fi ;;
             gnome)
-                say "GNOME/Mutter 不实现 zwp_input_method_v2，本方案在 GNOME 上不可用。"
-                say "（这是合成器的限制，不是本程序的问题：GNOME 走的是 ibus 的 GTK/Qt 模块路径。）" ;;
+                # GNOME/Mutter 不实现 zwp_input_method_v2，xime 已改用 --ibus 前端：
+                # component XML 随包安装，由 ibus-daemon 按需拉起 /usr/bin/xime --ibus。
+                say "检测到 GNOME：Mutter 不实现 zwp_input_method_v2，xime 走 --ibus 前端。"
+                say "  IBus 组件已随包安装到 /usr/share/ibus/component/xime.xml。"
+                say "  请执行 ibus restart（或重新登录），再到"
+                say "  设置 → 键盘 → 输入源 → 添加 → 中文 → xime 拼音 启用；Super+Space 切换。" ;;
             *)
                 # 有 systemd 用户会话且包里带了单元：走和 fcitx5 一样的路
                 if systemd_ready && unit_installed xime.service && systemd_wiring; then
@@ -503,7 +507,12 @@ case "$MODE" in
         esac
         # X11/XWayland 覆盖：缺 fcitx5 客户端模块时自动补装（幂等）
         ensure_frontends
-        say "完成后重新登录（KDE）或重载合成器配置（sway/Hyprland）即生效。"
-        say "运行中切换输入法: xime-switch"
+        if [ "$kind" = gnome ]; then
+            say "完成后执行 ibus restart 或重新登录即生效。"
+            say "运行中切换输入法: Super+Space（GNOME 输入源）"
+        else
+            say "完成后重新登录（KDE）或重载合成器配置（sway/Hyprland）即生效。"
+            say "运行中切换输入法: xime-switch"
+        fi
         ;;
 esac

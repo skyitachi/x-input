@@ -44,8 +44,17 @@ pub(crate) const KS_EQUAL: u32 = 0x3D;
 pub(crate) const KS_PAGE_UP: u32 = 0xFF55;
 pub(crate) const KS_PAGE_DOWN: u32 = 0xFF56;
 
-/// 候选窗排版：2 = 水平排列（Phase 0.5 实测微信能正确渲染）
-pub(crate) const LAYOUT_HORIZONTAL: i32 = 2;
+/// fcitx5 客户端自绘候选窗的 `layout` 提示：2 = 水平排列（Phase 0.5 实测微信能正确渲染）。
+///
+/// **不要拿它当 IBus 的 orientation 用**：fcitx 与 IBus 的枚举值不一样，
+/// 混用会让 IBus 面板收到「交给系统决定」，gnome-shell 默认就是竖直一列。
+pub(crate) const FCITX_LAYOUT_HORIZONTAL: i32 = 2;
+
+/// IBus `IBusOrientation`：0 = 水平、1 = 竖直、2 = 交给系统默认。
+///
+/// gnome-shell 的 `ibusCandidatePopup.js` 会读这个字段（`setOrientation`），
+/// 传 0 它才把候选排成一行；传 2 它走自己的默认布局，也就是竖直列表。
+pub(crate) const IBUS_ORIENTATION_HORIZONTAL: i32 = 0;
 
 /// 每页候选数：必须正好 9，数字键 1-9 才与之一一对应
 pub(crate) const PAGE_SIZE: usize = 9;
@@ -715,6 +724,45 @@ fn commit_upper(st: &mut CtxInner, c: char) -> Outcome {
     }
 }
 
+/// Shift 单击判定：按下时只记 `shift_pending`，松开且中间没敲别的键才算单击。
+///
+/// 三个前端以前各写一份，IBus 那份漏了——GNOME 下（Mutter 不实现
+/// `zwp_input_method_v2`，只能走 IBus）按 Shift 永远停在中文，用户只能靠
+/// Ctrl+Space。判定收在这里，前端只剩「切换后把残串送出去」这一步。
+pub(crate) fn shift_click(st: &mut CtxInner, keyval: u32, release: bool) -> bool {
+    if !release || (keyval != KS_SHIFT_L && keyval != KS_SHIFT_R) {
+        return false;
+    }
+    let clicked = st.shift_pending;
+    st.shift_pending = false;
+    clicked
+}
+
+/// 切换中英要带出去的东西：残留组字串 + 光标矩形。
+///
+/// 光标矩形是给 `flash_mode` 用的——它要拿 Global 的锁，调用方得在释放
+/// 上下文锁之后再弹提示，所以只能连同残串一起返回。
+pub(crate) type ToggleResult = (Option<String>, Option<(i32, i32, i32, i32)>);
+
+/// 切换中英，并把切换前的残留组字串交出来——按 Shift 不该把已敲的拼音丢掉。
+pub(crate) fn toggle_keep_leftover(global: &Arc<Global>, st: &mut CtxInner) -> ToggleResult {
+    global.toggle();
+    let leftover = if st.engine.active() {
+        st.engine.input.clone()
+    } else if st.en.active() {
+        st.en.raw()
+    } else {
+        String::new()
+    };
+    let cursor = st.cursor;
+    st.reset_all();
+    if leftover.is_empty() {
+        (None, cursor)
+    } else {
+        (Some(leftover), cursor)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 一次按键的完整决策
 // ---------------------------------------------------------------------------
@@ -959,6 +1007,54 @@ mod tests {
         assert!(out.consumed, "大写字母要自己上屏，不能再漏给应用");
         assert!(!st.engine.active(), "大写字母不该进拼音缓冲");
         assert!(!st.shift_pending, "字母按下后松开 Shift 不该再切中英");
+    }
+
+    /// Shift 单击（按下后原样松开）要切中英。IBus 前端以前漏了这条分支，
+    /// 于是 GNOME 下按 Shift 永远停在中文——判定现在收在 session 里。
+    #[test]
+    fn shift_click_toggles_only_on_bare_release() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+        let mut st = ctx();
+
+        let out = handle_key(&g, &mut st, KS_SHIFT_L, 0, false);
+        assert!(!out.consumed, "Shift 本身要留给应用");
+        assert!(st.shift_pending, "按下只记账");
+
+        assert!(shift_click(&mut st, KS_SHIFT_L, true), "原样松开算单击");
+        let (leftover, _) = toggle_keep_leftover(&g, &mut st);
+        assert!(leftover.is_none(), "没有组字就不该有残串");
+        assert!(!g.chinese(), "单击应切到英文");
+        assert!(!st.shift_pending);
+    }
+
+    /// 中间敲过字母再松开 Shift：那是 Shift+字母，不能顺手切中英。
+    #[test]
+    fn shift_with_letter_does_not_toggle() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+        let mut st = ctx();
+        handle_key(&g, &mut st, KS_SHIFT_L, 0, false);
+        handle_key(&g, &mut st, 'a' as u32, ST_SHIFT, false);
+        assert!(!shift_click(&mut st, KS_SHIFT_L, true), "敲过别的键就不算单击");
+        assert!(g.chinese());
+    }
+
+    /// 切换时把残留组字串交出来，不能悄悄丢掉用户已经敲的拼音。
+    #[test]
+    fn toggle_keeps_leftover_composition() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+        let mut st = ctx();
+        handle_key(&g, &mut st, 'n' as u32, 0, false);
+        handle_key(&g, &mut st, 'i' as u32, 0, false);
+        handle_key(&g, &mut st, KS_SHIFT_L, 0, false);
+
+        assert!(shift_click(&mut st, KS_SHIFT_L, true));
+        let (leftover, _) = toggle_keep_leftover(&g, &mut st);
+        assert_eq!(leftover.as_deref(), Some("ni"), "残串要原样带出");
+        assert!(!st.engine.active(), "残串交出去后组字要清掉");
+        assert!(!g.chinese());
     }
 
     /// 组字中按 Shift+字母：先把拼音了结（首候选），再上屏大写，

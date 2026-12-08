@@ -41,7 +41,9 @@ use zbus::{Connection, ObjectPath, OwnedObjectPath};
 
 use crate::en;
 use crate::engine::Engine;
-use crate::session::{CtxInner, Global, Outcome, PAGE_SIZE, handle_key, snapshot};
+use crate::session::{
+    CtxInner, Global, IBUS_ORIENTATION_HORIZONTAL, Outcome, PAGE_SIZE, handle_key, snapshot,
+};
 use crate::zh::Variant;
 
 /// 组件名 = 总线名。ibus-daemon 按 component 的 `<name>` 推导引擎进程的
@@ -103,7 +105,7 @@ fn lookup_table(cands: &[String], cursor: u32) -> ZVariant<'static> {
         cursor,
         true,
         true,
-        crate::session::LAYOUT_HORIZONTAL,
+        IBUS_ORIENTATION_HORIZONTAL,
         candidates,
         labels,
     ))
@@ -245,13 +247,38 @@ impl IbusEngine {
         self.global.log(&format!(
             "ProcessKeyEvent keyval=0x{keyval:x} state=0x{state:x} release={release}"
         ));
-        let out = {
+        let (out, toggled, rect) = {
             let mut st = match self.inner.lock() {
                 Ok(s) => s,
                 Err(_) => return Ok(false),
             };
-            handle_key(&self.global, &mut st, keyval, state, release)
+            let mut out = handle_key(&self.global, &mut st, keyval, state, release);
+            // Shift 单击切换中英。判定与动作都收在 session 里、与 DBus 前端共用：
+            // 这段以前只写在 fcitx_dbus 里，IBus 漏了，于是 GNOME 下按 Shift
+            // 永远停在中文，用户只能靠 Ctrl+Space。
+            let mut toggled = false;
+            let mut rect = None;
+            if crate::session::shift_click(&mut st, keyval, release) {
+                let (leftover, r) = crate::session::toggle_keep_leftover(&self.global, &mut st);
+                toggled = true;
+                rect = r;
+                if let Some(text) = leftover {
+                    // 残串按时间在前，和本次提交合并成一次 CommitText：
+                    // 中间穿插别的信号，客户端可能挪光标
+                    out.commit = Some(match out.commit.take() {
+                        Some(t) => format!("{text}{t}"),
+                        None => text,
+                    });
+                }
+                // 残串已经上屏，旧候选不该再挂着
+                out.ui = Some(crate::session::Snapshot::empty());
+            }
+            (out, toggled, rect)
         };
+        if toggled {
+            // 锁外弹提示：flash_mode 要拿 Global 的锁，还会起一条 900 ms 的收回线程
+            self.global.flash_mode(rect);
+        }
         if let Err(e) = self.publish(conn, &out).await {
             eprintln!("xime-ibus: 发送信号失败: {e}");
         }
