@@ -644,3 +644,33 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
         Ok::<(), String>(())
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// IBus 的 orientation 只有 0 才让 gnome-shell 横排；2 是「交给系统默认」，
+    /// gnome-shell 会给一列。这个值跨协议、写错不会编译失败，只能靠测试守住。
+    #[test]
+    fn lookup_table_says_horizontal() {
+        let cands = vec!["你好".to_string(), "尼".to_string()];
+        let table = lookup_table(&cands, 0);
+        type Table = (
+            String,
+            HashMap<String, ZVariant<'static>>,
+            u32,
+            u32,
+            bool,
+            bool,
+            i32,
+            Vec<ZVariant<'static>>,
+            Vec<ZVariant<'static>>,
+        );
+        let t: Table = table
+            .downcast()
+            .expect("IBusLookupTable 的结构应与 ibuslookuptable.c 的序列化签名一致");
+        assert_eq!(t.6, 0, "orientation 必须是 0（水平）；2 会让 gnome-shell 排成一列");
+        assert_eq!(t.2, PAGE_SIZE as u32, "每页条数得与数字键 1-9 对上");
+        assert_eq!(t.7.len(), 2);
+    }
+}
