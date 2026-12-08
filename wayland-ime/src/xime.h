@@ -41,6 +41,12 @@ struct xime_state {
     /* 每个键码的消费状态：按下时决定，抬起时复用。
      * evdev 键码最大到 KEY_MAX(0x2ff)，留足空间避免越界写。 */
     bool consumed[768];
+    bool vk_pressed[768];
+    bool vk_mods_valid;
+    uint32_t vk_depressed, vk_latched, vk_locked, vk_group;
+    uint32_t last_key_time;
+    bool pending_active;
+    bool pending_activate;
     uint32_t mods_depressed, mods_latched, mods_locked, group;
     uint32_t done_serial; /* 收到的 done 事件数，commit 时作为 serial 使用 */
     int32_t repeat_rate, repeat_delay;

@@ -107,6 +107,39 @@ static void vk_ensure(struct xime_state *st)
     st->vk = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(st->vk_manager, st->seat);
 }
 
+static void vk_sync_modifiers(struct xime_state *st, uint32_t depressed, uint32_t latched, uint32_t locked,
+                              uint32_t group)
+{
+    if (!st->vk || !st->keymap_sent)
+        return;
+    if (st->vk_mods_valid && st->vk_depressed == depressed && st->vk_latched == latched
+        && st->vk_locked == locked && st->vk_group == group)
+        return;
+    zwp_virtual_keyboard_v1_modifiers(st->vk, depressed, latched, locked, group);
+    st->vk_mods_valid = true;
+    st->vk_depressed = depressed;
+    st->vk_latched = latched;
+    st->vk_locked = locked;
+    st->vk_group = group;
+}
+
+static void vk_release_pressed(struct xime_state *st)
+{
+    size_t k;
+
+    if (!st->vk || !st->keymap_sent) {
+        memset(st->vk_pressed, 0, sizeof(st->vk_pressed));
+        return;
+    }
+    for (k = 0; k < sizeof(st->vk_pressed) / sizeof(st->vk_pressed[0]); k++) {
+        if (st->vk_pressed[k]) {
+            st->vk_pressed[k] = false;
+            zwp_virtual_keyboard_v1_key(st->vk, st->last_key_time, (uint32_t)k,
+                                        WL_KEYBOARD_KEY_STATE_RELEASED);
+        }
+    }
+}
+
 static void vk_send_keymap(struct xime_state *st, const char *map, uint32_t size)
 {
     int fd;
@@ -127,14 +160,17 @@ static void vk_send_keymap(struct xime_state *st, const char *map, uint32_t size
     flush_display(st);
     close(fd);
     st->keymap_sent = 1;
+    st->vk_mods_valid = false;
+    vk_sync_modifiers(st, st->mods_depressed, st->mods_latched, st->mods_locked, st->group);
 }
 
 static void forward_key(struct xime_state *st, uint32_t time, uint32_t key, uint32_t state)
 {
-    if (!st->vk)
+    if (!st->vk || !st->keymap_sent)
         return;
-    zwp_virtual_keyboard_v1_modifiers(st->vk, st->mods_depressed, st->mods_latched, st->mods_locked,
-                                      st->group);
+    vk_sync_modifiers(st, st->mods_depressed, st->mods_latched, st->mods_locked, st->group);
+    if (key < 768)
+        st->vk_pressed[key] = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
     zwp_virtual_keyboard_v1_key(st->vk, time, key, state);
 }
 
@@ -191,6 +227,8 @@ static void grab_modifiers(void *data, struct zwp_input_method_keyboard_grab_v2 
     st->group = group;
     if (st->xkb_state)
         xkb_state_update_mask(st->xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
+    vk_sync_modifiers(st, mods_depressed, mods_latched, mods_locked, group);
+    flush_display(st);
 }
 
 static void grab_repeat_info(void *data, struct zwp_input_method_keyboard_grab_v2 *grab, int32_t rate,
@@ -277,18 +315,21 @@ static void grab_key(void *data, struct zwp_input_method_keyboard_grab_v2 *grab,
 
     (void)grab;
     (void)serial;
+    st->last_key_time = time;
 
     if (st->xkb_state)
         sym = xkb_state_key_get_one_sym(st->xkb_state, key + 8);
 
-    if (!pressed) {
+    if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
         if (key < 768 && st->consumed[key])
             st->consumed[key] = false;
         else
-            forward_key(st, time, key, state);
+            forward_key(st, time, key, WL_KEYBOARD_KEY_STATE_RELEASED);
         flush_display(st);
         return;
     }
+    if (!pressed)
+        return;
 
     /* Shift：中英切换 */
     if ((sym == XKB_KEY_Shift_L || sym == XKB_KEY_Shift_R) && !has_command_mod(st)) {
@@ -427,19 +468,8 @@ static void im_activate(void *data, struct zwp_input_method_v2 *im)
     struct xime_state *st = data;
 
     (void)im;
-    st->active = 1;
-    engine_reset(&st->engine);
-    memset(st->consumed, 0, sizeof(st->consumed));
-    xime_popup_role_create(st);
-    if (!st->grab) {
-        st->grab = zwp_input_method_v2_grab_keyboard(st->im);
-        if (st->grab)
-            zwp_input_method_keyboard_grab_v2_add_listener(st->grab, &grab_listener, st);
-    }
-    zwp_input_method_v2_set_preedit_string(st->im, "", 0, 0);
-    zwp_input_method_v2_commit(st->im, st->done_serial);
-    flush_display(st);
-    xime_log("activate");
+    st->pending_active = true;
+    st->pending_activate = true;
 }
 
 static void im_deactivate(void *data, struct zwp_input_method_v2 *im)
@@ -447,18 +477,7 @@ static void im_deactivate(void *data, struct zwp_input_method_v2 *im)
     struct xime_state *st = data;
 
     (void)im;
-    st->active = 0;
-    engine_reset(&st->engine);
-    if (st->grab) {
-        zwp_input_method_keyboard_grab_v2_release(st->grab);
-        st->grab = NULL;
-    }
-    xime_popup_role_destroy(st);
-    memset(st->consumed, 0, sizeof(st->consumed));
-    zwp_input_method_v2_set_preedit_string(st->im, "", 0, 0);
-    zwp_input_method_v2_commit(st->im, st->done_serial);
-    flush_display(st);
-    xime_log("deactivate");
+    st->pending_active = false;
 }
 
 static void im_surrounding_text(void *data, struct zwp_input_method_v2 *im, const char *text,
@@ -492,6 +511,45 @@ static void im_done(void *data, struct zwp_input_method_v2 *im)
 
     (void)im;
     st->done_serial++;
+    if (st->pending_active) {
+        if (!st->active || st->pending_activate) {
+            st->active = true;
+            st->pending_activate = false;
+            engine_reset(&st->engine);
+            memset(st->consumed, 0, sizeof(st->consumed));
+            xime_popup_role_create(st);
+            if (!st->grab) {
+                st->grab = zwp_input_method_v2_grab_keyboard(st->im);
+                if (st->grab)
+                    zwp_input_method_keyboard_grab_v2_add_listener(st->grab, &grab_listener, st);
+            }
+            zwp_input_method_v2_set_preedit_string(st->im, "", 0, 0);
+            zwp_input_method_v2_commit(st->im, st->done_serial);
+            flush_display(st);
+            xime_log("activate");
+        }
+    } else {
+        st->pending_activate = false;
+        if (st->active || st->grab) {
+            st->active = false;
+            engine_reset(&st->engine);
+            vk_release_pressed(st);
+            if (st->grab) {
+                zwp_input_method_keyboard_grab_v2_release(st->grab);
+                st->grab = NULL;
+            }
+            if (st->vk_mods_valid && (st->vk_depressed != 0 || st->vk_latched != 0))
+                vk_sync_modifiers(st, 0, 0, st->mods_locked, st->group);
+            st->mods_depressed = 0;
+            st->mods_latched = 0;
+            xime_popup_role_destroy(st);
+            memset(st->consumed, 0, sizeof(st->consumed));
+            zwp_input_method_v2_set_preedit_string(st->im, "", 0, 0);
+            zwp_input_method_v2_commit(st->im, st->done_serial);
+            flush_display(st);
+            xime_log("deactivate");
+        }
+    }
 }
 
 static void im_unavailable(void *data, struct zwp_input_method_v2 *im)

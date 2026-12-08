@@ -32,9 +32,14 @@ static struct {
 
     int saw_popup_surface;
     int saw_grab_request;
+    int saw_grab_release;
     int saw_vk_keymap;
     int saw_vk_key;
     uint32_t vk_key_code;
+    uint32_t vk_mods_depressed;
+    int saw_vk_ctrl_depressed;
+    int vk_pressed_keys[768];
+    int vk_pressed_count;
 
     int preedit_events;
     char last_preedit[256];
@@ -43,7 +48,8 @@ static struct {
     uint32_t last_serial;
     int vk_key_count;
 
-    int sent_activate, sent_keymap, sent_keys, sent_esc;
+    int sent_activate, sent_keymap, sent_keys, sent_esc, sent_ctrl_check, sent_deactivate_check;
+    int ctrl_release_cleared;
 } T;
 
 /* ---------- wl_surface / wl_region / wl_shm 的最小桩 ---------- */
@@ -301,6 +307,10 @@ static void im_commit(struct wl_client *c, struct wl_resource *r, uint32_t seria
     T.last_serial = serial;
 }
 
+static const struct zwp_input_popup_surface_v2_interface popup_impl = {
+    .destroy = res_destroy,
+};
+
 static void im_get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surface)
 {
     struct wl_resource *popup;
@@ -309,17 +319,31 @@ static void im_get_popup(struct wl_client *c, struct wl_resource *r, uint32_t id
     (void)surface;
     popup = wl_resource_create(c, &zwp_input_popup_surface_v2_interface, 1, id);
     if (popup)
-        wl_resource_set_implementation(popup, NULL, NULL, NULL);
+        wl_resource_set_implementation(popup, &popup_impl, NULL, NULL);
     T.saw_popup_surface = 1;
     printf("  [im] get_input_popup_surface\n");
 }
+
+static void grab_release(struct wl_client *c, struct wl_resource *r)
+{
+    (void)c;
+    T.saw_grab_release = 1;
+    if (T.grab == r)
+        T.grab = NULL;
+    wl_resource_destroy(r);
+    printf("  [im] grab.release\n");
+}
+
+static const struct zwp_input_method_keyboard_grab_v2_interface grab_impl = {
+    .release = grab_release,
+};
 
 static void im_grab_keyboard(struct wl_client *c, struct wl_resource *r, uint32_t id)
 {
     (void)r;
     T.grab = wl_resource_create(c, &zwp_input_method_keyboard_grab_v2_interface, 1, id);
     if (T.grab)
-        wl_resource_set_implementation(T.grab, NULL, NULL, NULL);
+        wl_resource_set_implementation(T.grab, &grab_impl, NULL, NULL);
     T.saw_grab_request = 1;
     printf("  [im] grab_keyboard\n");
 }
@@ -391,6 +415,15 @@ static void vk_key(struct wl_client *c, struct wl_resource *r, uint32_t time, ui
     T.vk_key_code = key;
     if (state == WL_KEYBOARD_KEY_STATE_PRESSED)
         T.vk_key_count++;
+    if (key < 768) {
+        if (state == WL_KEYBOARD_KEY_STATE_PRESSED && !T.vk_pressed_keys[key]) {
+            T.vk_pressed_keys[key] = 1;
+            T.vk_pressed_count++;
+        } else if (state == WL_KEYBOARD_KEY_STATE_RELEASED && T.vk_pressed_keys[key]) {
+            T.vk_pressed_keys[key] = 0;
+            T.vk_pressed_count--;
+        }
+    }
     printf("  [vk] key(code=%u, state=%u)\n", key, state);
 }
 
@@ -399,10 +432,13 @@ static void vk_modifiers(struct wl_client *c, struct wl_resource *r, uint32_t d,
 {
     (void)c;
     (void)r;
-    (void)d;
     (void)l;
     (void)lo;
     (void)g;
+    T.vk_mods_depressed = d;
+    if (d & 4u)
+        T.saw_vk_ctrl_depressed = 1;
+    printf("  [vk] modifiers(depressed=0x%x)\n", d);
 }
 
 static const struct zwp_virtual_keyboard_v1_interface vk_impl = {
@@ -617,6 +653,31 @@ static void step(void)
         printf("-> 输入串已清空，发送 Esc（应被回注给应用）\n");
         send_char(KEY_ESC);
         wl_display_flush_clients(T.display);
+        return;
+    }
+    if (!g_custom && T.sent_esc && !T.sent_ctrl_check && T.saw_vk_key && T.vk_key_code == KEY_ESC) {
+        T.sent_ctrl_check = 1;
+        printf("-> 按真实 Wayland 顺序发送 Ctrl+C 并松开（key 先于 modifiers）\n");
+        send_key(KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_PRESSED);
+        send_modifiers(4, 0, 0, 0);
+        send_char(KEY_C);
+        send_key(KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_RELEASED);
+        send_modifiers(0, 0, 0, 0);
+        wl_display_flush_clients(T.display);
+        return;
+    }
+    if (!g_custom && T.sent_ctrl_check && !T.sent_deactivate_check
+        && T.saw_vk_ctrl_depressed && T.vk_mods_depressed == 0 && T.vk_pressed_count == 0) {
+        T.ctrl_release_cleared = 1;
+        T.sent_deactivate_check = 1;
+        printf("-> 按住 Ctrl+W 期间触发 deactivate + done（验证无按键与修饰键粘连）\n");
+        send_key(KEY_LEFTCTRL, WL_KEYBOARD_KEY_STATE_PRESSED);
+        send_modifiers(4, 0, 0, 0);
+        send_key(KEY_W, WL_KEYBOARD_KEY_STATE_PRESSED);
+        zwp_input_method_v2_send_deactivate(T.im);
+        zwp_input_method_v2_send_done(T.im);
+        wl_display_flush_clients(T.display);
+        return;
     }
 }
 
@@ -720,9 +781,14 @@ int main(void)
         wl_event_loop_dispatch(loop, 30);
         wl_display_flush_clients(T.display);
         step();
-        if (T.saw_vk_key && (T.committed[0] ||
-                             (purpose_mode && T.vk_key_count >= (int)g_seq_n)))
+        if (g_custom || purpose_mode) {
+            if (T.saw_vk_key && (T.committed[0] ||
+                                 (purpose_mode && T.vk_key_count >= (int)g_seq_n)))
+                break;
+        } else if (T.sent_deactivate_check && T.saw_grab_release
+                   && T.vk_mods_depressed == 0 && T.vk_pressed_count == 0) {
             break;
+        }
     }
 
     printf("\n=== 断言 ===\n");
@@ -752,7 +818,7 @@ int main(void)
         } else {
             printf("ok   密码框无 commit_string\n");
         }
-        if (T.vk_key_count < g_seq_n) {
+        if (T.vk_key_count < (int)g_seq_n) {
             printf("FAIL 回注键数不足（%d/%zu）\n", T.vk_key_count, g_seq_n);
             ok = 0;
         } else {
@@ -786,11 +852,24 @@ int main(void)
         printf("--   透传模式，回注断言已在上方完成\n");
     } else if (!g_need_esc && g_custom) {
         printf("--   自定义序列未含 esc，跳过回注校验\n");
-    } else if (!T.saw_vk_key || T.vk_key_code != KEY_ESC) {
-        printf("FAIL Esc 未被回注给应用（code=%u）\n", T.vk_key_code);
+    } else if (!T.saw_vk_key) {
+        printf("FAIL Esc 未被回注给应用\n");
         ok = 0;
     } else {
         printf("ok   非消费按键（Esc）已通过虚拟键盘回注\n");
+        if (!T.ctrl_release_cleared) {
+            printf("FAIL Ctrl 松开后虚拟键盘修饰态未清零（depressed=0x%x）\n", T.vk_mods_depressed);
+            ok = 0;
+        } else {
+            printf("ok   Ctrl+C 松开后虚拟键盘 Ctrl 修饰位已同步归零\n");
+        }
+        if (!T.saw_grab_release || T.vk_pressed_count != 0 || T.vk_mods_depressed != 0) {
+            printf("FAIL deactivate 后残留虚拟按键/修饰态（grab_release=%d pressed=%d depressed=0x%x）\n",
+                   T.saw_grab_release, T.vk_pressed_count, T.vk_mods_depressed);
+            ok = 0;
+        } else {
+            printf("ok   按住 Ctrl+W 失焦 deactivate 后虚拟按键与修饰态全部干净释放\n");
+        }
     }
 
     if (child > 0) {
