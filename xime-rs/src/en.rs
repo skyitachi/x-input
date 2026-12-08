@@ -108,30 +108,45 @@ pub fn word_count() -> usize {
 }
 
 /// 大小写形态
+///
+/// 候选的改写不再靠这个枚举（见 `apply_case`：按缓冲逐位施加），它现在只用于
+/// `--query`、候选窗调试标签这类展示场景，作用是让「用户敲成了什么样」一眼可见。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Case {
     /// 全小写
     Lower,
-    /// 首字母大写（句首、或 Shift+首字母）
+    /// 只有首字母大写（句首、或 Shift+首字母）
     Capitalize,
     /// 全大写（Caps Lock）
     Upper,
+    /// 词中间还有大写（`heLlo`、`HeLLo`），表达不了就显示不出真实形态
+    Mixed,
 }
 
-/// 按形态改写一个词
-pub fn apply_case(w: &str, mode: Case) -> String {
-    match mode {
-        Case::Lower => w.to_ascii_lowercase(),
-        Case::Upper => w.to_ascii_uppercase(),
-        Case::Capitalize => {
-            let mut s = w.to_ascii_lowercase();
-            if let Some(c) = s.chars().next() {
-                let up = c.to_ascii_uppercase();
-                s.replace_range(..c.len_utf8(), &up.to_string());
-            }
-            s
-        }
+/// 把词表里的词改写成用户敲出的形态。
+///
+/// 词表全是小写，`buf` 才是用户真正敲的字母。前 `buf.len()` 个字符逐位照抄
+/// `buf` 的大小写，尾巴才是预测部分：Caps Lock 开着就大写，否则小写。
+///
+/// 早先这里是「整词三态」（全小写 / 首字母大写 / 全大写），表达不了
+/// `heLlo` 这种词中间大写——`hello` 被整词小写改写后与 `buf` 只差大小写，
+/// 又被去重判成重复，用户敲的 `L` 就这么没了。逐位施加才和信息量对得上：
+/// 已经敲下去的部分不该被覆盖，只有还没敲的部分才需要猜。
+pub fn apply_case(w: &str, buf: &str, upper_all: bool) -> String {
+    let mut out = String::with_capacity(w.len());
+    let mut typed = buf.chars();
+    for c in w.chars() {
+        let up = match typed.next() {
+            Some(t) => t.is_ascii_uppercase(),
+            None => upper_all,
+        };
+        out.push(if up {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        });
     }
+    out
 }
 
 /// 英文组字状态
@@ -178,16 +193,20 @@ impl EnEngine {
             Case::Lower => "小写",
             Case::Capitalize => "首字母大写",
             Case::Upper => "全大写",
+            Case::Mixed => "混合大小写",
         }
     }
 
     pub fn case_mode(&self) -> Case {
         if self.upper_all {
-            Case::Upper
-        } else if self.cap_first {
-            Case::Capitalize
-        } else {
-            Case::Lower
+            return Case::Upper;
+        }
+        // 首字母之后还有大写就不只是「首字母大写」了
+        let rest_upper = self.buf.chars().skip(1).any(|c| c.is_ascii_uppercase());
+        match (self.cap_first, rest_upper) {
+            (_, true) => Case::Mixed,
+            (true, false) => Case::Capitalize,
+            (false, false) => Case::Lower,
         }
     }
 
@@ -229,11 +248,10 @@ impl EnEngine {
         // cap=1 时留不出位子，就只给补全——原样还能用回车拿。
         let want = cap.saturating_sub(1).max(1).min(cap);
         let lower = self.buf.to_ascii_lowercase();
-        let mode = self.case_mode();
 
         data().complete(&lower, want, &mut self.scratch);
         for (_, w) in &self.scratch {
-            self.cands.push(apply_case(w, mode));
+            self.cands.push(apply_case(w, &self.buf, self.upper_all));
         }
 
         // 缓冲区本身也是候选：没有补全时它就是唯一选项，Space 不会把字吞掉
@@ -329,7 +347,9 @@ mod tests {
         );
         assert_eq!(first.to_lowercase(), "help", "候选内容应与小写输入一致");
 
-        let mut e = typed("Hel", 9);
+        // Caps Lock 开着时客户端给的 keysym 本身就是大写，`buf` 必然也是大写；
+        // 靠 `upper_all` 补的只是还没敲的那截尾巴（这里是 `help` 的 `p`）。
+        let mut e = typed("HEL", 9);
         e.set_caps(true);
         e.recompute(9);
         assert_eq!(e.case_mode(), Case::Upper);
@@ -361,14 +381,28 @@ mod tests {
         }
     }
 
-    /// 现状固化（已知缺口）：补全模式下「词中间」的大写会被整词形态改写吃掉。
-    /// `heLlo` 的首选补全是 `hello`，而原样的 `heLlo` 会被 `eq_ignore_ascii_case`
-    /// 判为重复而去重，于是空格上屏拿到小写。首字母大写（`Hello`）不受影响，
-    /// 因为 `cap_first` 会走 `Case::Capitalize`。要修就改成按缓冲逐位施加大小写。
+    /// 补全模式下「词中间」的大写必须原样保留。
+    ///
+    /// 词表里只有小写 `hello`，用户敲的 `heLlo` 曾是死路：候选被整词小写改写成
+    /// `hello`，原样分支又被 `eq_ignore_ascii_case` 判成重复去重，Space 上屏拿到
+    /// 小写，敲下去的 `L` 白敲。改成按缓冲逐位施加后，前缀照抄、只预测尾巴，
+    /// 大小写信息不再被覆盖。
     #[test]
-    fn mid_word_uppercase_lost_in_completion_mode() {
+    fn mid_word_uppercase_kept_in_completion_mode() {
         let e = typed("heLlo", 9);
-        assert_eq!(e.buf, "heLlo", "缓冲本身保留用户敲的大小写");
-        assert_eq!(e.cands[0], "hello", "但候选被整词小写改写，中间大写丢失");
+        assert_eq!(e.buf, "heLlo", "缓冲保留用户敲的大小写");
+        assert_eq!(e.cands[0], "heLlo", "首选补全必须保留词中间的大写");
+        assert_eq!(e.case_mode(), Case::Mixed, "形态标签要反映词中间的大写");
+
+        let dup = e.cands.iter().filter(|c| c.eq_ignore_ascii_case("hello")).count();
+        assert_eq!(dup, 1, "补全已等于原样时不该再追加一条重复的: {:?}", e.cands);
+    }
+
+    #[test]
+    fn typed_case_applies_to_prefix_only() {
+        // 前三位来自缓冲（H、e、L），只有推测出来的 `p` 用小写
+        let e = typed("HeL", 9);
+        assert_eq!(e.cands[0].to_lowercase(), "help", "候选内容仍应是小写的 help");
+        assert_eq!(e.cands[0], "HeLp");
     }
 }
