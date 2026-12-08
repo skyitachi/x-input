@@ -4635,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "xime"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "futures-lite",
  "libc",

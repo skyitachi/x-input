@@ -691,6 +691,30 @@ pub(crate) fn ascii_letter(keyval: u32) -> Option<char> {
     }
 }
 
+/// Shift + 字母：上屏大写字母，**不**喂给拼音引擎。
+///
+/// fcitx5 的拼音会把 Shift+字母 当小写拼音吞掉（`pinyin.cpp` 里 `isUAZ()` 与
+/// `isLAZ()` 同分支，先 `filterAndAccept()` 再 `context_.type()`；libime 只在
+/// 大写上打「不可再拼」的音节标记），用户体感就是「中文模式打不出大写」。
+/// 搜狗、微软拼音都是直接上屏大写，这里跟随后者。
+///
+/// 组字中先按标点的同一约定上屏首候选：大写字母夹在 preedit 中间时，
+/// 落点和顺序取决于客户端，不可控。
+fn commit_upper(st: &mut CtxInner, c: char) -> Outcome {
+    let head = if st.engine.active() {
+        pick(st.page * PAGE_SIZE, &st.engine.cands).unwrap_or_else(|| st.engine.input.clone())
+    } else {
+        String::new()
+    };
+    st.reset_all();
+    st.last_consumed = true;
+    Outcome {
+        consumed: true,
+        commit: Some(format!("{head}{}", c.to_ascii_uppercase())),
+        ui: Some(Snapshot::empty()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 一次按键的完整决策
 // ---------------------------------------------------------------------------
@@ -777,6 +801,14 @@ pub(crate) fn handle_key(
     }
 
     let out = if global.chinese() {
+        // Shift + 字母：上屏大写字母，不进拼音缓冲。
+        // 只认「Shift 真按着」——Caps Lock 造成的大写仍按拼音处理，
+        // 否则开了大写锁定就没法打中文。
+        if shift {
+            if let Some(c) = ascii_letter(keyval) {
+                return commit_upper(st, c);
+            }
+        }
         key_zh(st, keyval)
     } else {
         key_en(st, keyval, state)
@@ -901,5 +933,60 @@ mod tests {
         g.popup_claim(3); // 候选窗接管
         std::thread::sleep(std::time::Duration::from_millis(80));
         assert_eq!(sink.hides.load(Ordering::SeqCst), 0, "有归属时不能收回");
+    }
+
+    fn ctx() -> CtxInner {
+        CtxInner {
+            engine: crate::engine::Engine::new(),
+            en: crate::en::EnEngine::new(),
+            page: 0,
+            focused: true,
+            sensitive: false,
+            shift_pending: false,
+            last_consumed: false,
+            cursor: None,
+        }
+    }
+
+    /// 中文模式下 Shift+字母 要上屏大写，不能被当成小写拼音吞进组字。
+    #[test]
+    fn shift_letter_commits_uppercase() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+        let mut st = ctx();
+        let out = handle_key(&g, &mut st, 'A' as u32, ST_SHIFT, false);
+        assert_eq!(out.commit.as_deref(), Some("A"));
+        assert!(out.consumed, "大写字母要自己上屏，不能再漏给应用");
+        assert!(!st.engine.active(), "大写字母不该进拼音缓冲");
+        assert!(!st.shift_pending, "字母按下后松开 Shift 不该再切中英");
+    }
+
+    /// 组字中按 Shift+字母：先把拼音了结（首候选），再上屏大写，
+    /// 否则大写字母会插在 preedit 中间，落点由客户端决定。
+    #[test]
+    fn shift_letter_during_composition_flushes_first() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+        let mut st = ctx();
+        handle_key(&g, &mut st, 'n' as u32, 0, false);
+        let raw = st.engine.input.clone();
+        assert!(!raw.is_empty(), "小写字母应进组字");
+
+        let out = handle_key(&g, &mut st, 'B' as u32, ST_SHIFT, false);
+        let text = out.commit.expect("组字中按大写要有上屏内容");
+        assert!(text.ends_with('B'), "上屏内容要以大写字母收尾，实际 {text:?}");
+        assert!(!st.engine.active(), "上屏后拼音串要清掉");
+    }
+
+    /// Caps Lock 造成的大写（state 里没有 Shift）仍算拼音输入：
+    /// 否则开着大写锁定就打不了中文了。
+    #[test]
+    fn capslock_uppercase_stays_pinyin() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+        let mut st = ctx();
+        let out = handle_key(&g, &mut st, 'N' as u32, ST_CAPSLOCK, false);
+        assert!(out.commit.is_none(), "Caps Lock 的大写不该直接上屏");
+        assert!(st.engine.active(), "应当照常进拼音缓冲");
     }
 }

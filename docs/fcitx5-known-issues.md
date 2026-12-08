@@ -14,6 +14,7 @@
 | 2 | 行内预编辑光标被钉在最前面 | 拼音组字过程中 | 走 DBus 的 GTK3/Qt 客户端 | 已修（改 pinyin 配置） |
 | 3 | 切换输入法时提交的是原始拼音而非汉字 | 组字未上屏时切换 | 全部客户端 | 未改（行为偏好） |
 | 4 | 退出时用内存配置重写 addon 配置 | 运行中手改 `conf/*.conf` | 配置管理 | 已知，绕开方式明确 |
+| 5 | 中文模式下 `Shift` + 字母打不出大写 | 拼音模式按 `Shift+A` | 全部客户端 | 引擎固有行为，xime 已改为上屏大写 |
 
 ---
 
@@ -181,7 +182,55 @@ PreeditCursorPositionAtBeginning=False
 
 ---
 
-## 四、配置管理上的两个坑
+## 四、中文模式下 `Shift` + 字母 打不出大写
+
+### 4.1 症状
+
+拼音（中文）模式里按住 `Shift` 敲 `a`，**拿不到大写 `A`**：要么毫无反应，要么蹦出候选（「啊」），要么把一个 `a` 追加进现有拼音串。想输大写必须先切成英文。
+
+### 4.2 根因：引擎把大写字母当拼音吃掉了
+
+`fcitx5-chinese-addons` 的 `PinyinEngine::keyEvent`（`im/pinyin/pinyin.cpp`）：
+
+```cpp
+if (event.key().isLAZ() || event.key().isUAZ() || ...) {
+    event.filterAndAccept();                 // ← 先消费，键已经吐不回去了
+    if (!state->context_.type(keyStr.get())) // ← 再交给拼音缓冲
+        return;
+}
+```
+
+`isUAZ()` 就是 `A`–`Z`，与小写走同一个分支；`filterAndAccept()` 在 `type()` **之前**，所以这个键不会再漏给应用。
+
+再往下 libime 的 `PinyinContext::typeImpl` → `InputBuffer::typeImpl`（`fcitx5/src/lib/fcitx-utils/inputbuffer.cpp:79`）无条件插入并返回 `true`，所以 `type()` 一定"成功"。libime 里大写字母唯一的特殊语义是**分音节标记**（`PinyinEncoder` 中 `charutils::isupper` 命中时 `addNext(top, top+1)`，即该字符单独成段、不再参与拼合），并不触发上屏。
+
+最终效果：`Shift+A` = 输入了一个"不可拼合的音节 a"，候选还是 `a` 那一套。**框架层没有开关能改这个行为**（`pinyin.conf` 里没有对应项，`spellEnabled` 只影响候选排序）。
+
+### 4.3 其它输入法怎么做的
+
+搜狗、微软拼音、青简、zhimo 都是**直接上屏大写**，且不改中英模式；zhimo 的文档把这条写成明确的规格：
+
+> 有拼音时按 Caps Lock，或输入 Shift+字母，先按原拼音提交（例如 nihao），再把原始按键交给宿主。不会自动选"你好"，也不会把新的大写字母追加到旧拼音。
+
+所以这是 fcitx5 落后于商业输入法的地方，不是"配置没调对"。
+
+### 4.4 xime 的处置
+
+已按后者实现（`session::commit_upper` / `Xime::commit_upper`），三前端一致：
+
+| 场景 | 行为 |
+|---|---|
+| 中文模式 `Shift` + 字母 | 上屏大写字母，不进拼音缓冲 |
+| 组字中 `Shift` + 字母 | 拼音串按**首候选**了结（无候选则原始拼音），再拼上大写字母，合成**一次** `commit_string` |
+| 只按 `Caps Lock`（`state` 里没有 Shift） | 仍按拼音处理，否则开了大写锁就打不了中文 |
+| 英文模式 `Shift` + 字母 | 本来就透传，不动 |
+| 密码框 | 全透传，不动 |
+
+组字中之所以合成一次 commit：两次 `commit_string` 之间客户端可能挪光标（行尾自动缩进、Markdown 列表补 `- `），大写字母会落到别处。
+
+---
+
+## 五、配置管理上的两个坑
 
 ### 4.1 退出时用内存配置重写文件
 
@@ -203,7 +252,7 @@ systemctl --user start omarchy-fcitx5
 
 ---
 
-## 五、与环境交互的问题（非 fcitx 缺陷）
+## 六、与环境交互的问题（非 fcitx 缺陷）
 
 | 现象 | 原因 | 绕开方式 |
 |---|---|---|

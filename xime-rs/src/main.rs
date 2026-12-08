@@ -1038,6 +1038,19 @@ impl Xime {
             return self.on_key_en(time, key, state, sym);
         }
 
+        // Shift + 字母：上屏大写字母，不喂给拼音引擎（理由见 `session::commit_upper`：
+        // fcitx5 的拼音会把它当小写拼音吞掉，搜狗/微软拼音是直接上屏大写）。
+        // 只认「Shift 真按着」：Caps Lock 造成的大写仍按拼音处理。
+        if self.mods_depressed & keymap::MASK_SHIFT != 0 {
+            if let Some(ch) = ascii_letter(sym) {
+                self.commit_upper(ch)?;
+                if idx < CONSUMED_MAX {
+                    self.consumed[idx] = true;
+                }
+                return Ok(());
+            }
+        }
+
         // 数字选词：序号按当前页算（1-9 对应页内第 1-9 条），超出当前页范围的序号透传
         if (b'1' as u32..=b'9' as u32).contains(&sym) {
             if self.engine.active() {
@@ -1290,6 +1303,23 @@ impl Xime {
     }
 
     /// 提交首选候选；没有候选但有输入串时提交原始拼音
+    /// Shift + 字母：先把组字串了结（首候选，没候选就用原始拼音），再一起上屏大写。
+    ///
+    /// 合成**一次** commit_string 而不是「commit 候选 + commit 字母」：
+    /// 两次 commit 之间客户端可能挪光标（行尾自动缩进、markdown 列表补 `- `），
+    /// 大写字母就落到别处去了。三前端统一走这条，行为才一致。
+    fn commit_upper(&mut self, ch: char) -> std::io::Result<()> {
+        let page_size = self.style.max_items();
+        let head = self
+            .engine
+            .cands
+            .get(self.page * page_size)
+            .cloned()
+            .or_else(|| self.engine.active().then(|| self.engine.input.clone()))
+            .unwrap_or_default();
+        self.commit_text(&format!("{head}{}", ch.to_ascii_uppercase()))
+    }
+
     fn commit_selection(&mut self) -> std::io::Result<()> {
         if !self.chinese {
             if let Some(s) = self.en.cands.first().cloned() {
@@ -3395,6 +3425,83 @@ xkb_symbols "pc+us" {
 
         let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
         assert_eq!(x.vk_mods, Some((0, 0, 0, 0)), "Shift 松开后 vk_mods 必须回到 0");
+    }
+
+    /// 中文模式下 Shift+字母 要上屏大写（commit_string），
+    /// 不能回注成小写 a 让拼音引擎吃掉——那就是「打不出大写」的根因。
+    #[test]
+    fn shift_letter_commits_uppercase_in_zh() {
+        let (mut x, mut srv) = make_test_xime();
+        let mut vk = 0u32;
+        let mut grab = 0u32;
+        x.chinese = true;
+
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        // Shift(42) 按下 -> modifiers(SHIFT) -> a(38) 按下/松开 -> Shift(42) 松开
+        send_grab_key(&mut srv, grab, 500, 42, KEY_PRESSED);
+        send_grab_mods(&mut srv, grab, keymap::MASK_SHIFT, 0, 0, 0);
+        send_grab_key(&mut srv, grab, 510, 38, KEY_PRESSED);
+        send_grab_key(&mut srv, grab, 520, 38, KEY_RELEASED);
+        send_grab_key(&mut srv, grab, 530, 42, KEY_RELEASED);
+        send_grab_mods(&mut srv, grab, 0, 0, 0, 0);
+        pump(&mut x);
+
+        let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert!(
+            !reqs.iter().any(|r| matches!(r, WireReq::VkKey { key: 38, .. })),
+            "Shift+a 不该回注成小写 a 去组字"
+        );
+        assert!(
+            reqs.iter()
+                .any(|r| matches!(r, WireReq::Other { obj, opcode: 0 } if *obj == x.im)),
+            "应当走 commit_string 把大写字母上屏"
+        );
+        assert!(!x.engine.active(), "大写字母不该进拼音缓冲");
+    }
+
+    /// 组字中按 Shift+字母：先了结拼音（首候选 / 原始串），再上屏大写。
+    #[test]
+    fn shift_letter_flushes_composition_in_zh() {
+        let (mut x, mut srv) = make_test_xime();
+        let mut vk = 0u32;
+        let mut grab = 0u32;
+        x.chinese = true;
+
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        // 先打 a 进组字（AC01=38），再 Shift+q（AD01=24）。
+        // 注意别用 AB03=54：`is_shift_key` 按 evdev 码认 42/54，54 会被当成右 Shift。
+        send_grab_key(&mut srv, grab, 600, 38, KEY_PRESSED);
+        send_grab_key(&mut srv, grab, 610, 38, KEY_RELEASED);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert!(x.engine.active(), "小写字母应进组字");
+
+        send_grab_key(&mut srv, grab, 620, 42, KEY_PRESSED);
+        send_grab_mods(&mut srv, grab, keymap::MASK_SHIFT, 0, 0, 0);
+        send_grab_key(&mut srv, grab, 630, 24, KEY_PRESSED);
+        pump(&mut x);
+        let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        assert!(!x.engine.active(), "上屏后拼音串要清掉");
+        let commits: Vec<&WireReq> = reqs
+            .iter()
+            .filter(|r| matches!(r, WireReq::Other { obj, opcode: 0 } if *obj == x.im))
+            .collect();
+        assert_eq!(commits.len(), 1, "组字 + 大写字母合并成一次 commit，避免顺序错乱");
     }
 
     /// 相同 keymap 再次到达时不重复向虚拟键盘上传 keymap fd。
