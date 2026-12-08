@@ -183,7 +183,7 @@ impl Conn {
 
     /// 接管一个已连接的 fd：补上 CLOEXEC 与非阻塞，语义与 libwayland 一致。
     /// 非阻塞是必须的——事件循环靠 `wait()` 的 poll 决定何时读，读到 EAGAIN 也要能退出来。
-    fn from_fd(fd: RawFd) -> Conn {
+    pub(crate) fn from_fd(fd: RawFd) -> Conn {
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFD);
             if flags >= 0 {

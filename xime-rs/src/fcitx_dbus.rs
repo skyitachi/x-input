@@ -162,6 +162,8 @@ impl InputContext {
         if let Ok(mut st) = self.inner.lock() {
             st.cursor = Some((x, y, w, h));
         }
+        // 记进全局：切换提示在拿不到本上下文光标时靠它定位
+        self.global.remember_rect(Some((x, y, w, h)));
         self.global
             .log(&format!("ic{} 光标矩形 {}x{} @{x},{y}", self.id, w, h));
     }
@@ -170,6 +172,7 @@ impl InputContext {
         if let Ok(mut st) = self.inner.lock() {
             st.cursor = Some((x, y, w, h));
         }
+        self.global.remember_rect(Some((x, y, w, h)));
         self.global
             .log(&format!("ic{} 光标矩形 {}x{} @{x},{y} 缩放{scale}", self.id, w, h));
     }
@@ -261,6 +264,10 @@ impl InputContext {
                     leftover = Some(s);
                 }
             }
+            // 在光标处闪一下「中 / EN」。放在锁外调用：flash 内部要拿 Global 的锁，
+            // 且它会起一条 900 ms 的收回线程，不该压在这个上下文的互斥量里。
+            let rect = self.inner.lock().ok().and_then(|st| st.cursor);
+            self.global.flash_mode(rect);
         }
 
         let has_commit =
@@ -651,6 +658,9 @@ impl Controller {
 
     fn toggle(&self) {
         self.global.toggle();
+        // 状态栏 / 快捷键触发的切换也给出同样的视觉反馈，
+        // 否则「点了没反应」会让人反复点。这里没有光标，用全局记住的上一次位置。
+        self.global.flash_mode(None);
     }
 
     fn refresh(&self) {}
@@ -778,6 +788,13 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
             let owner = args.name().as_str().to_string();
             for p in global.take_contexts(&owner) {
                 let _ = server.remove::<InputContext, _>(p.as_str()).await;
+                // 候选窗归属必须一起清：客户端不调 DestroyIC 而是直接断开时走的是
+                // 这条路径，只回收对象会留下一个永远指向死 IC 的归属记录。
+                // 后果不是「没人收窗」这么轻——`popup_hide_if_owner` 会因为归属对不上
+                // 一律不动作，候选条留在屏幕上；切换提示的收窗判断也会一直跳过。
+                if let Some(id) = p.rsplit('/').next().and_then(|s| s.parse::<u32>().ok()) {
+                    global.popup_forget(id);
+                }
                 global.log(&format!("客户端 {owner} 断开，回收 {p}"));
             }
         }

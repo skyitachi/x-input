@@ -269,11 +269,11 @@ impl Win {
         let trace = std::env::var_os("XIME_POPUP_TRACE").is_some();
         // 屏幕装不下就少显示几条：从尾部砍，但保证选中项一定在
         let mut shown: Vec<String> = cands.iter().take(MAX_ITEMS).cloned().collect();
-        let (mut w, mut h) = self.measure(&shown);
+        let (mut w, mut h) = self.measure(&shown, mode);
         let max_w = self.screen_w - EDGE * 2;
         while shown.len() > 1 && w > max_w && shown.len() > sel + 1 {
             shown.pop();
-            let (nw, nh) = self.measure(&shown);
+            let (nw, nh) = self.measure(&shown, mode);
             w = nw;
             h = nh;
         }
@@ -284,28 +284,40 @@ impl Win {
         // 两条路径都产出 ARGB8888 的像素数组，尺寸也都在这里最终确定。
         match self.ui.as_mut() {
             Some(ui) => {
-                // 上面那轮裁剪用的是 Canvas 度量（atlas 18px 定宽），Slint 走系统字体、
-                // 还可能带 scale，实际宽度与估算并不一致——2x 下 6 条长候选实测画到
-                // 3236px，比 2560 的屏幕还宽，右侧直接被推出屏外。所以画完必须按**真实**
-                // 宽度再裁一次：从尾部丢候选重画，保证选中项还在。
-                let mut n = shown.len();
-                let (mut rw, mut rh) = ui.render(&shown, false, false);
-                while rw > max_w && n > 1 && n > sel + 1 {
-                    n -= 1;
-                    shown.truncate(n);
-                    let (w2, h2) = ui.render(&shown, false, false);
-                    rw = w2;
-                    rh = h2;
+                // 切换提示走 .slint 的 osd 分支，不参与下面那轮「按真实宽度砍候选」：
+                // 提示只有一个标签，砍无可砍。
+                if mode == Mode::Osd {
+                    let (rw, rh) = ui.render_osd(shown.first().map(String::as_str).unwrap_or(""));
+                    if rw <= 0 || rh <= 0 {
+                        return self.hide();
+                    }
+                    self.pixels = ui.out().to_vec();
+                    w = rw;
+                    h = rh;
+                } else {
+                    // 上面那轮裁剪用的是 Canvas 度量（atlas 18px 定宽），Slint 走系统字体、
+                    // 还可能带 scale，实际宽度与估算并不一致——2x 下 6 条长候选实测画到
+                    // 3236px，比 2560 的屏幕还宽，右侧直接被推出屏外。所以画完必须按**真实**
+                    // 宽度再裁一次：从尾部丢候选重画，保证选中项还在。
+                    let mut n = shown.len();
+                    let (mut rw, mut rh) = ui.render(&shown, false, false);
+                    while rw > max_w && n > 1 && n > sel + 1 {
+                        n -= 1;
+                        shown.truncate(n);
+                        let (w2, h2) = ui.render(&shown, false, false);
+                        rw = w2;
+                        rh = h2;
+                    }
+                    if rw <= 0 || rh <= 0 {
+                        return self.hide();
+                    }
+                    if trace {
+                        eprintln!("xime-dbus: [popup] slint 渲染 {rw}x{rh}（上限 {max_w}）");
+                    }
+                    self.pixels = ui.out().to_vec();
+                    w = rw;
+                    h = rh;
                 }
-                if rw <= 0 || rh <= 0 {
-                    return self.hide();
-                }
-                if trace {
-                    eprintln!("xime-dbus: [popup] slint 渲染 {rw}x{rh}（上限 {max_w}）");
-                }
-                self.pixels = ui.out().to_vec();
-                w = rw;
-                h = rh;
             }
             None => {
                 let mut canvas = Canvas::new(w, h);
@@ -353,8 +365,11 @@ impl Win {
         Ok(())
     }
 
-    fn measure(&self, cands: &[String]) -> (i32, i32) {
+    fn measure(&self, cands: &[String], mode: Mode) -> (i32, i32) {
         let probe = Canvas::new(1, 1);
+        if mode == Mode::Osd {
+            return popup::measure_osd(&probe, cands.first().map(String::as_str).unwrap_or(""), &self.style);
+        }
         popup::measure(&probe, cands, &self.style)
     }
 

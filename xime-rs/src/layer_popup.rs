@@ -566,11 +566,22 @@ impl Win {
             }
         }
         if let Some(ui) = self.ui.as_mut() {
-            let (w, h) = ui.render(shown, false, false);
+            // 切换提示走 .slint 的 osd 分支：单标签、无序号
+            let (w, h) = if mode == Mode::Osd {
+                ui.render_osd(shown.first().map(String::as_str).unwrap_or(""))
+            } else {
+                ui.render(shown, false, false)
+            };
             return (w, h, ui.out().to_vec());
         }
+        // --legacy-ui 或 Slint 初始化失败：退回手写 Canvas
         let probe = Canvas::new(1, 1);
-        let (w, h) = popup::measure(&probe, shown, &self.style);
+        let text = shown.first().map(String::as_str).unwrap_or("");
+        let (w, h) = if mode == Mode::Osd {
+            popup::measure_osd(&probe, text, &self.style)
+        } else {
+            popup::measure(&probe, shown, &self.style)
+        };
         if w <= 0 || h <= 0 {
             return (0, 0, Vec::new());
         }
@@ -614,6 +625,9 @@ impl Win {
         .map_err(|e| e.to_string())?;
         proto::layer_set_anchor(&mut self.conn, ls, proto::ANCHOR_TOP | proto::ANCHOR_LEFT)
             .map_err(|e| e.to_string())?;
+        // -1：不占位、也不被顶栏等独占区推走。用默认的 0 时，Hyprland 会把
+        // top 锚定的表面整体下压一个顶栏高度（实测 50px），候选窗离光标越来越远。
+        proto::layer_set_exclusive_zone(&mut self.conn, ls, -1).map_err(|e| e.to_string())?;
         proto::layer_set_keyboard(&mut self.conn, ls, proto::KEYBOARD_NONE)
             .map_err(|e| e.to_string())?;
         proto::layer_set_size(&mut self.conn, ls, lw as u32, lh as u32).map_err(|e| e.to_string())?;

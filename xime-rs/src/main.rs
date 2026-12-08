@@ -36,6 +36,7 @@ use wire::{Conn, Incoming, DISPLAY_ID};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SHM_FORMAT_ARGB8888: u32 = 0;
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
+const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
 const CONSUMED_MAX: usize = 768;
 
@@ -104,9 +105,24 @@ struct Xime {
     scale_locked: bool,
     im: u32,
     grab: u32,
+    /// v2：已按 done 原子生效的激活态，以及待在下一个 done 提交的挂起态
+    im_active: bool,
+    im_pending_active: bool,
+    im_pending_activate: bool,
+    im_pending_content_type: Option<(u32, u32)>,
     popup_surf: u32,
     popup_role: u32,
     vk: u32,
+    /// v2：虚拟键盘是否已上传过 keymap（未上传前发 key/modifiers 会触发协议错误）
+    vk_ready: bool,
+    /// v2：上次上传给虚拟键盘的原始 keymap，相同内容不重复上传，避免无谓重置 XKB 状态
+    vk_keymap_raw: Vec<u8>,
+    /// v2：当前在虚拟键盘上处于按下态的 keycode，deactivate 释放 grab 前必须补发松开
+    vk_pressed: Vec<bool>,
+    /// v2：最近一次同步给虚拟键盘的 (depressed, latched, locked, group)
+    vk_mods: Option<(u32, u32, u32, u32)>,
+    /// 最近一次收到按键事件的时间戳（毫秒），供 deactivate 补发松开事件复用同一时钟
+    last_key_time: u32,
     /// 实际在用的协议（Auto 在注册表扫描时解析成 V1/V2）
     fe: Frontend,
     /// v1：zwp_input_method_v1 对象（KWin 直接给，没有 manager）
@@ -167,6 +183,9 @@ struct Xime {
     /// Slint 候选窗渲染器。Some = 用 Slint，None = 手写 Canvas（--legacy-ui）。
     /// 进程级只初始化一次，Wayland 前端独占。
     slint_ui: Option<ui_slint::SlintUi>,
+    /// 中英切换提示的到期时刻。`Some` 表示屏幕上那条「EN / 中」是提示而不是候选，
+    /// 到点必须由主循环收掉——这里没有独立线程，只能把 poll 的超时压到最近一个期限。
+    osd_deadline: Option<std::time::Instant>,
 }
 
 /// 候选按页切片的 [start, end)。page 越界时回退到第 0 页（候选集可能已变）。
@@ -244,9 +263,18 @@ impl Xime {
             scale_locked,
             im: 0,
             grab: 0,
+            im_active: false,
+            im_pending_active: false,
+            im_pending_activate: false,
+            im_pending_content_type: None,
             popup_surf: 0,
             popup_role: 0,
             vk: 0,
+            vk_ready: false,
+            vk_keymap_raw: Vec::new(),
+            vk_pressed: vec![false; CONSUMED_MAX],
+            vk_mods: None,
+            last_key_time: 0,
             fe,
             im1: 0,
             ctx: 0,
@@ -290,6 +318,7 @@ impl Xime {
             cfg_stamp: config::stamp(),
             cfg_checked: None,
             slint_ui,
+            osd_deadline: None,
         })
     }
 
@@ -346,7 +375,22 @@ impl Xime {
             if !self.running {
                 break;
             }
-            if self.conn.wait(-1)? {
+            // 切换提示到期前把 poll 超时压短，到点由这里收窗。
+            // 没有提示时是 -1（无限等），行为和以前完全一致。
+            let timeout = match self.osd_deadline {
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        self.osd_deadline = None;
+                        self.popup_hide()?;
+                        0
+                    } else {
+                        (deadline - now).as_millis().clamp(1, i32::MAX as u128) as i32
+                    }
+                }
+                None => -1,
+            };
+            if self.conn.wait(timeout)? {
                 self.conn.fill()?;
             }
         }
@@ -579,48 +623,29 @@ impl Xime {
     fn on_im(&mut self, opcode: u16, m: &mut Incoming) -> std::io::Result<()> {
         match opcode {
             0 => {
-                // activate
-                self.log("activate");
-                self.engine.reset();
-                self.consumed.iter_mut().for_each(|c| *c = false);
-                self.popup_create()?;
-                if self.grab == 0 {
-                    let id = self.conn.alloc_id();
-                    proto::im_grab_keyboard(&mut self.conn, self.im, id)?;
-                    self.grab = id;
-                }
-                self.send_preedit("", 0)?;
+                // activate：按 zwp_input_method_v2 规范属于双缓冲挂起态，同时重置挂起 content_type
+                // 为默认值 (none=0, normal=0)，等 done 到达时原子生效。
+                self.log("activate (pending)");
+                self.im_pending_active = true;
+                self.im_pending_activate = true;
+                self.im_pending_content_type = Some((0, 0));
             }
             1 => {
-                // deactivate
-                self.log("deactivate");
-                self.engine.reset();
-                self.popup_hide()?;
-                // 主动释放键盘 grab，而不是只把 id 清零。
-                //
-                // 合成器发 deactivate 只表示「本轮输入法不再被需要」，并不保证它已经把
-                // grab 对象销毁。Hyprland 0.56 实测就不会：焦点从 text-input 应用切到
-                // Qt/DBus 应用（Omarchy 菜单、Quickshell）后，按键继续被送进 grab，
-                // 而输入法这边已经 reset、不消费这些键 —— 字就凭空消失。
-                // 用户侧表现是「启动器里连一个英文字母都打不出来」，而 fcitx5 没这个问题
-                // （它的 Wayland 前端在 deactivate 时会 release）。
-                if self.grab != 0 {
-                    let _ = proto::im_grab_release(&mut self.conn, self.grab);
-                }
-                // 无论 release 是否成功都必须清零：否则下次 activate 时 self.grab != 0
-                // 会跳过重新 grab，输入法就再也收不到按键。
-                self.grab = 0;
-                self.send_preedit("", 0)?;
+                // deactivate：同属双缓冲挂起态。同一帧内若紧跟 activate + done（输入框直接切换），
+                // 不会拆毁并重建 grab，从而避免切换瞬间的 Ctrl 松开事件漏过 grab。
+                self.log("deactivate (pending)");
+                self.im_pending_active = false;
             }
             4 => {
-                // content_type(hint, purpose)：应用声明的输入框类型
+                // content_type(hint, purpose)：应用声明的输入框类型（双缓冲，随 done 生效）
                 let hint = m.args.u32();
                 let purpose = m.args.u32();
-                self.apply_content_type(hint, purpose)?;
+                self.im_pending_content_type = Some((hint, purpose));
             }
             5 => {
-                // done：每收到一次，可用的 commit serial 上限加一
+                // done：每收到一次，可用的 commit serial 上限加一，并原子应用本轮挂起状态
                 self.done_serial += 1;
+                self.apply_im_done()?;
             }
             6 => {
                 eprintln!(
@@ -629,6 +654,73 @@ impl Xime {
                 self.running = false;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// 原子提交 zwp_input_method_v2 在本次 done 之前累积的挂起状态。
+    fn apply_im_done(&mut self) -> std::io::Result<()> {
+        if self.im_pending_active {
+            if !self.im_active || self.im_pending_activate {
+                self.log("activate (done)");
+                self.im_active = true;
+                self.im_pending_activate = false;
+                self.engine.reset();
+                self.en.reset();
+                self.page = 0;
+                self.shift_pending = false;
+                self.consumed.fill(false);
+                self.popup_hide()?;
+                self.popup_create()?;
+                if self.grab == 0 {
+                    let id = self.conn.alloc_id();
+                    proto::im_grab_keyboard(&mut self.conn, self.im, id)?;
+                    self.grab = id;
+                }
+                let (hint, purpose) = self.im_pending_content_type.take().unwrap_or((0, 0));
+                self.apply_content_type(hint, purpose)?;
+                self.send_preedit("", 0)?;
+            } else if let Some((hint, purpose)) = self.im_pending_content_type.take() {
+                self.apply_content_type(hint, purpose)?;
+            }
+            return Ok(());
+        }
+
+        self.im_pending_activate = false;
+        self.im_pending_content_type = None;
+        if self.im_active || self.grab != 0 {
+            self.log("deactivate (done)");
+            self.im_active = false;
+            self.field_passthrough = false;
+            self.terminal_purpose = false;
+            self.engine.reset();
+            self.en.reset();
+            self.page = 0;
+            self.shift_pending = false;
+            self.consumed.fill(false);
+            self.popup_hide()?;
+
+            // 1. 在释放 grab 之前先把虚拟键盘上仍处于按下态的键全部补发松开：
+            //    例如按住 Ctrl+W / Ctrl+T / Ctrl+Tab 导致输入框失焦 deactivate 后，
+            //    物理键松开不会再进 grab；若不补发，hl-virtual-keyboard-xime 的
+            //    m_pressed 会永远留着 key=29（Left Ctrl）等按键。在 grab 存活期补发，
+            //    Hyprland 会将虚拟键盘标记为 ignoreVk，直达焦点窗口而不误触全局松开快捷键。
+            self.vk_release_pressed()?;
+
+            // 2. 主动释放键盘 grab（Hyprland 0.56 在 deactivate 后不会自动销毁 grab 对象）。
+            if self.grab != 0 {
+                let _ = proto::im_grab_release(&mut self.conn, self.grab);
+                self.grab = 0;
+            }
+
+            // 3. 在 grab 释放之后清零虚拟键盘上的 depressed/latched 修饰键：
+            //    此时 hasGrab=false，Hyprland 的 onKeyboardMod 会执行 shareModsFromAllKBs(0)，
+            //    既能把虚拟键盘自身残留的 Ctrl 清零，又能在物理 Ctrl 仍按住时（如连续
+            //    Ctrl+Tab）保留物理键盘的修饰态，待物理松开后自然归零。
+            self.vk_clear_depressed_modifiers()?;
+            self.mods_depressed = 0;
+            self.mods_latched = 0;
+            self.send_preedit("", 0)?;
         }
         Ok(())
     }
@@ -674,6 +766,11 @@ impl Xime {
                     }
                     if std::env::var_os("XIME_DUMP_KEYMAP").is_some() {
                         let _ = std::fs::write("/tmp/xime-keymap-fail.txt", &text);
+                    }
+                    // 若此前从未缓存过有效 keymap，仍保留合成器给的原始 XKB 文本供虚拟键盘
+                    // 初始化（libxkbcommon 能编过，只是内置极简解析器未认出），避免 vk 永远未就绪。
+                    if self.keymap_raw.is_empty() && !bytes.is_empty() {
+                        self.keymap_raw = bytes;
                     }
                 }
             }
@@ -843,6 +940,17 @@ impl Xime {
                 self.mods_latched = m.args.u32();
                 self.mods_locked = m.args.u32();
                 self.group = m.args.u32();
+                // 必须同步给虚拟键盘：Wayland 在松开物理修饰键（如 Left Ctrl key=29）时
+                // 先发 grab.key(29, 0)（此刻 mods_depressed 仍含 CTRL），后发 grab.modifiers(0)。
+                // 虚拟键盘的 vk_key 在合成器内 updateMods=false，不会自动清除修饰位；
+                // 这里若不把归零后的 modifiers 发给 vk，hl-virtual-keyboard-xime 会一直卡在
+                // CTRL 按下态，并在 Hyprland 的 shareModsFromAllKBs 下把 Ctrl 粘连到 Chrome。
+                self.vk_sync_modifiers(
+                    self.mods_depressed,
+                    self.mods_latched,
+                    self.mods_locked,
+                    self.group,
+                )?;
             }
             3 => {
                 // repeat_info：不需要自己重复，合成器会重复发 key
@@ -855,34 +963,35 @@ impl Xime {
     }
 
     fn on_key(&mut self, time: u32, key: u32, state: u32) -> std::io::Result<()> {
-        let pressed = state == KEY_PRESSED;
+        self.last_key_time = time;
         let idx = key as usize;
         // 另一个前端可能刚切过中英，先对齐再判键，否则这一键会用旧状态处理
         self.sync_shared_im();
-        let sym = match &self.km {
-            Some(km) => km.sym(key, self.mods_depressed),
-            None => 0,
-        };
 
-        if !pressed {
-            // 密码框：按下与松开都原样转发，修饰键状态也不能被截留
-            if self.field_passthrough {
-                self.forward_key(time, key, state)?;
-                return Ok(());
-            }
+        if state == KEY_RELEASED {
+            // 先查消费账本：凡是按下时被输入法吞掉（未发给虚拟键盘）的键，松开时绝不能
+            // 往虚拟键盘发孤立的 release；反之（包含密码框透传、修饰键、快捷键）原样回注松开。
             if idx < CONSUMED_MAX && self.consumed[idx] {
                 self.consumed[idx] = false;
                 // Shift 按下又原样松开、中间没敲别的键：这时才确定是「切换中英」。
                 // 不能在按下瞬间就切，否则 Shift+A 想打大写字母会先被切成中文。
-                if is_shift_key(key) && self.shift_pending {
+                if !self.field_passthrough && is_shift_key(key) && self.shift_pending {
                     self.shift_pending = false;
                     self.toggle_language()?;
                 }
             } else {
-                self.forward_key(time, key, state)?;
+                self.forward_key(time, key, KEY_RELEASED)?;
             }
             return Ok(());
         }
+        if state != KEY_PRESSED {
+            return Ok(());
+        }
+
+        let sym = match &self.km {
+            Some(km) => km.sym(key, self.mods_depressed),
+            None => 0,
+        };
 
         let has_cmd = self.mods_depressed
             & (keymap::MASK_CONTROL | keymap::MASK_MOD1 | keymap::MASK_MOD4)
@@ -1125,6 +1234,10 @@ impl Xime {
     /// 每次拿到按键前调一次：共享文件只在 Shift 切换时变，正常打字是一次
     /// 页缓存内的字符串读，代价可以忽略；换来的是「在哪个窗口切的状态都一致」。
     fn sync_shared_im(&mut self) {
+        #[cfg(test)]
+        if self.args.iter().any(|a| a == "--test-no-shared-im") {
+            return;
+        }
         let Some(zh) = im_state::read() else { return };
         if zh == self.chinese {
             return;
@@ -1148,6 +1261,7 @@ impl Xime {
         self.engine.reset();
         self.en.reset();
         self.popup_hide()?;
+        self.osd_flash();
         // 通知另一个前端（DBus）：两个进程各管一半应用，状态必须一起变，
         // 否则会出现"终端里切英文了、Qt 应用里还是中文"这种无从察觉的错位。
         im_state::write(self.chinese);
@@ -1159,6 +1273,20 @@ impl Xime {
             "切换到英文模式（前缀补全）"
         });
         Ok(())
+    }
+
+    /// 在候选窗那块 surface 上闪一下当前输入态（「中」/「EN」）。
+    ///
+    /// 没有独立线程：Wayland 前端是单线程 poll 循环，所以只登记到期时刻，
+    /// 由主循环把超时压到最近的期限再收窗。surface 不存在时直接不闪。
+    fn osd_flash(&mut self) {
+        let label = if self.chinese { "中" } else { "EN" }.to_string();
+        if self.popup_update(&[label], popup::Mode::Osd).is_ok() && self.visible {
+            self.osd_deadline = Some(
+                std::time::Instant::now()
+                    + std::time::Duration::from_millis(crate::session::MODE_OSD_MS),
+            );
+        }
     }
 
     /// 提交首选候选；没有候选但有输入串时提交原始拼音
@@ -1504,31 +1632,63 @@ impl Xime {
         if self.popup_surf == 0 {
             return Ok(());
         }
-        let (start, end) = page_range(cands.len(), self.page, self.style.max_items());
-        let shown: Vec<String> = cands[start..end].to_vec();
+        // 候选刷新会接管屏幕：之前登记的提示到期就不再收窗，
+        // 否则 900 ms 后会把刚画出来的候选条一起抹掉
+        if mode != popup::Mode::Osd {
+            self.osd_deadline = None;
+        }
+        let (shown, has_prev, has_next): (Vec<String>, bool, bool) = if mode == popup::Mode::Osd {
+            // 提示不翻页：整条就是那一个标签
+            (cands.to_vec(), false, false)
+        } else {
+            let (start, end) = page_range(cands.len(), self.page, self.style.max_items());
+            (cands[start..end].to_vec(), self.page > 0, end < cands.len())
+        };
         if shown.is_empty() {
             return self.popup_hide();
         }
-        let has_prev = self.page > 0;
-        let has_next = end < cands.len();
 
         // 渲染来源：Slint 布局 + 软件光栅（默认），或手写 Canvas（--legacy-ui）。
         // 两条路产出都是 ARGB8888 像素 + 尺寸，后面的 shm 上传流程完全相同。
-        let (w, h, pixels): (i32, i32, Vec<u32>) = if let Some(ui) = self.slint_ui.as_mut() {
-            let (w, h) = ui.render(&shown, has_prev, has_next);
-            if w <= 0 || h <= 0 {
-                return self.popup_hide();
+        // 渲染来源：Slint 布局 + 软件光栅（默认），或手写 Canvas（--legacy-ui）。
+        // 两条路产出都是 ARGB8888 像素 + 尺寸，后面的 shm 上传流程完全相同。
+        let (w, h, pixels): (i32, i32, Vec<u32>) = match self.slint_ui.as_mut() {
+            // 切换提示走 .slint 的 osd 分支：单标签、无序号、不参与候选排版
+            Some(ui) if mode == popup::Mode::Osd => {
+                let (w, h) = ui.render_osd(&shown[0]);
+                if w <= 0 || h <= 0 {
+                    return Ok(());
+                }
+                (w, h, ui.out().to_vec())
             }
-            (w, h, ui.out().to_vec())
-        } else {
-            let probe = Canvas::new(1, 1);
-            let (w, h) = popup::measure(&probe, &shown, &self.style);
-            if w <= 0 || h <= 0 {
-                return Ok(());
+            Some(ui) => {
+                let (w, h) = ui.render(&shown, has_prev, has_next);
+                if w <= 0 || h <= 0 {
+                    return self.popup_hide();
+                }
+                (w, h, ui.out().to_vec())
             }
-            let mut c = Canvas::new(w, h);
-            popup::paint(&mut c, &shown, &self.style, mode);
-            (w, h, c.px)
+            // --legacy-ui 或 Slint 初始化失败：退回手写 Canvas
+            None if mode == popup::Mode::Osd => {
+                let probe = Canvas::new(1, 1);
+                let (w, h) = popup::measure_osd(&probe, &shown[0], &self.style);
+                if w <= 0 || h <= 0 {
+                    return Ok(());
+                }
+                let mut c = Canvas::new(w, h);
+                popup::paint(&mut c, &shown, &self.style, mode);
+                (w, h, c.px)
+            }
+            None => {
+                let probe = Canvas::new(1, 1);
+                let (w, h) = popup::measure(&probe, &shown, &self.style);
+                if w <= 0 || h <= 0 {
+                    return Ok(());
+                }
+                let mut c = Canvas::new(w, h);
+                popup::paint(&mut c, &shown, &self.style, mode);
+                (w, h, c.px)
+            }
         };
 
         self.ensure_buffer(w, h)?;
@@ -1584,12 +1744,17 @@ impl Xime {
     }
 
     fn vk_send_keymap(&mut self, raw: &[u8]) -> std::io::Result<()> {
+        if raw.is_empty() {
+            return Ok(());
+        }
         self.vk_ensure()?;
         if self.vk == 0 {
             return Ok(());
         }
-        let shm = Shm::new("xime-keymap", raw.len())?;
-        let mut shm = shm;
+        if self.vk_ready && self.vk_keymap_raw == raw {
+            return Ok(());
+        }
+        let mut shm = Shm::new("xime-keymap", raw.len())?;
         shm.upload_bytes(raw);
         // sendmsg 已经把 fd 复制进内核，函数返回后关闭本地 fd 是安全的
         proto::vk_keymap(
@@ -1599,6 +1764,67 @@ impl Xime {
             shm.fd,
             raw.len() as u32,
         )?;
+        self.vk_ready = true;
+        self.vk_keymap_raw.clear();
+        self.vk_keymap_raw.extend_from_slice(raw);
+        // 上传新 keymap 后合成器会重建该虚拟键盘的 xkb_state，立即对齐一次当前修饰键
+        self.vk_mods = None;
+        self.vk_sync_modifiers(
+            self.mods_depressed,
+            self.mods_latched,
+            self.mods_locked,
+            self.group,
+        )?;
+        Ok(())
+    }
+
+    fn vk_sync_modifiers(
+        &mut self,
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    ) -> std::io::Result<()> {
+        if self.vk == 0 || !self.vk_ready {
+            return Ok(());
+        }
+        let next = (depressed, latched, locked, group);
+        if self.vk_mods == Some(next) {
+            return Ok(());
+        }
+        self.log(&format!(
+            "vk 修饰键 depressed={depressed:#x} latched={latched:#x} locked={locked:#x} group={group}"
+        ));
+        proto::vk_modifiers(&mut self.conn, self.vk, depressed, latched, locked, group)?;
+        self.vk_mods = Some(next);
+        Ok(())
+    }
+
+    fn vk_release_pressed(&mut self) -> std::io::Result<()> {
+        if self.vk == 0 || !self.vk_ready {
+            self.vk_pressed.fill(false);
+            return Ok(());
+        }
+        let time = self.last_key_time;
+        for key in 0..self.vk_pressed.len() {
+            if self.vk_pressed[key] {
+                self.vk_pressed[key] = false;
+                self.log(&format!("vk 失焦补发松开 key={key}"));
+                proto::vk_key(&mut self.conn, self.vk, time, key as u32, KEY_RELEASED)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn vk_clear_depressed_modifiers(&mut self) -> std::io::Result<()> {
+        if self.vk == 0 || !self.vk_ready {
+            return Ok(());
+        }
+        if let Some((dep, lat, _, _)) = self.vk_mods {
+            if dep != 0 || lat != 0 {
+                self.vk_sync_modifiers(0, 0, self.mods_locked, self.group)?;
+            }
+        }
         Ok(())
     }
 
@@ -1613,19 +1839,21 @@ impl Xime {
             self.log(&format!("ctx 回注 key={key} state={state}"));
             return proto::ctx_key(&mut self.conn, self.ctx, self.key_serial, time, key, state);
         }
-        if self.vk == 0 {
+        if self.vk == 0 || !self.vk_ready {
             self.log(&format!("vk 未就绪，丢弃按键 {key}"));
             return Ok(());
         }
         self.log(&format!("vk 回注 key={key} state={state}"));
-        proto::vk_modifiers(
-            &mut self.conn,
-            self.vk,
+        self.vk_sync_modifiers(
             self.mods_depressed,
             self.mods_latched,
             self.mods_locked,
             self.group,
         )?;
+        let idx = key as usize;
+        if idx < CONSUMED_MAX {
+            self.vk_pressed[idx] = state == KEY_PRESSED;
+        }
         proto::vk_key(&mut self.conn, self.vk, time, key, state)
     }
 }
@@ -1748,6 +1976,7 @@ fn usage() {
     println!("  --query 拼音        打印该拼音串的候选与解码代价（调参用）");
     println!("  --render-test PATH [拼音] [页码]  把候选窗渲染成 BMP（可用 --popup/--theme 预览各形态）");
     println!("  --ui-probe PATH [拼音] [scale] [页码]  用 Slint 软件渲染器画候选条写 BMP（可指定缩放/页码）");
+    println!("  --osd-probe PATH [标签] [scale]  同上，画中英切换提示（默认「EN」）");
     println!("  --popup-x11-test [x,y] ['候选|候选']  把 X11 自绘候选窗贴到指定位置亮 8 秒（不接 DBus）");
     println!("  --popup-layer-test [x,y] ['候选|候选']  同上，走 layer-shell overlay 层（能压住启动器）");
     println!("  --probe             枚举合成器提供的全局对象");
@@ -1987,6 +2216,19 @@ fn main() {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
         ui_probe(path, input, scale, page, &style);
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--osd-probe") {
+        let path = args
+            .get(i + 1)
+            .map(|s| s.as_str())
+            .unwrap_or("/tmp/osd.bmp");
+        let label = args.get(i + 2).map(|s| s.as_str()).unwrap_or("EN");
+        let scale = args
+            .get(i + 3)
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.0);
+        osd_probe(path, label, scale, &style);
         return;
     }
     if args.iter().any(|a| a == "--popup-x11-test") {
@@ -2473,6 +2715,29 @@ fn ui_probe(path: &str, input: &str, scale: f32, page: usize, style: &popup::Sty
     }
 }
 
+/// 中英切换提示的离屏探针：不接合成器，只写 BMP 供肉眼校验。
+fn osd_probe(path: &str, label: &str, scale: f32, style: &popup::Style) {
+    let mut ui = match ui_slint::SlintUi::new(scale, style) {
+        Some(u) => u,
+        None => {
+            eprintln!("Slint 平台初始化失败（可能测试进程里已有平台）");
+            std::process::exit(1);
+        }
+    };
+    let (w, h) = ui.render_osd(label);
+    if w <= 0 || h <= 0 {
+        eprintln!("提示为空：{label:?}");
+        std::process::exit(1);
+    }
+    match ui.write_bmp(path, true) {
+        Ok(()) => println!(
+            "已写出 {path}  {w}x{h} 物理像素 (scale={:.2}, Slint 软件渲染)  标签 {label:?}",
+            ui.scale()
+        ),
+        Err(e) => eprintln!("写 BMP 失败: {e}"),
+    }
+}
+
 /// 解码性能：与 C 版同口径（每组 2000 次，含逐键重算）
 fn bench(variant: zh::Variant) {
     use std::time::Instant;
@@ -2718,5 +2983,441 @@ mod tests {
         // 恰好一页时下一页翻不动
         assert_eq!(page_range(9, 0, 9), (0, 9));
         assert_eq!(page_range(9, 1, 9), (9, 9));
+    }
+
+    const TEST_KEYMAP: &str = r#"xkb_keymap {
+xkb_keycodes "evdev" {
+    <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14;
+    <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19;
+    <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28;
+    <AD06> = 29; <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33;
+    <AC01> = 38; <AB03> = 54; <LFSH> = 50; <LCTL> = 37;
+};
+xkb_symbols "pc+us" {
+    key <AE01> { [ 1, exclam ] };     key <AE02> { [ 2, at ] };
+    key <AE03> { [ 3, numbersign ] }; key <AE04> { [ 4, dollar ] };
+    key <AE05> { [ 5, percent ] };    key <AE06> { [ 6, asciicircum ] };
+    key <AE07> { [ 7, ampersand ] };  key <AE08> { [ 8, asterisk ] };
+    key <AE09> { [ 9, parenleft ] };  key <AE10> { [ 0, parenright ] };
+    key <AD01> { [ q, Q ] };          key <AD02> { [ w, W ] };
+    key <AD03> { [ e, E ] };          key <AD04> { [ r, R ] };
+    key <AD05> { [ t, T ] };          key <AD06> { [ y, Y ] };
+    key <AD07> { [ u, U ] };          key <AD08> { [ i, I ] };
+    key <AD09> { [ o, O ] };          key <AD10> { [ p, P ] };
+    key <AC01> { [ a, A ] };          key <AB03> { [ c, C ] };
+    key <LFSH> { [ Shift_L, Shift_L ] };
+    key <LCTL> { [ Control_L, Control_L ] };
+};
+};
+"#;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum WireReq {
+        ImGrab(u32),
+        GrabRelease(u32),
+        VkCreate(u32),
+        VkKeymap(u32),
+        VkKey { vk: u32, key: u32, state: u32 },
+        VkMods {
+            vk: u32,
+            depressed: u32,
+            latched: u32,
+            locked: u32,
+            group: u32,
+        },
+        Other { obj: u32, opcode: u16 },
+    }
+
+    fn make_test_xime() -> (Xime, Conn) {
+        let mut sv = [0i32; 2];
+        let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+        assert_eq!(r, 0);
+        dict::init();
+        let style = popup::Style {
+            layout: popup::Layout::Horizontal,
+            cols: 6,
+            dark: false,
+            theme: config::Settings::load().theme,
+        };
+        let x = Xime {
+            conn: Conn::from_fd(sv[0]),
+            reg: 2,
+            comp: 3,
+            comp_ver: 4,
+            shm_global: 4,
+            seat: 5,
+            im_manager: 6,
+            vk_manager: 7,
+            output: 0,
+            frac_scale_mgr: 0,
+            frac_scale: 0,
+            viewporter: 0,
+            viewport: 0,
+            scale: 1.0,
+            scale_locked: true,
+            im: 8,
+            grab: 0,
+            im_active: false,
+            im_pending_active: false,
+            im_pending_activate: false,
+            im_pending_content_type: None,
+            popup_surf: 0,
+            popup_role: 0,
+            vk: 0,
+            vk_ready: false,
+            vk_keymap_raw: Vec::new(),
+            vk_pressed: vec![false; CONSUMED_MAX],
+            vk_mods: None,
+            last_key_time: 0,
+            fe: Frontend::V2,
+            im1: 0,
+            ctx: 0,
+            panel_global: 0,
+            panel: 0,
+            ctx_serial: 0,
+            key_serial: 0,
+            sync_cb: 0,
+            no_seat: false,
+            buf: None,
+            visible: false,
+            done_serial: 0,
+            engine: Engine::new(),
+            page: 0,
+            km: None,
+            keymap_raw: Vec::new(),
+            mods_depressed: 0,
+            mods_latched: 0,
+            mods_locked: 0,
+            group: 0,
+            consumed: vec![false; CONSUMED_MAX],
+            chinese: true,
+            en: en::EnEngine::new(),
+            en_passthrough: true,
+            field_passthrough: false,
+            terminal_purpose: false,
+            shift_pending: false,
+            selftest_done: true,
+            inline_cands: true,
+            verbose: false,
+            style,
+            variant: zh::Variant::Hans,
+            running: true,
+            args: vec!["--test-no-shared-im".into()],
+            cfg_stamp: 0,
+            cfg_checked: None,
+            slint_ui: None,
+            osd_deadline: None,
+        };
+        let mut x = x;
+        // 预推进 alloc_id，避开预置全局对象 ID（2..=8）
+        for _ in 0..8 {
+            x.conn.alloc_id();
+        }
+        (x, Conn::from_fd(sv[1]))
+    }
+
+    fn pump(x: &mut Xime) {
+        while x.conn.wait(0).unwrap_or(false) {
+            x.conn.fill().expect("fill xime conn");
+        }
+        while let Some(m) = x.conn.next_msg() {
+            x.dispatch(m).expect("dispatch msg");
+        }
+    }
+
+    fn drain_server(srv: &mut Conn, im: u32, vk_mgr: u32, vk: &mut u32, grab: &mut u32) -> Vec<WireReq> {
+        while srv.wait(0).unwrap_or(false) {
+            let _ = srv.fill();
+        }
+        let mut out = Vec::new();
+        while let Some(mut m) = srv.next_msg() {
+            if m.obj == im && m.opcode == 5 {
+                let id = m.args.u32();
+                *grab = id;
+                out.push(WireReq::ImGrab(id));
+            } else if *grab != 0 && m.obj == *grab && m.opcode == 0 {
+                out.push(WireReq::GrabRelease(m.obj));
+            } else if m.obj == vk_mgr && m.opcode == 0 {
+                let _seat = m.args.u32();
+                let id = m.args.u32();
+                *vk = id;
+                out.push(WireReq::VkCreate(id));
+            } else if *vk != 0 && m.obj == *vk && m.opcode == 0 {
+                let _fmt = m.args.u32();
+                let fd = srv.take_fd();
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                let _sz = m.args.u32();
+                out.push(WireReq::VkKeymap(*vk));
+            } else if *vk != 0 && m.obj == *vk && m.opcode == 1 {
+                let _time = m.args.u32();
+                let key = m.args.u32();
+                let state = m.args.u32();
+                out.push(WireReq::VkKey { vk: *vk, key, state });
+            } else if *vk != 0 && m.obj == *vk && m.opcode == 2 {
+                let depressed = m.args.u32();
+                let latched = m.args.u32();
+                let locked = m.args.u32();
+                let group = m.args.u32();
+                out.push(WireReq::VkMods {
+                    vk: *vk,
+                    depressed,
+                    latched,
+                    locked,
+                    group,
+                });
+            } else {
+                out.push(WireReq::Other {
+                    obj: m.obj,
+                    opcode: m.opcode,
+                });
+            }
+        }
+        out
+    }
+
+    fn send_grab_keymap(srv: &mut Conn, grab: u32, text: &str) {
+        let bytes = text.as_bytes();
+        let mut shm = Shm::new("test-km", bytes.len()).unwrap();
+        shm.upload_bytes(bytes);
+        let mut msg = wire::Msg::new();
+        msg.u32(KEYMAP_FORMAT_XKB_V1).fd(shm.fd).u32(bytes.len() as u32);
+        srv.send(grab, 0, &msg).unwrap();
+    }
+
+    fn send_grab_key(srv: &mut Conn, grab: u32, time: u32, key: u32, state: u32) {
+        let mut msg = wire::Msg::new();
+        msg.u32(1).u32(time).u32(key).u32(state);
+        srv.send(grab, 1, &msg).unwrap();
+    }
+
+    fn send_grab_mods(srv: &mut Conn, grab: u32, dep: u32, lat: u32, lock: u32, grp: u32) {
+        let mut msg = wire::Msg::new();
+        msg.u32(1).u32(dep).u32(lat).u32(lock).u32(grp);
+        srv.send(grab, 2, &msg).unwrap();
+    }
+
+    /// 回归测试：Wayland 物理松开 Left Ctrl (key=29) 时先发 grab.key(29, 0)、后发 grab.modifiers(0)。
+    /// 修复前虚拟键盘会停在 depressed=MASK_CONTROL(4)，导致 Chrome 里 Ctrl 永久粘连。
+    #[test]
+    fn ctrl_release_clears_virtual_keyboard_modifiers() {
+        let (mut x, mut srv) = make_test_xime();
+        let mut vk = 0u32;
+        let mut grab = 0u32;
+
+        // activate + done
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert_ne!(grab, 0);
+
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert_ne!(vk, 0);
+
+        // 按下 Left Ctrl(29) -> modifiers(CTRL) -> 按下 C(46) -> 松开 C(46) -> 松开 Ctrl(29) -> modifiers(0)
+        send_grab_key(&mut srv, grab, 100, 29, KEY_PRESSED);
+        send_grab_mods(&mut srv, grab, keymap::MASK_CONTROL, 0, 0, 0);
+        send_grab_key(&mut srv, grab, 110, 46, KEY_PRESSED);
+        send_grab_key(&mut srv, grab, 120, 46, KEY_RELEASED);
+        send_grab_key(&mut srv, grab, 130, 29, KEY_RELEASED);
+        send_grab_mods(&mut srv, grab, 0, 0, 0, 0);
+        pump(&mut x);
+
+        let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        let mods: Vec<u32> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                WireReq::VkMods { depressed, .. } => Some(*depressed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mods,
+            vec![keymap::MASK_CONTROL, 0],
+            "Ctrl 按下应同步 MASK_CONTROL，松开后必须归零"
+        );
+        assert_eq!(x.vk_mods, Some((0, 0, 0, 0)));
+        assert!(!x.vk_pressed.iter().any(|&p| p));
+    }
+
+    /// 回归测试：按住 Ctrl+W 触发输入框失焦（deactivate + done）时，必须：
+    /// 1) 在释放 grab 前补发 key=17 与 key=29 的 vk_key(RELEASED)
+    /// 2) 释放 grab
+    /// 3) 在释放 grab 后把 vk_modifiers 的 depressed/latched 清零（保留 locked/group）
+    #[test]
+    fn deactivate_while_ctrl_held_releases_vk_keys_grab_and_modifiers_in_order() {
+        let (mut x, mut srv) = make_test_xime();
+        let mut vk = 0u32;
+        let mut grab = 0u32;
+
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        // 按住 Ctrl(29) + W(17)，且 CapsLock(MASK_LOCK) 处于锁定态
+        send_grab_key(&mut srv, grab, 200, 29, KEY_PRESSED);
+        send_grab_mods(
+            &mut srv,
+            grab,
+            keymap::MASK_CONTROL,
+            0,
+            keymap::MASK_LOCK,
+            1,
+        );
+        send_grab_key(&mut srv, grab, 210, 17, KEY_PRESSED);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert!(x.vk_pressed[29] && x.vk_pressed[17]);
+
+        // Chrome 关闭标签页/失焦 → deactivate + done（物理松开不会再进 grab）
+        let old_grab = grab;
+        srv.send(x.im, 1, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+
+        let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        let rel_w = reqs
+            .iter()
+            .position(|r| *r == WireReq::VkKey { vk, key: 17, state: KEY_RELEASED })
+            .expect("应补发 W(17) 松开");
+        let rel_ctrl = reqs
+            .iter()
+            .position(|r| *r == WireReq::VkKey { vk, key: 29, state: KEY_RELEASED })
+            .expect("应补发 Left Ctrl(29) 松开");
+        let grab_rel = reqs
+            .iter()
+            .position(|r| *r == WireReq::GrabRelease(old_grab))
+            .expect("应释放 keyboard grab");
+        let clear_mods = reqs
+            .iter()
+            .position(|r| {
+                *r == WireReq::VkMods {
+                    vk,
+                    depressed: 0,
+                    latched: 0,
+                    locked: keymap::MASK_LOCK,
+                    group: 1,
+                }
+            })
+            .expect("应在 grab 释放后清零 depressed/latched 并保留 locked/group");
+
+        assert!(rel_w < grab_rel && rel_ctrl < grab_rel, "按键松开必须在释放 grab 前发出");
+        assert!(grab_rel < clear_mods, "修饰键清零必须在释放 grab 后发出");
+        assert!(!x.vk_pressed.iter().any(|&p| p));
+        assert_eq!(x.grab, 0);
+    }
+
+    /// 回归测试：同一帧内 deactivate → activate → done（输入框直接切到另一输入框，如 Ctrl+F）
+    /// 不应拆毁 grab 或丢失按住的 Ctrl，随后物理松开 Ctrl 能完整归零。
+    #[test]
+    fn focus_switch_deactivate_activate_same_done_keeps_grab_and_ctrl_tracking() {
+        let (mut x, mut srv) = make_test_xime();
+        let mut vk = 0u32;
+        let mut grab = 0u32;
+
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        // 按住 Ctrl(29)
+        send_grab_key(&mut srv, grab, 300, 29, KEY_PRESSED);
+        send_grab_mods(&mut srv, grab, keymap::MASK_CONTROL, 0, 0, 0);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        // 同一事务内 deactivate + activate + done
+        let first_grab = grab;
+        srv.send(x.im, 1, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let switch_reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert!(
+            !switch_reqs.iter().any(|r| matches!(r, WireReq::GrabRelease(_))),
+            "同帧切换输入框不应拆掉现有 grab"
+        );
+        assert_eq!(x.grab, first_grab);
+        assert!(x.vk_pressed[29]);
+
+        // 随后物理松开 Ctrl(29)
+        send_grab_key(&mut srv, grab, 320, 29, KEY_RELEASED);
+        send_grab_mods(&mut srv, grab, 0, 0, 0, 0);
+        pump(&mut x);
+        let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert!(reqs.contains(&WireReq::VkKey { vk, key: 29, state: KEY_RELEASED }));
+        assert!(reqs.contains(&WireReq::VkMods {
+            vk,
+            depressed: 0,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        }));
+        assert!(!x.vk_pressed[29]);
+    }
+
+    /// 回归测试：Shift 被输入法拦截挂起（shift_pending）后配合其它键输入（如 Shift+1='!'），
+    /// 松开 Shift 时 consumed[42]=true 不走 forward_key，但 grab.modifiers(0) 仍必须把 vk 的 Shift 清零。
+    #[test]
+    fn shift_combo_release_clears_virtual_keyboard_shift_modifier() {
+        let (mut x, mut srv) = make_test_xime();
+        let mut vk = 0u32;
+        let mut grab = 0u32;
+
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        // Shift(42) 按下（被挂起消费）-> modifiers(SHIFT) -> 1(key=2) 按下松开 -> Shift(42) 松开 -> modifiers(0)
+        send_grab_key(&mut srv, grab, 400, 42, KEY_PRESSED);
+        send_grab_mods(&mut srv, grab, keymap::MASK_SHIFT, 0, 0, 0);
+        send_grab_key(&mut srv, grab, 410, 2, KEY_PRESSED);
+        send_grab_key(&mut srv, grab, 420, 2, KEY_RELEASED);
+        send_grab_key(&mut srv, grab, 430, 42, KEY_RELEASED);
+        send_grab_mods(&mut srv, grab, 0, 0, 0, 0);
+        pump(&mut x);
+
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert_eq!(x.vk_mods, Some((0, 0, 0, 0)), "Shift 松开后 vk_mods 必须回到 0");
+    }
+
+    /// 相同 keymap 再次到达时不重复向虚拟键盘上传 keymap fd。
+    #[test]
+    fn identical_keymap_not_reuploaded_on_reactivate() {
+        let (mut x, mut srv) = make_test_xime();
+        let mut vk = 0u32;
+        let mut grab = 0u32;
+
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        pump(&mut x);
+
+        let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        let km_uploads = reqs
+            .iter()
+            .filter(|r| matches!(r, WireReq::VkKeymap(_)))
+            .count();
+        assert_eq!(km_uploads, 1, "同一份 keymap 只应上传给虚拟键盘一次");
     }
 }

@@ -871,6 +871,31 @@ xime --render-test out.bmp nihao --popup grid   # 任意形态预览成图
 形态只影响"画多大、怎么排"，与解码逻辑解耦：`popup.rs` 里一个 `Style`，
 `measure` 和 `paint` 各自按形态分支，主循环只把 `Style` 传下去。
 
+### 中英切换提示（OSD）
+
+按 Shift 切中英、Ctrl+Space、或状态栏点 Toggle 时，在光标下方闪一颗
+「中」/「EN」的小胶囊，`MODE_OSD_MS = 900ms` 后自己收回——和 fcitx5 的
+输入态提示同一种反馈，避免"切了没反应"让人反复按。
+
+渲染走 Slint 的独立 `osd` 分支（`.slint` 里的 `if osd : Rectangle`），
+**不是**复用候选行：候选行自带序号和选中态，会把「EN」画成一个叫 EN 的候选。
+分支是互斥的，三个候选形态都加了 `!osd` 前置条件。底色用主题的强调色
+（`sel-bg`）而不是候选条底色：浅色主题下白底白窗几乎看不见，深色主题下
+深底深终端同样糊成一片，强调色在两种背景上都能读清。
+
+```sh
+xime --osd-probe /tmp/osd.bmp EN      # 离屏渲染提示，不接合成器
+xime --osd-probe /tmp/osd.bmp 中 2    # 2 倍缩放
+```
+
+三条踩过的坑，都写在代码注释里：
+
+| 现象 | 根因 | 办法 |
+|---|---|---|
+| 候选窗整体比光标低 50px | layer 表面默认 `exclusive_zone=0`，被顶栏的独占区推走（Hyprland 实测 50px，正好是 `omarchy-bar-mist` 的高度） | `set_exclusive_zone(-1)`：不占位、也不被推走，边距按输出边缘算 |
+| 提示不消失、上一轮的候选条也赖在屏幕上 | 客户端不调 `DestroyIC` 直接断开时，`NameOwnerChanged` 那条清理路径只回收对象、没清 `popup_owner`。归属指向死 IC 后，`popup_hide_if_owner` 一律对不上号 → 谁都不收窗 | 断开清理时一并 `popup_forget(id)` |
+| 提示把随后弹出的候选条一起收掉 | 900ms 到点时若候选窗已接管，收窗会误伤 | 提示不登记 `popup_owner`（它不属于任何输入上下文），改用自增代号 `osd_gen` 作废自己；候选窗一出现就主动让位 |
+
 ### 外观配置：直接吃 fcitx5 的 theme.conf
 
 `Style` 里的颜色和所有边距都能配，落到 `config.ini`：

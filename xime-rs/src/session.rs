@@ -50,6 +50,12 @@ pub(crate) const LAYOUT_HORIZONTAL: i32 = 2;
 /// 每页候选数：必须正好 9，数字键 1-9 才与之一一对应
 pub(crate) const PAGE_SIZE: usize = 9;
 
+/// 中英切换提示停留时间（毫秒）。
+///
+/// 900 是「看得清、又不碍事」的折中：短于 500 容易错过（尤其是快捷键切换时
+/// 视线在别处），长过 1.2 s 就开始挡字。fcitx5 的默认提示也在这个量级。
+pub(crate) const MODE_OSD_MS: u64 = 900;
+
 // ---------------------------------------------------------------------------
 // 全局状态
 // ---------------------------------------------------------------------------
@@ -89,6 +95,12 @@ pub(crate) struct GlobalInner {
     /// 否则任何一个上下文失焦都会把它收掉。实测踩过：Quickshell 的输入框在打字时，
     /// 终端那边恰好发来 FocusOut，候选窗当场消失，看起来像「偶发闪没」。
     pub(crate) popup_owner: Option<u32>,
+    /// 切换提示的代号。每次 `flash_mode` 自增，超时那条线程只在代号没变、
+    /// 且候选窗没有新归属时才收窗——否则会把随后弹出的候选条一起收掉。
+    pub(crate) osd_gen: u64,
+    /// 最近一次看到的光标矩形。切换提示的位置来源：按下 Shift 的那个上下文
+    /// 不一定报过光标（例如状态栏点切换），此时退回「全局最近一次」。
+    pub(crate) last_rect: Option<(i32, i32, i32, i32)>,
 }
 
 /// 英文态的前缀补全是否开启（`XIME_EN_COMPLETION=1` 时恢复旧行为）。
@@ -117,6 +129,8 @@ impl Global {
                 contexts: HashMap::new(),
                 popup: None,
                 popup_owner: None,
+                osd_gen: 0,
+                last_rect: None,
             }),
         })
     }
@@ -142,7 +156,64 @@ impl Global {
     pub(crate) fn popup_claim(&self, ic: u32) {
         if let Ok(mut g) = self.inner.lock() {
             g.popup_owner = Some(ic);
+            // 候选窗接管了屏幕：作废还在路上的提示收回，
+            // 否则 900 ms 后那条线程会把刚弹出来的候选条收掉
+            g.osd_gen += 1;
         }
+    }
+
+    /// 记住最近一次光标矩形（DBus 前端在 `SetCursorRect` 时调用）。
+    pub(crate) fn remember_rect(&self, rect: Option<(i32, i32, i32, i32)>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_rect = rect;
+        }
+    }
+
+    /// 中英切换时弹一个「EN」「中」的小提示，`MODE_OSD_MS` 后自动收回。
+    ///
+    /// 不登记 `popup_owner`：它不属于任何输入上下文，任何 IC 失焦都不该收它
+    /// （那正是「候选窗偶发闪没」的老毛病）。取而代之的是用 `osd_gen` 自我作废，
+    /// 一旦候选窗真的接管（`popup_claim`），提示的收回就自动让位。
+    pub(crate) fn flash_mode(self: &Arc<Self>, rect: Option<(i32, i32, i32, i32)>) {
+        self.flash_mode_for(rect, MODE_OSD_MS);
+    }
+
+    /// `ms` 只为测试留口子；生产路径一律用 `MODE_OSD_MS`。
+    fn flash_mode_for(self: &Arc<Self>, rect: Option<(i32, i32, i32, i32)>, ms: u64) {
+        let (sink, label, gen, rect) = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            // 没有光标位置就不弹：layer 后端会把提示按 (0,0) 丢到屏幕左上角，
+            // 比不弹更让人困惑。优先用调用方的，其次用全局最近一次的。
+            let Some(rect) = rect.or(g.last_rect) else { return };
+            let Some(sink) = g.popup.clone() else { return };
+            g.osd_gen += 1;
+            let label = if g.chinese { "中" } else { "EN" };
+            (sink, label.to_string(), g.osd_gen, rect)
+        };
+
+        sink.show(rect, std::slice::from_ref(&label), 0, crate::popup::Mode::Osd);
+
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            let sink = {
+                let g = match me.inner.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                // 期间又切了一次（代号变了）或候选窗接管了（有 owner）：不收回
+                if g.osd_gen != gen || g.popup_owner.is_some() {
+                    return;
+                }
+                g.popup.clone()
+            };
+            if let Some(sink) = sink {
+                sink.hide();
+            }
+        });
     }
 
     /// 收窗——仅当候选窗属于 `ic` 时才真的收。
@@ -627,7 +698,7 @@ pub(crate) fn ascii_letter(keyval: u32) -> Option<char> {
 /// 按键进来后的全部判断：松开跟随、密码框透传、Ctrl 组合、Shift 记账、
 /// 中英分派。三个前端共用同一份，保证「同一个键在哪儿都一个表现」。
 pub(crate) fn handle_key(
-    global: &Global,
+    global: &Arc<Global>,
     st: &mut CtxInner,
     keyval: u32,
     state: u32,
@@ -656,6 +727,7 @@ pub(crate) fn handle_key(
         st.shift_pending = false;
         st.reset_all();
         global.toggle();
+        global.flash_mode(st.cursor);
         st.last_consumed = true;
         return Outcome {
             consumed: true,
@@ -769,5 +841,65 @@ mod tests {
         g.popup_forget(7);
         assert_eq!(g.popup_owner(), None);
         assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// 记录调用内容的假后端：用来断言「弹的是提示、不是候选」。
+    #[derive(Default)]
+    struct RecSink {
+        shows: AtomicUsize,
+        osd_shows: AtomicUsize,
+        hides: AtomicUsize,
+    }
+
+    impl PopupSink for RecSink {
+        fn show(&self, _r: (i32, i32, i32, i32), _c: &[String], _s: usize, m: crate::popup::Mode) {
+            self.shows.fetch_add(1, Ordering::SeqCst);
+            if m == crate::popup::Mode::Osd {
+                self.osd_shows.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn hide(&self) {
+            self.hides.fetch_add(1, Ordering::SeqCst);
+        }
+        fn backend(&self) -> &'static str {
+            "rec"
+        }
+    }
+
+    /// 没有光标位置就不该弹：layer 后端会把它丢到屏幕左上角，比不弹更困惑。
+    #[test]
+    fn no_rect_no_osd() {
+        let g = Global::new(Variant::Hans, false, "test");
+        let sink = Arc::new(RecSink::default());
+        g.set_popup(Some(sink.clone()));
+        g.flash_mode_for(None, 5);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(sink.shows.load(Ordering::SeqCst), 0);
+        assert_eq!(sink.hides.load(Ordering::SeqCst), 0);
+    }
+
+    /// 提示弹出后到点自动收回，且弹的是 Osd 形态（不是候选条）。
+    #[test]
+    fn osd_shows_then_hides() {
+        let g = Global::new(Variant::Hans, false, "test");
+        let sink = Arc::new(RecSink::default());
+        g.set_popup(Some(sink.clone()));
+        g.flash_mode_for(Some((10, 20, 2, 20)), 10);
+        assert_eq!(sink.osd_shows.load(Ordering::SeqCst), 1, "应当以 Osd 形态出窗");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(sink.hides.load(Ordering::SeqCst), 1, "到期应当收回");
+    }
+
+    /// 提示还没到期，候选窗先接管了：那条收回线程必须让位，
+    /// 否则用户一上屏就会看到候选条闪一下消失。
+    #[test]
+    fn claim_cancels_pending_osd_hide() {
+        let g = Global::new(Variant::Hans, false, "test");
+        let sink = Arc::new(RecSink::default());
+        g.set_popup(Some(sink.clone()));
+        g.flash_mode_for(Some((10, 20, 2, 20)), 10);
+        g.popup_claim(3); // 候选窗接管
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(sink.hides.load(Ordering::SeqCst), 0, "有归属时不能收回");
     }
 }

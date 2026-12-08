@@ -177,6 +177,13 @@ pub fn layer_set_anchor(c: &mut Conn, ls: u32, anchor: u32) -> io::Result<()> {
     c.send(ls, 1, Msg::new().u32(anchor))
 }
 
+// request 2: set_exclusive_zone(zone int)
+// 0 = 不占位，但会被别的独占区（顶栏、Dock）推走；-1 = 不占位也不被推走，
+// 边距按输出边缘算。候选窗要贴着光标，必须用 -1，否则会被顶栏整体下压。
+pub fn layer_set_exclusive_zone(c: &mut Conn, ls: u32, zone: i32) -> io::Result<()> {
+    c.send(ls, 2, Msg::new().i32(zone))
+}
+
 // request 3: set_margin(top int, right int, bottom int, left int)
 pub fn layer_set_margin(c: &mut Conn, ls: u32, top: i32, right: i32, bottom: i32, left: i32) -> io::Result<()> {
     c.send(ls, 3, Msg::new().i32(top).i32(right).i32(bottom).i32(left))

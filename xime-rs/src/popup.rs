@@ -71,6 +71,9 @@ impl Style {
 pub enum Mode {
     Zh,
     En,
+    /// 中英切换提示：只有一个标签，不带序号、不参与候选排版。
+    /// 尺寸走 `measure_osd`，不能走 `measure`（后者会给每一项加「1. 」前缀）。
+    Osd,
 }
 
 impl Default for Style {
@@ -185,9 +188,40 @@ pub fn measure(c: &Canvas, cands: &[String], style: &Style) -> (i32, i32) {
     }
 }
 
+/// 切换提示的尺寸：只有一个标签，不含序号，所以不能复用 `measure`。
+///
+/// 取「内边距 + 项内边距」两层，让胶囊看起来不像被裁过的方块；
+/// 高度与候选窗单行一致，切换提示不会比候选条更抢眼。
+pub fn measure_osd(c: &Canvas, text: &str, style: &Style) -> (i32, i32) {
+    let m = style.m();
+    (
+        c.text_width(text) + (m.pad_x + m.item_pad_x) * 2,
+        c.line_height() + m.pad_y * 2,
+    )
+}
+
 /// 把候选窗画进画布；画布尺寸必须与 measure 的结果一致
 pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
     let m = *style.m();
+    let lh = c.line_height();
+
+    // 切换提示：深色小胶囊 + 居中的单标签。
+    // 用「反色」而不是主题底色，是为了让它一眼能和候选条区分开——
+    // 候选条是浅底黑字，提示是深底浅字，不会误认为「有个候选叫 EN」。
+    if mode == Mode::Osd {
+        let (bg, fg) = if style.theme.dark {
+            (argb(255, 240, 241, 245), argb(255, 24, 25, 30))
+        } else {
+            (argb(255, 32, 33, 37), argb(255, 250, 250, 252))
+        };
+        c.clear(0);
+        c.round_rect(0, 0, c.w, c.h, m.radius, bg);
+        let text = cands.first().map(String::as_str).unwrap_or("");
+        let tw = c.text_width(text);
+        c.text((c.w - tw) / 2, (c.h - lh) / 2, text, fg);
+        return;
+    }
+
     let mut col = style.theme.colors;
     if mode == Mode::En {
         // 青色：英文态标识。只换选中块颜色，不动任何尺寸计算
@@ -197,7 +231,6 @@ pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
             argb(255, 13, 148, 136)
         };
     }
-    let lh = c.line_height();
     let rh = row_h(c, style);
     let text_pad = (rh - lh) / 2; // 高亮块外扩后文字要居中
     c.clear(0);
@@ -317,6 +350,17 @@ mod tests {
         let (w2, _) = measure(&c, &two, &Style { layout: Layout::Grid, cols: 2, dark: false, ..Style::default() });
         assert_eq!(w, w2);
         assert_eq!(h, c.line_height() + PAD_Y * 2);
+    }
+
+    #[test]
+    fn osd_is_a_small_chip() {
+        let c = Canvas::new(1, 1);
+        let s = style(Layout::Horizontal);
+        let (w, h) = measure_osd(&c, "EN", &s);
+        let (bw, bh) = measure(&c, &["你好".to_string()], &s);
+        assert!(w > c.text_width("EN"), "宽度要容得下文字");
+        assert_eq!(h, bh, "提示高度应与单行候选一致");
+        assert!(w < bw, "提示应比带序号的候选窄: {w} vs {bw}");
     }
 
     #[test]

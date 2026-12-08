@@ -350,6 +350,9 @@ impl SlintUi {
 
     /// 更新候选并渲染一帧，返回内容区实际尺寸（物理像素，已裁掉透明留白）。
     pub fn render(&mut self, cands: &[String], has_prev: bool, has_next: bool) -> (i32, i32) {
+        // 候选和切换提示共用同一块 surface：形态必须显式复位，
+        // 否则切回中文后第一批候选还顶着上一个「EN」的排版。
+        self.ui.set_osd(false);
         self.ui.set_has_prev(has_prev);
         self.ui.set_has_next(has_next);
         // emoji 图片按物理像素生成：Slint 对图片缩放是最近邻，交给它放大 2x 会成块
@@ -384,7 +387,24 @@ impl SlintUi {
         // 画布按内容给：先估逻辑尺寸，渲染后若包围盒贴到边缘就说明被裁了，
         // 把该维度翻倍重画。绝大多数情况下第一轮就命中，只画实际内容那么大。
         // （panel 贴在 0,0，所以包围盒左上角恒为原点，只需看右下角。）
-        let (mut lw, mut lh) = self.estimate(cands, has_prev, has_next);
+        let (lw, lh) = self.estimate(cands, has_prev, has_next);
+        self.paint_until_fits(lw, lh)
+    }
+
+    /// 渲染中英切换提示：把标签画成一颗小胶囊。
+    ///
+    /// 走的是 .slint 里独立的 `osd` 分支，不复用候选行——候选行带序号和选中态，
+    /// 会把「EN」画成一个叫 EN 的候选。
+    pub fn render_osd(&mut self, label: &str) -> (i32, i32) {
+        self.ui.set_osd(true);
+        self.ui.set_osd_label(label.into());
+        // 候选模型不更新：osd 分支与三个候选形态互斥，不会去读 candidates
+        let (lw, lh) = self.estimate_osd(label);
+        self.paint_until_fits(lw, lh)
+    }
+
+    /// 按估算尺寸画一帧，被裁就放大该维度重画，返回内容区物理尺寸。
+    fn paint_until_fits(&mut self, mut lw: f32, mut lh: f32) -> (i32, i32) {
         // 估算准不准只能靠观察重画次数；排查「怎么画了两轮」时打开 XIME_POPUP_TRACE
         let trace = std::env::var_os("XIME_POPUP_TRACE").is_some();
         let mut last = (0, 0);
@@ -426,6 +446,24 @@ impl SlintUi {
             }
         }
         self.crop(last.0, last.1, self.canvas_w)
+    }
+
+    /// 切换提示的尺寸估算：单标签 + 与 .slint 一致的 padding。
+    ///
+    /// 估大不估小——最终尺寸由 alpha 包围盒裁出来，多画几个像素没代价，
+    /// 估小了就得多画一轮。
+    fn estimate_osd(&self, label: &str) -> (f32, f32) {
+        let th = self.ui.global::<Theme>();
+        let font = th.get_font_size();
+        let pad_x = th.get_pad_x();
+        let pad_y = th.get_pad_y();
+        let text_w: f32 = label
+            .chars()
+            .map(|ch| if ch.is_ascii() { font * 0.56 } else { font })
+            .sum();
+        let w = (text_w + pad_x * 2.0).max(th.get_osd_min_w()) + 2.0;
+        let h = th.get_row_height() + pad_y * 2.0 + 2.0;
+        (w, h)
     }
 
     /// 按候选内容估算需要的逻辑画布尺寸。

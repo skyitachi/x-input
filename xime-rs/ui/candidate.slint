@@ -32,6 +32,8 @@ export global Theme {
     in-out property <length> row-height: 26px;
     in-out property <length> hl-radius: 6px;
     in-out property <length> border-w: 1px;
+    // 切换提示的最小宽度：只有「中」「EN」两个字时，胶囊别缩成一个方块
+    in-out property <length> osd-min-w: 40px;
 }
 
 export enum Layout {
@@ -129,10 +131,45 @@ export component CandidateBar inherits Window {
     // 翻页提示：有上一页/下一页时在候选列表两端显示箭头
     in property <bool> has-prev: false;
     in property <bool> has-next: false;
+    // 中英切换提示：只画一个居中的标签，没有序号、没有选中态。
+    // 用独立开关而不是给 Layout 加变体——Layout 同时是配置项，
+    // 多一个 osd 会让 "layout = osd" 变成合法配置。
+    in property <bool> osd: false;
+    in property <string> osd-label: "";
 
     background: transparent;
 
-    if layout == Layout.horizontal : Rectangle {
+    // 互斥：osd 打开时三个候选形态全部让位
+    if osd : Rectangle {
+        x: 0;
+        y: 0;
+        width: max(osd-items.preferred-width, Theme.osd-min-w);
+        height: osd-items.preferred-height;
+        border-radius: Theme.radius;
+        // 用强调色而不是候选条的底色：浅色主题下白底白窗几乎看不见，
+        // 深色主题下深底深终端同样糊成一片。强调色在两种背景上都能读清，
+        // 而且和「候选」在视觉上天然分开。
+        background: Theme.sel-bg;
+        border-width: Theme.border-w;
+        border-color: Theme.sel-bg;
+
+        osd-items := HorizontalLayout {
+            padding-left: Theme.pad-x;
+            padding-right: Theme.pad-x;
+            padding-top: Theme.pad-y;
+            padding-bottom: Theme.pad-y;
+
+            Text {
+                text: osd-label;
+                color: Theme.sel-text;
+                font-size: Theme.font-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if !osd && layout == Layout.horizontal : Rectangle {
         x: 0;
         y: 0;
         width: h-items.preferred-width;
@@ -170,7 +207,7 @@ export component CandidateBar inherits Window {
         }
     }
 
-    if layout == Layout.vertical : Rectangle {
+    if !osd && layout == Layout.vertical : Rectangle {
         x: 0;
         y: 0;
         width: v-items.preferred-width;
@@ -208,7 +245,7 @@ export component CandidateBar inherits Window {
         }
     }
 
-    if layout == Layout.grid : Rectangle {
+    if !osd && layout == Layout.grid : Rectangle {
         x: 0;
         y: 0;
         width: g-items.preferred-width;
