@@ -3504,6 +3504,45 @@ xkb_symbols "pc+us" {
         assert_eq!(commits.len(), 1, "组字 + 大写字母合并成一次 commit，避免顺序错乱");
     }
 
+    /// 英文直通模式（默认）：Shift+字母 原样回注给客户端，大写由它自己的 xkb 算。
+    /// xime 只需保证 `vk.modifiers` 里有 SHIFT——Shift 按下事件被挂起消费了，
+    /// 不转发 press，客户端唯一的线索就是这条修饰态同步。
+    #[test]
+    fn shift_letter_passthrough_in_en() {
+        let (mut x, mut srv) = make_test_xime();
+        let mut vk = 0u32;
+        let mut grab = 0u32;
+        x.chinese = false;
+        x.en_passthrough = true;
+
+        srv.send(x.im, 0, &wire::Msg::new()).unwrap();
+        srv.send(x.im, 5, &wire::Msg::new()).unwrap();
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        send_grab_keymap(&mut srv, grab, TEST_KEYMAP);
+        pump(&mut x);
+        let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+
+        send_grab_key(&mut srv, grab, 700, 42, KEY_PRESSED);
+        send_grab_mods(&mut srv, grab, keymap::MASK_SHIFT, 0, 0, 0);
+        send_grab_key(&mut srv, grab, 710, 38, KEY_PRESSED);
+        pump(&mut x);
+
+        let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                WireReq::VkMods { depressed, .. } if *depressed & keymap::MASK_SHIFT != 0
+            )),
+            "回注字母前必须先把 Shift 修饰态同步给虚拟键盘"
+        );
+        assert!(
+            reqs.iter()
+                .any(|r| matches!(r, WireReq::VkKey { key: 38, state: KEY_PRESSED, .. })),
+            "英文直通模式下字母要原样回注，大写交给客户端 xkb"
+        );
+    }
+
     /// 相同 keymap 再次到达时不重复向虚拟键盘上传 keymap fd。
     #[test]
     fn identical_keymap_not_reuploaded_on_reactivate() {

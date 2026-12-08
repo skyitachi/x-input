@@ -360,4 +360,15 @@ mod tests {
             assert!(e.cands.len() <= cap.max(1), "cap={cap} 时出了 {} 条", e.cands.len());
         }
     }
+
+    /// 现状固化（已知缺口）：补全模式下「词中间」的大写会被整词形态改写吃掉。
+    /// `heLlo` 的首选补全是 `hello`，而原样的 `heLlo` 会被 `eq_ignore_ascii_case`
+    /// 判为重复而去重，于是空格上屏拿到小写。首字母大写（`Hello`）不受影响，
+    /// 因为 `cap_first` 会走 `Case::Capitalize`。要修就改成按缓冲逐位施加大小写。
+    #[test]
+    fn mid_word_uppercase_lost_in_completion_mode() {
+        let e = typed("heLlo", 9);
+        assert_eq!(e.buf, "heLlo", "缓冲本身保留用户敲的大小写");
+        assert_eq!(e.cands[0], "hello", "但候选被整词小写改写，中间大写丢失");
+    }
 }
