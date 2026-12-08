@@ -67,6 +67,8 @@ sudo apt install ./dist/xime_0.2.0_amd64.deb
 ```
 
 安装后如何被桌面「选到」、与 fcitx5 共存/切换、调试自检等，见各自 README 的「构建与安装」节。
+Ubuntu / GNOME 的三步启用流程（装包 → `ibus restart` → 加输入源）单独写了
+[`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md)。
 
 ## 能力边界（摘要）
 
@@ -95,6 +97,7 @@ XWayland / X11 程序 ❌；部分终端（alacritty 等自处理按键的）❌
 | [`docs/slint-ui.md`](docs/slint-ui.md) | `feat/slint-ui` 分支：候选窗从手写软光栅迁移到 Slint 的约束、尺寸/缩放、验证 |
 | [`docs/fcitx5-known-issues.md`](docs/fcitx5-known-issues.md) | fcitx5 自身的问题清单（与 xime 无关），含空预编辑丢更新的根因与补丁 |
 | [`docs/xime-association.md`](docs/xime-association.md) | 上屏后联想：搜狗的四层流水线与熵触发、`ngram.bin` 前向索引的复用、缺的 `val_str`/`assoc` 两张表 |
+| [`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md) | Ubuntu 26.10 / GNOME 51 三步启用：装包 → `ibus restart` → 加输入源，含 SSH 下 `IBUS_ADDRESS` 与排错表 |
 | [`xime-rs/README.md`](xime-rs/README.md) | Rust 版完整说明：零依赖的来龙去脉、三种候选窗形态、主题、英文补全、简繁 |
 | [`wayland-ime/README.md`](wayland-ime/README.md) | C 版完整说明（已冻结）：词库来源、代价模型、协议时序、构建验证 |
 
