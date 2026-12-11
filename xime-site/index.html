@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>xime · Wayland 原生中文输入法</title>
+<meta name="description" content="xime 是一个纯 Rust 实现的 Wayland 原生中文拼音输入法：三条前端通路、35 万词条、三阶语言模型、矢量彩色 Emoji，零系统接线。">
+<style>
+  :root{
+    --ink:#121826; --sub:#5b6472; --line:#e5e9f0; --bg:#ffffff; --soft:#f6f8fb;
+    --blue:#2f6bff; --cyan:#12a89a; --violet:#7957e8; --amber:#e89322;
+    --dark:#0b1020;
+    --radius:16px;
+    --shadow:0 10px 32px rgba(20,32,64,.08);
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;line-height:1.65}
+  a{color:inherit;text-decoration:none}
+  .wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+
+  header{position:sticky;top:0;z-index:50;background:rgba(255,255,255,.88);
+    backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+  .nav{height:64px;display:flex;align-items:center;gap:20px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:19px;letter-spacing:-.02em}
+  .brand-mark{width:28px;height:28px;border-radius:9px;background:linear-gradient(135deg,var(--blue),var(--violet));
+    display:grid;place-items:center;color:#fff;font-size:15px;font-weight:800}
+  .nav ul{display:flex;gap:22px;list-style:none;margin:0 auto 0 10px;padding:0;font-size:14px;color:var(--sub)}
+  .nav ul a:hover{color:var(--blue)}
+  .lang{display:inline-flex;align-items:center;gap:2px;border:1px solid var(--line);
+    border-radius:10px;padding:3px;font-size:12px}
+  .lang button{border:0;background:transparent;color:var(--sub);padding:5px 9px;
+    border-radius:7px;cursor:pointer;font-family:inherit;font-weight:700;transition:.18s}
+  .lang button.on{background:var(--blue);color:#fff}
+  .gh{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);
+    border-radius:10px;padding:8px 14px;font-size:13px;font-weight:600;transition:.18s}
+  .gh:hover{border-color:var(--blue);color:var(--blue);transform:translateY(-1px)}
+  .gh svg{width:16px;height:16px;fill:currentColor}
+
+  .hero{background:radial-gradient(1100px 600px at 78% -10%,#1d2a55 0%,transparent 60%),
+    radial-gradient(800px 500px at 0% 60%,#16224a 0%,transparent 55%),var(--dark);
+    color:#fff;padding:78px 0 64px;overflow:hidden}
+  .hero-grid{display:grid;grid-template-columns:1.08fr .92fr;gap:56px;align-items:center}
+  .badge{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:600;
+    padding:6px 12px;border:1px solid rgba(255,255,255,.18);border-radius:999px;
+    color:#c9d6ff;background:rgba(255,255,255,.05)}
+  .dot{width:7px;height:7px;border-radius:50%;background:#39d98a;box-shadow:0 0 0 4px rgba(57,217,138,.15)}
+  .hero h1{font-size:clamp(34px,4.4vw,56px);line-height:1.18;letter-spacing:-.035em;margin:22px 0 18px;font-weight:800}
+  .hero h1 em{font-style:normal;background:linear-gradient(100deg,#7eb2ff,#9d8bff 55%,#5ce0cf);
+    -webkit-background-clip:text;background-clip:text;color:transparent}
+  .hero p.lead{font-size:17px;line-height:1.85;color:#b5c0d8;max-width:540px;margin:0 0 30px}
+  .cta{display:flex;gap:12px;flex-wrap:wrap}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;
+    padding:12px 22px;border-radius:11px;font-weight:700;font-size:14px;transition:.2s}
+  .btn-primary{background:var(--blue);color:#fff;box-shadow:0 8px 24px rgba(47,107,255,.32)}
+  .btn-primary:hover{transform:translateY(-2px);box-shadow:0 12px 30px rgba(47,107,255,.44)}
+  .btn-ghost{border:1px solid rgba(255,255,255,.24);color:#e6ecff}
+  .btn-ghost:hover{background:rgba(255,255,255,.08)}
+  .hero-note{margin-top:22px;font-size:12.5px;color:#7f8cab}
+
+  .terminal{border:1px solid rgba(255,255,255,.14);border-radius:15px;overflow:hidden;
+    background:#0d142a;box-shadow:0 26px 60px rgba(0,0,0,.4);font-size:12.5px}
+  .terminal .bar{height:38px;display:flex;align-items:center;gap:7px;padding:0 14px;
+    background:#161e38;border-bottom:1px solid rgba(255,255,255,.08)}
+  .terminal .bar i{width:9px;height:9px;border-radius:50%;display:block}
+  .terminal .bar span{margin-left:auto;color:#68779b;font-size:11px}
+  .terminal pre{margin:0;padding:18px 18px 20px;color:#c7d3ee;line-height:1.9;overflow-x:auto}
+  .terminal .p{color:#5ce0cf}.terminal .k{color:#8fb4ff}
+  .terminal .ok{color:#39d98a}.terminal .dim{color:#64749b}
+  .terminal .hl{color:#ffd479}
+
+  .stats{border-bottom:1px solid var(--line);background:var(--soft)}
+  .stats .grid{display:grid;grid-template-columns:repeat(4,1fr);padding:34px 0}
+  .stat{padding:0 22px;border-right:1px solid var(--line)}
+  .stat:first-child{padding-left:0}.stat:last-child{border:0}
+  .stat b{display:block;font-size:30px;letter-spacing:-.03em;line-height:1.2}
+  .stat span{font-size:12.5px;color:var(--sub)}
+  .stat:nth-child(1) b{color:var(--blue)}.stat:nth-child(2) b{color:var(--violet)}
+  .stat:nth-child(3) b{color:var(--cyan)}.stat:nth-child(4) b{color:var(--amber)}
+
+  section{padding:82px 0}
+  .eyebrow{font-size:12px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;color:var(--blue)}
+  h2{font-size:clamp(26px,3vw,38px);letter-spacing:-.03em;line-height:1.3;margin:12px 0 14px}
+  .lead-sec{color:var(--sub);font-size:15.5px;max-width:700px;margin:0 0 38px}
+
+  .cards3{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  .card{border:1px solid var(--line);border-radius:var(--radius);padding:26px;
+    background:#fff;transition:.22s;position:relative;overflow:hidden}
+  .card:hover{transform:translateY(-4px);box-shadow:var(--shadow);border-color:#cfd9f5}
+  .card .ic{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;margin-bottom:18px}
+  .ic svg{width:22px;height:22px;stroke:currentColor;stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}
+  .ic.b{background:#edf2ff;color:var(--blue)}.ic.c{background:#e7f8f5;color:var(--cyan)}
+  .ic.v{background:#f1ecff;color:var(--violet)}
+  .card h3{margin:0 0 10px;font-size:18px}
+  .card p{margin:0;color:var(--sub);font-size:13.5px}
+  .card .tag{display:inline-block;margin-top:16px;font-size:11px;font-weight:700;
+    padding:4px 9px;border-radius:6px;background:var(--soft);color:var(--sub)}
+  .card .num{position:absolute;right:20px;top:16px;font-size:34px;font-weight:800;color:#eef2f9}
+
+  .features{background:var(--soft);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+  .cards2{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  .feat{background:#fff;border:1px solid var(--line);border-radius:14px;padding:24px}
+  .feat h4{margin:0 0 8px;font-size:15.5px;display:flex;align-items:center;gap:9px}
+  .feat h4 span{width:7px;height:7px;border-radius:2px;background:var(--blue);flex:none}
+  .feat:nth-child(3n+2) h4 span{background:var(--cyan)}
+  .feat:nth-child(3n+3) h4 span{background:var(--violet)}
+  .feat p{font-size:13px;color:var(--sub);margin:0}
+  .feat code,.kbd{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;
+    background:#eef2f9;border:1px solid #e1e7f2;border-radius:5px;padding:1px 6px;color:#31405e}
+
+  .popup-wrap{display:grid;grid-template-columns:1fr 1fr;gap:42px;align-items:center}
+  .tabs{display:inline-flex;gap:4px;padding:4px;background:var(--soft);border:1px solid var(--line);border-radius:11px;margin-bottom:18px}
+  .tab{border:0;background:transparent;padding:8px 16px;border-radius:8px;font-size:13px;font-weight:600;
+    color:var(--sub);cursor:pointer;font-family:inherit;transition:.18s}
+  .tab.active{background:#fff;color:var(--blue);box-shadow:0 2px 8px rgba(20,32,64,.1)}
+  .shot{border:1px solid var(--line);border-radius:14px;background:#f4f5f7;padding:22px;
+    min-height:300px;display:grid;place-items:center;box-shadow:var(--shadow)}
+  .shot img{max-width:100%;height:auto;display:block}
+  .popup-desc h3{margin:0 0 10px;font-size:20px}
+  .popup-desc p{color:var(--sub);font-size:14px;margin:0 0 18px}
+  .kv{display:flex;gap:12px;padding:11px 0;border-top:1px solid var(--line);font-size:13.5px}
+  .kv b{min-width:100px;color:var(--ink)}
+  .kv span{color:var(--sub)}
+  .note{margin-top:20px;font-size:12px;color:#8a93a3;line-height:1.7}
+
+  .emoji-band{display:grid;grid-template-columns:.85fr 1.15fr;gap:44px;align-items:center;
+    background:linear-gradient(120deg,#0d142a,#1b2450);color:#fff;border-radius:20px;padding:38px}
+  .emoji-band h2{margin-top:8px}
+  .emoji-band p{color:#b7c3de;font-size:14px}
+  .emoji-band img{width:100%;border-radius:12px;border:1px solid rgba(255,255,255,.14)}
+  .emoji-band code{color:#ffd479;font-family:ui-monospace,Menlo,Consolas,monospace}
+
+  .install{background:var(--soft);border-top:1px solid var(--line)}
+  .install-grid{display:grid;grid-template-columns:1fr 1fr;gap:28px}
+  .panel{background:#fff;border:1px solid var(--line);border-radius:15px;overflow:hidden}
+  .panel .head{padding:12px 18px;border-bottom:1px solid var(--line);font-size:12px;font-weight:700;
+    color:var(--sub);display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .copy{border:1px solid var(--line);background:#fff;border-radius:7px;padding:4px 10px;
+    font-size:11px;cursor:pointer;color:var(--sub);font-family:inherit;flex:none}
+  .copy:hover{color:var(--blue);border-color:var(--blue)}
+  .panel pre{margin:0;padding:18px;overflow-x:auto;font-size:12.5px;line-height:1.9;color:#263248}
+  .panel pre .c{color:#8a96a8}
+  .matrix{width:100%;border-collapse:collapse;font-size:13.5px;background:#fff;
+    border:1px solid var(--line);border-radius:15px;overflow:hidden}
+  .matrix th,.matrix td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--line)}
+  .matrix th{background:#fbfcfe;font-size:12px;color:var(--sub);font-weight:700}
+  .matrix tr:last-child td{border-bottom:0}
+  .yes{color:#15936d;font-weight:700}.partial{color:var(--amber);font-weight:700}
+
+  .keys{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:30px}
+  .key{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px;font-size:13px}
+  .key b{display:block;margin-bottom:6px;font-size:13px}
+  .key span{color:var(--sub);font-size:12px}
+
+  footer{background:var(--dark);color:#9aa7c2;padding:42px 0 36px;font-size:13px}
+  .foot{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap}
+  .foot strong{color:#fff;font-size:16px}
+  .foot a{color:#8fb4ff}
+  .foot a:hover{color:#fff}
+
+  @media(max-width:900px){
+    .hero-grid,.popup-wrap,.emoji-band,.install-grid{grid-template-columns:1fr}
+    .cards3,.cards2{grid-template-columns:1fr}
+    .stats .grid{grid-template-columns:repeat(2,1fr);gap:22px 0}
+    .stat:nth-child(2){border:0}
+    .keys{grid-template-columns:repeat(2,1fr)}
+    .nav ul{display:none}
+    .nav{gap:12px}
+    .hero{padding:56px 0 48px}
+    section{padding:60px 0}
+  }
+  @media(max-width:520px){
+    .gh span{display:none}
+    .gh{padding:8px 10px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#top"><span class="brand-mark">x</span> xime</a>
+    <ul>
+      <li><a href="#frontends" data-i18n="n.frontends">三条前端</a></li>
+      <li><a href="#features" data-i18n="n.features">核心能力</a></li>
+      <li><a href="#popup" data-i18n="n.popup">候选窗</a></li>
+      <li><a href="#install" data-i18n="n.install">安装使用</a></li>
+    </ul>
+    <div class="lang" role="group" aria-label="Language">
+      <button type="button" data-lang="zh" class="on">中文</button>
+      <button type="button" data-lang="en">EN</button>
+    </div>
+    <a class="gh" href="https://github.com/skyitachi/x-input" target="_blank" rel="noopener">
+      <svg viewBox="0 0 16 16"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+      <span>GitHub</span>
+    </a>
+  </div>
+</header>
+
+<div class="hero" id="top">
+  <div class="wrap hero-grid">
+    <div>
+      <span class="badge"><span class="dot"></span> <span data-i18n="hero.badge">v0.3.6 · 开源 · 纯 Rust</span></span>
+      <h1 data-i18n-html="hero.h1">给 Linux 桌面一个<br><em>不妥协</em>的中文输入法</h1>
+      <p class="lead" data-i18n="hero.lead">Wayland 原生、三条前端通路、零系统接线。词库、语言模型、候选窗与彩色 Emoji 全部烘焙进同一个二进制——装上就能打字，不注入任何进程，也不要求你改环境变量。</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="#install"><span data-i18n="hero.cta1">开始使用 →</span></a>
+        <a class="btn btn-ghost" href="https://github.com/skyitachi/x-input" target="_blank" rel="noopener"><span data-i18n="hero.cta2">查看源码</span></a>
+      </div>
+      <div class="hero-note" data-i18n="hero.note">支持 Hyprland / sway / KDE Plasma / GNOME / deepin X11 · deb 与 pacman 包开箱即用</div>
+    </div>
+    <div class="terminal">
+      <div class="bar"><i style="background:#ff6b6b"></i><i style="background:#ffd166"></i><i style="background:#39d98a"></i><span>~ — xime --check</span></div>
+<pre data-i18n-html="term"><span class="p">$</span> xime --check
+  <span class="k">input-method 席位</span>     <span class="ok">可用</span>
+  <span class="k">text-input（应用侧）</span>   <span class="ok">可用</span>
+  <span class="k">词库</span>             352,286 条
+  <span class="k">三元模型</span>          1,397,567 条
+  <span class="k">候选窗</span>           layer → x11
+
+<span class="dim"># 敲 nihao，空格上屏</span>
+<span class="p">$</span> nihao
+  <span class="hl">1 你好</span>   2 您好   3 你号
+  <span class="dim">4 你   5 泥   6 尼</span>
+
+<span class="ok">✓</span> 已提交「你好」 <span class="dim">e4 bd a0 e5 a5 bd</span></pre>
+    </div>
+  </div>
+</div>
+
+<div class="stats">
+  <div class="wrap grid">
+    <div class="stat"><b data-i18n="stat.b1">35.2 万</b><span data-i18n="s1">词条 · 构建期烘焙，零拷贝查表</span></div>
+    <div class="stat"><b data-i18n="stat.b2">139 万</b><span data-i18n="s2">三元组 · modified Kneser-Ney</span></div>
+    <div class="stat"><b>1,355</b><span data-i18n="s3">矢量彩色 Emoji · 按 DPI 现算</span></div>
+    <div class="stat"><b>17.7 ms</b><span data-i18n="s4">37 字整句逐键解码</span></div>
+  </div>
+</div>
+
+<section id="frontends">
+  <div class="wrap">
+    <div class="eyebrow" data-i18n="fe.eyebrow">One engine, three paths</div>
+    <h2 data-i18n="fe.h2">三条前端，同一套引擎</h2>
+    <p class="lead-sec" data-i18n="fe.lead">不同桌面走不同的输入法协议。与其让用户迁就桌面，不如三条路都接上——应用启动时自己选哪条，xime 分别接住自己那一半。</p>
+    <div class="cards3">
+      <div class="card">
+        <div class="num">01</div>
+        <div class="ic b"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4M7 9h.01M11 9h.01M15 9h.01"/></svg></div>
+        <h3 data-i18n="fe.c1h">Wayland 原生前端</h3>
+        <p data-i18n-html="fe.c1p">自己实现 wire 协议与 XKB keymap 解析，支持 <code>zwp_input_method_v2</code>（sway / Hyprland / labwc）与 <code>v1</code>（KWin）。没有 libwayland、没有 xkbcommon、没有动态库依赖。</p>
+        <span class="tag" data-i18n="fe.c1t">KDE · Hyprland · sway</span>
+      </div>
+      <div class="card">
+        <div class="num">02</div>
+        <div class="ic c"><svg viewBox="0 0 24 24"><path d="M8 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM2 21a6 6 0 0 1 12 0M16 8h6M16 12h6M16 16h4"/></svg></div>
+        <h3 data-i18n="fe.c2h">DBus 前端</h3>
+        <p data-i18n="fe.c2p">接下 fcitx5 的服务名，让微信、WPS、Electron、X11/XWayland 应用内置的 fcitx5-qt/gtk 模块连上来。候选窗由 xime 用 layer-shell overlay 自绘，启动器也盖不住。</p>
+        <span class="tag" data-i18n="fe.c2t">X11 · XWayland · 微信 / WPS</span>
+      </div>
+      <div class="card">
+        <div class="num">03</div>
+        <div class="ic v"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 3.8 5.6 3.8 9S14.5 18.5 12 21c-2.5-2.5-3.8-5.6-3.8-9S9.5 5.5 12 3Z"/></svg></div>
+        <h3 data-i18n="fe.c3h">IBus 前端</h3>
+        <p data-i18n-html="fe.c3p">GNOME 没有实现 <code>zwp_input_method_v2</code>，所以直接做成一个 IBus 引擎：Factory / Engine 对象、IBUS_ADDRESS 解析全部按 libibus 规则，系统设置里显示「xime 拼音」。</p>
+        <span class="tag" data-i18n="fe.c3t">GNOME / Mutter</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="features" id="features">
+  <div class="wrap">
+    <div class="eyebrow" data-i18n="ft.eyebrow">What is inside</div>
+    <h2 data-i18n="ft.h2">把功夫花在看不见的地方</h2>
+    <p class="lead-sec" data-i18n="ft.lead">排序质量、容错、隐私和 HiDPI 观感，都是输入法每天真正影响手指的东西。</p>
+    <div class="cards2">
+      <div class="feat"><h4 data-i18n-html="ft.f1h"><span></span>三阶语言模型</h4><p data-i18n="ft.f1p">modified Kneser-Ney 回退链，对齐 kenlm / ARPA。词频继续主导排序，模型只在词频接近时出手消歧；37 字整句 17.7 ms。</p></div>
+      <div class="feat"><h4 data-i18n-html="ft.f2h"><span></span>模糊音与拼写容错</h4><p data-i18n-html="ft.f2p"><code>zongguo</code> → 中国，<code>sijian</code> → 时间，<code>nihap</code> → 你好。声母韵母替换按音节表收敛，错键按编辑距离 1 修复。</p></div>
+      <div class="feat"><h4 data-i18n-html="ft.f3h"><span></span>上屏历史提频</h4><p data-i18n-html="ft.f3p">只记真正选中的词，不记应用名和上下文；追加写、多前端安全，最多相当于 2.2 倍词频差。<code>XIME_HISTORY=off</code> 可关。</p></div>
+      <div class="feat"><h4 data-i18n-html="ft.f4h"><span></span>矢量彩色 Emoji</h4><p data-i18n="ft.f4p">从 COLRv0 轮廓按目标物理像素现算，1x/2x/3x 都是原生清晰；自动生成 VS16，© ❤ 上屏不再变黑白。</p></div>
+      <div class="feat"><h4 data-i18n-html="ft.f5h"><span></span>简繁一体</h4><p data-i18n-html="ft.f5p"><code>Ctrl+Shift+F</code> 即时切换。整词转换避免「头发 → 頭髮」这类逐字错误，同一套词频不分裂排名。</p></div>
+      <div class="feat"><h4 data-i18n-html="ft.f6h"><span></span>英文前缀补全</h4><p data-i18n-html="ft.f6p">Shift 单击切中英，<code>hel</code> → help / held / hello。英文态是带词频的独立模式，不做拼写纠错与自动大写。</p></div>
+      <div class="feat"><h4 data-i18n-html="ft.f7h"><span></span>单音节候选放宽</h4><p data-i18n-html="ft.f7p">打 <code>yi</code> 也能翻到「义 / 依 / 衣 / 仪」——单音节结果铺到四页，构建期同步放开单字配额。</p></div>
+      <div class="feat"><h4 data-i18n-html="ft.f8h"><span></span>复用 fcitx5 主题</h4><p data-i18n-html="ft.f8p"><code>--theme fcitx:omarchy</code> 直接读 theme.conf 的颜色与两层边距；配置改完 400 ms 内生效，不用重启。</p></div>
+      <div class="feat"><h4 data-i18n-html="ft.f9h"><span></span>不添乱的按键</h4><p data-i18n="ft.f9p">Ctrl+其它一律透传，密码框全键直通，Shift 在松开时才判定切换；Shift+A 打出的是大写 A 而不是切模式。</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="popup">
+  <div class="wrap popup-wrap">
+    <div class="popup-desc">
+      <div class="eyebrow" data-i18n="pu.eyebrow">Candidate window</div>
+      <h3 data-i18n="pu.h3">三种形态，同一套渲染</h3>
+      <p data-i18n="pu.p">横排、竖排、九宫格都由同一套布局与绘制代码生成，支持 HiDPI 与深浅主题。DBus 前端默认自绘：Wayland 走 layer-shell overlay，X11 走 override-redirect ARGB 窗口。</p>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="h" data-img="assets/popup-h.png"><span data-i18n="pu.t1">横排</span></button>
+        <button class="tab" data-tab="v" data-img="assets/popup-v.png"><span data-i18n="pu.t2">竖排</span></button>
+        <button class="tab" data-tab="g" data-img="assets/popup-g.png"><span data-i18n="pu.t3">九宫格</span></button>
+      </div>
+      <div class="kv"><b data-i18n="pu.k1">当前形态</b><span id="pd-title">横排 · 一次 6 条</span></div>
+      <div class="kv"><b data-i18n="pu.k2">容量</b><span id="pd-size">6 条 / 单行</span></div>
+      <div class="kv"><b data-i18n="pu.k3">切换</b><span><span class="kbd">--popup vertical</span> / <span class="kbd">--popup grid</span></span></div>
+      <p id="pd-desc" style="margin-top:16px">贴着光标的单行候选条，选中项蓝底反白。默认形态，输入 nihao 时首选「你好」。</p>
+      <div class="note" data-i18n="pu.note">上图为 2x 缩放下的真实 X11 窗口抓图；圆角经遮罩还原，像素内容未改动。</div>
+    </div>
+    <div class="shot"><img id="popup-img" src="assets/popup-h.png" alt="Horizontal candidate window" width="838" height="76"></div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap emoji-band">
+    <div>
+      <div class="eyebrow" style="color:#7eb2ff" data-i18n="em.eyebrow">Vector emoji</div>
+      <h2 data-i18n="em.h2">Emoji 不是位图放大的</h2>
+      <p data-i18n-html="em.p1">候选里打 <code>fire</code> 出 🚒🔥、打 <code>xiaolian</code> 出 😀😃。字形来自 COLRv0 轮廓，运行期用 tiny-skia 按当前 DPI 现算——2x 屏上不再是一团糊边。</p>
+      <p data-i18n="em.p2">下面上半是矢量渲染、下半是旧的 CBDT 位图图集放大；同一行、同一字号，边缘差别一目了然。</p>
+    </div>
+    <img src="assets/emoji-vector.png" alt="Vector vs bitmap emoji comparison">
+  </div>
+</section>
+
+<section class="install" id="install">
+  <div class="wrap">
+    <div class="eyebrow" data-i18n="in.eyebrow">Get started</div>
+    <h2 data-i18n="in.h2">装上就能打字</h2>
+    <p class="lead-sec" data-i18n="in.lead">安装包无硬依赖，附带桌面条目、开机自启和 systemd 用户单元；安装钩子会按当前桌面自动接线。</p>
+    <div class="install-grid">
+      <div>
+        <div class="panel">
+          <div class="head"><span data-i18n="in.p1h">Debian / Ubuntu / deepin</span><button class="copy" data-copy="sudo apt install ./dist/xime_0.3.6_amd64.deb">Copy</button></div>
+<pre data-i18n-html="in.p1c"><span class="c"># 安装打好的包</span>
+sudo apt install ./dist/xime_0.3.6_amd64.deb
+
+<span class="c"># 看接线是否成功</span>
+xime-setup --status
+xime --check</pre>
+        </div>
+        <div class="panel" style="margin-top:16px">
+          <div class="head"><span data-i18n="in.p2h">Arch / CachyOS / Omarchy</span><button class="copy" data-copy="sudo pacman -U dist/xime-0.3.6-1-x86_64.pkg.tar.zst">Copy</button></div>
+<pre data-i18n-html="in.p2c">sudo pacman -U dist/xime-0.3.6-1-x86_64.pkg.tar.zst
+
+<span class="c"># xime ⇄ fcitx5 运行时切换</span>
+xime-switch
+xime-setup --bind "SUPER+M"</pre>
+        </div>
+        <div class="panel" style="margin-top:16px">
+          <div class="head"><span data-i18n="in.p3h">源码直装（开发用）</span><button class="copy" data-copy="packaging/xime-install">Copy</button></div>
+<pre data-i18n-html="in.p3c">git clone https://github.com/skyitachi/x-input
+cd x-input/xime-rs &amp;&amp; packaging/xime-install
+
+<span class="c"># 排错三件套</span>
+xime --verbose
+xime --query nihao
+xime --render-test out.bmp nihao</pre>
+        </div>
+      </div>
+      <table class="matrix">
+        <thead><tr><th data-i18n="in.th1">环境</th><th data-i18n="in.th2">前端</th><th data-i18n="in.th3">候选窗</th></tr></thead>
+        <tbody>
+          <tr><td data-i18n="in.r1">KDE Plasma (KWin)</td><td data-i18n="in.r1f">Wayland v1</td><td class="yes" data-i18n="in.r1p">原生自绘</td></tr>
+          <tr><td data-i18n="in.r2">Hyprland / sway / labwc</td><td data-i18n="in.r2f">Wayland v2</td><td class="yes" data-i18n="in.r2p">原生自绘</td></tr>
+          <tr><td data-i18n="in.r3">GNOME (Mutter)</td><td data-i18n="in.r3f">IBus</td><td class="partial" data-i18n="in.r3p">gnome-shell 绘制</td></tr>
+          <tr><td data-i18n="in.r4">GTK3/4 · Qt · Electron</td><td data-i18n="in.r4f">Wayland v3</td><td class="yes" data-i18n="in.r4p">原生自绘</td></tr>
+          <tr><td data-i18n="in.r5">微信 / WPS / XWayland</td><td data-i18n="in.r5f">DBus</td><td class="yes" data-i18n="in.r5p">layer / X11 自绘</td></tr>
+          <tr><td data-i18n="in.r6">deepin / X11 会话</td><td data-i18n="in.r6f">DBus</td><td class="yes" data-i18n="in.r6p">xime-compat 接线</td></tr>
+          <tr><td data-i18n="in.r7">foot / kitty / WezTerm</td><td data-i18n="in.r7f">Wayland v3</td><td class="yes" data-i18n="in.r7p">贴光标</td></tr>
+          <tr><td data-i18n="in.r8">Alacritty / xterm</td><td data-i18n="in.r8f">—</td><td class="partial" data-i18n="in.r8p">不支持 IME</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="keys">
+      <div class="key"><b data-i18n="in.k1b">Shift 单击</b><span data-i18n="in.k1s">中英切换（英文态为前缀补全）</span></div>
+      <div class="key"><b data-i18n="in.k2b">1 – 9</b><span data-i18n="in.k2s">选当前页第 n 条候选</span></div>
+      <div class="key"><b data-i18n="in.k3b">- / =</b><span data-i18n="in.k3s">上一页 / 下一页</span></div>
+      <div class="key"><b data-i18n="in.k4b">Ctrl+Shift+F</b><span data-i18n="in.k4s">简体 / 繁体即时切换</span></div>
+      <div class="key"><b data-i18n="in.k5b">空格 / 回车</b><span data-i18n="in.k5s">上屏首选 / 原样上屏</span></div>
+      <div class="key"><b data-i18n="in.k6b">Esc / 退格</b><span data-i18n="in.k6s">清空组字 / 删一个字母</span></div>
+      <div class="key"><b data-i18n="in.k7b">Ctrl+其它</b><span data-i18n="in.k7s">一律透传给应用</span></div>
+      <div class="key"><b data-i18n="in.k8b">密码框</b><span data-i18n="in.k8s">自动识别，全键直通不组字</span></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap foot">
+    <div><strong>xime</strong> <span data-i18n="fo.s1">· Wayland 原生中文输入法 · 纯 Rust 实现</span></div>
+    <div><span data-i18n="fo.s2">开源地址：</span><a href="https://github.com/skyitachi/x-input" target="_blank" rel="noopener">github.com/skyitachi/x-input</a></div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  var D = {
+    zh: {
+      'title':'xime · Wayland 原生中文输入法',
+      'desc':'xime 是一个纯 Rust 实现的 Wayland 原生中文拼音输入法：三条前端通路、35 万词条、三阶语言模型、矢量彩色 Emoji，零系统接线。',
+      'n.frontends':'三条前端','n.features':'核心能力','n.popup':'候选窗','n.install':'安装使用',
+      'hero.badge':'v0.3.6 · 开源 · 纯 Rust',
+      'hero.h1':'给 Linux 桌面一个<br><em>不妥协</em>的中文输入法',
+      'hero.lead':'Wayland 原生、三条前端通路、零系统接线。词库、语言模型、候选窗与彩色 Emoji 全部烘焙进同一个二进制——装上就能打字，不注入任何进程，也不要求你改环境变量。',
+      'hero.cta1':'开始使用 →','hero.cta2':'查看源码',
+      'hero.note':'支持 Hyprland / sway / KDE Plasma / GNOME / deepin X11 · deb 与 pacman 包开箱即用',
+      'term':'<span class="p">$</span> xime --check\n  <span class="k">input-method 席位</span>     <span class="ok">可用</span>\n  <span class="k">text-input（应用侧）</span>   <span class="ok">可用</span>\n  <span class="k">词库</span>             352,286 条\n  <span class="k">三元模型</span>          1,397,567 条\n  <span class="k">候选窗</span>           layer → x11\n\n<span class="dim"># 敲 nihao，空格上屏</span>\n<span class="p">$</span> nihao\n  <span class="hl">1 你好</span>   2 您好   3 你号\n  <span class="dim">4 你   5 泥   6 尼</span>\n\n<span class="ok">✓</span> 已提交「你好」 <span class="dim">e4 bd a0 e5 a5 bd</span>',
+      'stat.b1':'35.2 万','stat.b2':'139 万',
+      's1':'词条 · 构建期烘焙，零拷贝查表','s2':'三元组 · modified Kneser-Ney',
+      's3':'矢量彩色 Emoji · 按 DPI 现算','s4':'37 字整句逐键解码',
+      'fe.eyebrow':'One engine, three paths','fe.h2':'三条前端，同一套引擎',
+      'fe.lead':'不同桌面走不同的输入法协议。与其让用户迁就桌面，不如三条路都接上——应用启动时自己选哪条，xime 分别接住自己那一半。',
+      'fe.c1h':'Wayland 原生前端',
+      'fe.c1p':'自己实现 wire 协议与 XKB keymap 解析，支持 <code>zwp_input_method_v2</code>（sway / Hyprland / labwc）与 <code>v1</code>（KWin）。没有 libwayland、没有 xkbcommon、没有动态库依赖。',
+      'fe.c1t':'KDE · Hyprland · sway',
+      'fe.c2h':'DBus 前端','fe.c2p':'接下 fcitx5 的服务名，让微信、WPS、Electron、X11/XWayland 应用内置的 fcitx5-qt/gtk 模块连上来。候选窗由 xime 用 layer-shell overlay 自绘，启动器也盖不住。','fe.c2t':'X11 · XWayland · 微信 / WPS',
+      'fe.c3h':'IBus 前端',
+      'fe.c3p':'GNOME 没有实现 <code>zwp_input_method_v2</code>，所以直接做成一个 IBus 引擎：Factory / Engine 对象、IBUS_ADDRESS 解析全部按 libibus 规则，系统设置里显示「xime 拼音」。',
+      'fe.c3t':'GNOME / Mutter',
+      'ft.eyebrow':'What is inside','ft.h2':'把功夫花在看不见的地方',
+      'ft.lead':'排序质量、容错、隐私和 HiDPI 观感，都是输入法每天真正影响手指的东西。',
+      'ft.f1h':'<span></span>三阶语言模型','ft.f1p':'modified Kneser-Ney 回退链，对齐 kenlm / ARPA。词频继续主导排序，模型只在词频接近时出手消歧；37 字整句 17.7 ms。',
+      'ft.f2h':'<span></span>模糊音与拼写容错','ft.f2p':'<code>zongguo</code> → 中国，<code>sijian</code> → 时间，<code>nihap</code> → 你好。声母韵母替换按音节表收敛，错键按编辑距离 1 修复。',
+      'ft.f3h':'<span></span>上屏历史提频','ft.f3p':'只记真正选中的词，不记应用名和上下文；追加写、多前端安全，最多相当于 2.2 倍词频差。<code>XIME_HISTORY=off</code> 可关。',
+      'ft.f4h':'<span></span>矢量彩色 Emoji','ft.f4p':'从 COLRv0 轮廓按目标物理像素现算，1x/2x/3x 都是原生清晰；自动生成 VS16，© ❤ 上屏不再变黑白。',
+      'ft.f5h':'<span></span>简繁一体','ft.f5p':'<code>Ctrl+Shift+F</code> 即时切换。整词转换避免「头发 → 頭髮」这类逐字错误，同一套词频不分裂排名。',
+      'ft.f6h':'<span></span>英文前缀补全','ft.f6p':'Shift 单击切中英，<code>hel</code> → help / held / hello。英文态是带词频的独立模式，不做拼写纠错与自动大写。',
+      'ft.f7h':'<span></span>单音节候选放宽','ft.f7p':'打 <code>yi</code> 也能翻到「义 / 依 / 衣 / 仪」——单音节结果铺到四页，构建期同步放开单字配额。',
+      'ft.f8h':'<span></span>复用 fcitx5 主题','ft.f8p':'<code>--theme fcitx:omarchy</code> 直接读 theme.conf 的颜色与两层边距；配置改完 400 ms 内生效，不用重启。',
+      'ft.f9h':'<span></span>不添乱的按键','ft.f9p':'Ctrl+其它一律透传，密码框全键直通，Shift 在松开时才判定切换；Shift+A 打出的是大写 A 而不是切模式。',
+      'pu.eyebrow':'Candidate window','pu.h3':'三种形态，同一套渲染',
+      'pu.p':'横排、竖排、九宫格都由同一套布局与绘制代码生成，支持 HiDPI 与深浅主题。DBus 前端默认自绘：Wayland 走 layer-shell overlay，X11 走 override-redirect ARGB 窗口。',
+      'pu.t1':'横排','pu.t2':'竖排','pu.t3':'九宫格','pu.k1':'当前形态','pu.k2':'容量','pu.k3':'切换',
+      'pu.note':'上图为 2x 缩放下的真实 X11 窗口抓图；圆角经遮罩还原，像素内容未改动。',
+      'tab.h.title':'横排 · 一次 6 条','tab.h.size':'6 条 / 单行','tab.h.desc':'贴着光标的单行候选条，选中项蓝底反白。默认形态，输入 nihao 时首选「你好」。',
+      'tab.v.title':'竖排 · 一次 9 条','tab.v.size':'9 条 / 单列','tab.v.desc':'单列列表，选中项整行高亮。适合窄屏或习惯传统列表的用户。',
+      'tab.g.title':'网格 · 3 列','tab.g.size':'9 条 / 3 列','tab.g.desc':'多行多列，列宽统一、序号与 emoji 同轴。可用 --popup-cols 调整列数。',
+      'em.eyebrow':'Vector emoji','em.h2':'Emoji 不是位图放大的',
+      'em.p1':'候选里打 <code>fire</code> 出 🚒🔥、打 <code>xiaolian</code> 出 😀😃。字形来自 COLRv0 轮廓，运行期用 tiny-skia 按当前 DPI 现算——2x 屏上不再是一团糊边。',
+      'em.p2':'下面上半是矢量渲染、下半是旧的 CBDT 位图图集放大；同一行、同一字号，边缘差别一目了然。',
+      'in.eyebrow':'Get started','in.h2':'装上就能打字',
+      'in.lead':'安装包无硬依赖，附带桌面条目、开机自启和 systemd 用户单元；安装钩子会按当前桌面自动接线。',
+      'in.p1h':'Debian / Ubuntu / deepin','in.p2h':'Arch / CachyOS / Omarchy','in.p3h':'源码直装（开发用）',
+      'in.p1c':'<span class="c"># 安装打好的包</span>\nsudo apt install ./dist/xime_0.3.6_amd64.deb\n\n<span class="c"># 看接线是否成功</span>\nxime-setup --status\nxime --check',
+      'in.p2c':'sudo pacman -U dist/xime-0.3.6-1-x86_64.pkg.tar.zst\n\n<span class="c"># xime ⇄ fcitx5 运行时切换</span>\nxime-switch\nxime-setup --bind "SUPER+M"',
+      'in.p3c':'git clone https://github.com/skyitachi/x-input\ncd x-input/xime-rs &amp;&amp; packaging/xime-install\n\n<span class="c"># 排错三件套</span>\nxime --verbose\nxime --query nihao\nxime --render-test out.bmp nihao',
+      'in.th1':'环境','in.th2':'前端','in.th3':'候选窗',
+      'in.r1':'KDE Plasma (KWin)','in.r1f':'Wayland v1','in.r1p':'原生自绘',
+      'in.r2':'Hyprland / sway / labwc','in.r2f':'Wayland v2','in.r2p':'原生自绘',
+      'in.r3':'GNOME (Mutter)','in.r3f':'IBus','in.r3p':'gnome-shell 绘制',
+      'in.r4':'GTK3/4 · Qt · Electron','in.r4f':'Wayland v3','in.r4p':'原生自绘',
+      'in.r5':'微信 / WPS / XWayland','in.r5f':'DBus','in.r5p':'layer / X11 自绘',
+      'in.r6':'deepin / X11 会话','in.r6f':'DBus','in.r6p':'xime-compat 接线',
+      'in.r7':'foot / kitty / WezTerm','in.r7f':'Wayland v3','in.r7p':'贴光标',
+      'in.r8':'Alacritty / xterm','in.r8f':'—','in.r8p':'不支持 IME',
+      'in.k1b':'Shift 单击','in.k1s':'中英切换（英文态为前缀补全）','in.k2b':'1 – 9','in.k2s':'选当前页第 n 条候选',
+      'in.k3b':'- / =','in.k3s':'上一页 / 下一页','in.k4b':'Ctrl+Shift+F','in.k4s':'简体 / 繁体即时切换',
+      'in.k5b':'空格 / 回车','in.k5s':'上屏首选 / 原样上屏','in.k6b':'Esc / 退格','in.k6s':'清空组字 / 删一个字母',
+      'in.k7b':'Ctrl+其它','in.k7s':'一律透传给应用','in.k8b':'密码框','in.k8s':'自动识别，全键直通不组字',
+      'fo.s1':'· Wayland 原生中文输入法 · 纯 Rust 实现','fo.s2':'开源地址：',
+      'copy':'复制','copied':'已复制','manual':'请手动复制'
+    },
+    en: {
+      'title':'xime · A native Chinese IME for Wayland',
+      'desc':'xime is a native Chinese Pinyin IME for Wayland written in pure Rust: three frontend paths, 350k dictionary entries, a trigram language model, vector color emoji, and zero system wiring.',
+      'n.frontends':'Frontends','n.features':'Features','n.popup':'Candidates','n.install':'Install',
+      'hero.badge':'v0.3.6 · Open source · Pure Rust',
+      'hero.h1':'A Chinese IME for Linux that<br><em>makes no compromises</em>',
+      'hero.lead':'Native Wayland, three frontend paths, zero system wiring. Dictionary, language model, candidate window and color emoji are all baked into one binary — install it and type. No process injection, no environment variables to set.',
+      'hero.cta1':'Get started →','hero.cta2':'View source',
+      'hero.note':'Works on Hyprland / sway / KDE Plasma / GNOME / deepin X11 · deb and pacman packages included',
+      'term':'<span class="p">$</span> xime --check\n  <span class="k">input-method seat</span>       <span class="ok">available</span>\n  <span class="k">text-input (client side)</span> <span class="ok">available</span>\n  <span class="k">dictionary</span>           352,286 entries\n  <span class="k">trigram model</span>        1,397,567 n-grams\n  <span class="k">popup backend</span>        layer → x11\n\n<span class="dim"># type nihao, press space</span>\n<span class="p">$</span> nihao\n  <span class="hl">1 你好</span>   2 您好   3 你号\n  <span class="dim">4 你   5 泥   6 尼</span>\n\n<span class="ok">✓</span> committed "你好" <span class="dim">e4 bd a0 e5 a5 bd</span>',
+      'stat.b1':'352k','stat.b2':'1.39M',
+      's1':'entries · baked at build time, zero-copy lookup','s2':'trigrams · modified Kneser-Ney',
+      's3':'vector color emoji · rasterized per DPI','s4':'37-character sentence, typed key by key',
+      'fe.eyebrow':'One engine, three paths','fe.h2':'Three frontends, one engine',
+      'fe.lead':'Different desktops speak different IME protocols. Rather than asking you to compromise, xime speaks all three — each app picks its path at startup and xime catches its half.',
+      'fe.c1h':'Native Wayland frontend',
+      'fe.c1p':'Hand-written wire protocol and XKB keymap parser, supporting <code>zwp_input_method_v2</code> (sway / Hyprland / labwc) and <code>v1</code> (KWin). No libwayland, no xkbcommon, no shared-library dependency.',
+      'fe.c1t':'KDE · Hyprland · sway',
+      'fe.c2h':'DBus frontend','fe.c2p':'Takes over fcitx5\'s bus name so WeChat, WPS, Electron and X11/XWayland apps connect with their built-in fcitx5-qt/gtk modules. xime draws its own candidate window on a layer-shell overlay — even launchers cannot cover it.','fe.c2t':'X11 · XWayland · WeChat / WPS',
+      'fe.c3h':'IBus frontend',
+      'fe.c3p':'GNOME does not implement <code>zwp_input_method_v2</code>, so xime becomes an IBus engine: Factory/Engine objects and IBUS_ADDRESS resolution follow libibus exactly. It appears as "xime Pinyin" in system settings.',
+      'fe.c3t':'GNOME / Mutter',
+      'ft.eyebrow':'What is inside','ft.h2':'Built for the parts you don\'t see',
+      'ft.lead':'Ranking quality, error tolerance, privacy and HiDPI polish — the things that actually affect your fingers every day.',
+      'ft.f1h':'<span></span>Trigram language model','ft.f1p':'modified Kneser-Ney backoff aligned with kenlm / ARPA. Word frequency still drives ranking; the model only breaks near-ties. 17.7 ms for a 37-character sentence.',
+      'ft.f2h':'<span></span>Fuzzy sounds & typo tolerance','ft.f2p':'<code>zongguo</code> → 中国, <code>sijian</code> → 时间, <code>nihap</code> → 你好. Initial/final substitutions are constrained by the syllable table; one-key typos are repaired by edit distance 1.',
+      'ft.f3h':'<span></span>Committed-word boosting','ft.f3p':'Only words you actually commit are recorded — no app names, no surrounding text. Append-only writes are safe across frontends; the boost is at most 2.2× a frequency difference. Disable with <code>XIME_HISTORY=off</code>.',
+      'ft.f4h':'<span></span>Vector color emoji','ft.f4p':'COLRv0 outlines rasterized at the target physical pixel size — crisp at 1x, 2x and 3x. VS16 is added automatically so © and ❤ still commit in color.',
+      'ft.f5h':'<span></span>Simplified & traditional','ft.f5p':'<code>Ctrl+Shift+F</code> switches instantly. Whole-word conversion avoids mistakes like 头发 → 頭髮, and both forms share one ranking table.',
+      'ft.f6h':'<span></span>English prefix completion','ft.f6p':'Tap Shift to toggle. <code>hel</code> → help / held / hello. English is an independent mode with its own frequency list — no spell correction, no auto-capitalization.',
+      'ft.f7h':'<span></span>More single-syllable candidates','ft.f7p':'Even <code>yi</code> reaches 义 / 依 / 衣 / 仪 — single-syllable results span four pages, with build-time quotas raised to match.',
+      'ft.f8h':'<span></span>Reuse fcitx5 themes','ft.f8p':'<code>--theme fcitx:omarchy</code> reads colors and both margin layers straight from theme.conf. Changes apply within 400 ms, no restart.',
+      'ft.f9h':'<span></span>Keys that stay out of the way','ft.f9p':'Ctrl+anything passes through, password fields are fully transparent, and Shift toggles only on release — so Shift+A types a capital A instead of switching modes.',
+      'pu.eyebrow':'Candidate window','pu.h3':'Three layouts, one renderer',
+      'pu.p':'Horizontal, vertical and grid are generated by the same layout and painting code, with HiDPI and light/dark themes. The DBus frontend draws its own window: layer-shell overlay on Wayland, override-redirect ARGB window on X11.',
+      'pu.t1':'Horizontal','pu.t2':'Vertical','pu.t3':'Grid','pu.k1':'Current layout','pu.k2':'Capacity','pu.k3':'Switch with',
+      'pu.note':'Captured from a real X11 window at 2x scale; rounded corners restored with a mask, pixel content untouched.',
+      'tab.h.title':'Horizontal · 6 at a time','tab.h.size':'6 / single row','tab.h.desc':'A single row pinned to the cursor, selected item inverted. The default layout — type nihao and 你好 comes first.',
+      'tab.v.title':'Vertical · 9 at a time','tab.v.size':'9 / single column','tab.v.desc':'A single-column list with the selected row highlighted. Good for narrow screens or classic list habits.',
+      'tab.g.title':'Grid · 3 columns','tab.g.size':'9 / 3 columns','tab.g.desc':'Multiple rows and columns with uniform column widths and emoji aligned to the digits. Adjust with --popup-cols.',
+      'em.eyebrow':'Vector emoji','em.h2':'Emoji, not upscaled bitmaps',
+      'em.p1':'Type <code>fire</code> for 🚒🔥 or <code>xiaolian</code> for 😀😃 in candidates. Glyphs come from COLRv0 outlines and are rasterized at the current DPI with tiny-skia — no blur on 2x screens.',
+      'em.p2':'Top: vector rendering. Bottom: the old CBDT bitmap atlas scaled up. Same row, same size — the edge difference is obvious.',
+      'in.eyebrow':'Get started','in.h2':'Install and type',
+      'in.lead':'Packages have no hard dependencies and ship desktop entries, autostart and a systemd user unit; the install hook wires itself up for your desktop.',
+      'in.p1h':'Debian / Ubuntu / deepin','in.p2h':'Arch / CachyOS / Omarchy','in.p3h':'Source install (dev)',
+      'in.p1c':'<span class="c"># install the package</span>\nsudo apt install ./dist/xime_0.3.6_amd64.deb\n\n<span class="c"># check the wiring</span>\nxime-setup --status\nxime --check',
+      'in.p2c':'sudo pacman -U dist/xime-0.3.6-1-x86_64.pkg.tar.zst\n\n<span class="c"># switch xime ⇄ fcitx5 at runtime</span>\nxime-switch\nxime-setup --bind "SUPER+M"',
+      'in.p3c':'git clone https://github.com/skyitachi/x-input\ncd x-input/xime-rs &amp;&amp; packaging/xime-install\n\n<span class="c"># troubleshooting trio</span>\nxime --verbose\nxime --query nihao\nxime --render-test out.bmp nihao',
+      'in.th1':'Environment','in.th2':'Frontend','in.th3':'Candidate window',
+      'in.r1':'KDE Plasma (KWin)','in.r1f':'Wayland v1','in.r1p':'Self-drawn',
+      'in.r2':'Hyprland / sway / labwc','in.r2f':'Wayland v2','in.r2p':'Self-drawn',
+      'in.r3':'GNOME (Mutter)','in.r3f':'IBus','in.r3p':'Drawn by gnome-shell',
+      'in.r4':'GTK3/4 · Qt · Electron','in.r4f':'Wayland v3','in.r4p':'Self-drawn',
+      'in.r5':'WeChat / WPS / XWayland','in.r5f':'DBus','in.r5p':'layer / X11 self-drawn',
+      'in.r6':'deepin / X11 session','in.r6f':'DBus','in.r6p':'xime-compat setup',
+      'in.r7':'foot / kitty / WezTerm','in.r7f':'Wayland v3','in.r7p':'Cursor-anchored',
+      'in.r8':'Alacritty / xterm','in.r8f':'—','in.r8p':'No IME support',
+      'in.k1b':'Tap Shift','in.k1s':'Toggle Chinese / English (English = prefix completion)','in.k2b':'1 – 9','in.k2s':'Pick the nth candidate on this page',
+      'in.k3b':'- / =','in.k3s':'Previous / next page','in.k4b':'Ctrl+Shift+F','in.k4s':'Switch simplified / traditional instantly',
+      'in.k5b':'Space / Enter','in.k5s':'Commit first candidate / commit raw text','in.k6b':'Esc / Backspace','in.k6s':'Clear preedit / delete one letter',
+      'in.k7b':'Ctrl+anything','in.k7s':'Always passed through to the app','in.k8b':'Password fields','in.k8s':'Detected automatically, no preedit',
+      'fo.s1':'· Native Chinese IME for Wayland · Pure Rust','fo.s2':'Source:',
+      'copy':'Copy','copied':'Copied','manual':'Copy manually'
+    }
+  };
+
+  var cur = 'zh';
+  var activeTab = 'h';
+
+  function pickLocale(){
+    var p = new URLSearchParams(location.search);
+    var v = (p.get('locale') || p.get('lang') || '').toLowerCase();
+    if (v.indexOf('en') === 0) return 'en';
+    if (v.indexOf('zh') === 0) return 'zh';
+    var b = (navigator.language || '').toLowerCase();
+    return b.indexOf('en') === 0 ? 'en' : 'zh';
+  }
+
+  function setUrlLocale(lang){
+    try {
+      var u = new URL(location.href);
+      u.searchParams.set('locale', lang);
+      history.replaceState(null, '', u.pathname + u.search + u.hash);
+    } catch (e) {}
+  }
+
+  function renderTab(){
+    var d = D[cur];
+    var t = document.querySelector('.tab[data-tab="' + activeTab + '"]');
+    if (!t) return;
+    document.getElementById('popup-img').src = t.dataset.img;
+    document.getElementById('popup-img').alt = d['tab.' + activeTab + '.title'] + ' candidate window';
+    document.getElementById('pd-title').textContent = d['tab.' + activeTab + '.title'];
+    document.getElementById('pd-size').textContent = d['tab.' + activeTab + '.size'];
+    document.getElementById('pd-desc').textContent = d['tab.' + activeTab + '.desc'];
+  }
+
+  function applyLang(lang, updateUrl){
+    cur = D[lang] ? lang : 'zh';
+    var d = D[cur];
+    document.documentElement.lang = cur === 'en' ? 'en' : 'zh-CN';
+    document.title = d.title;
+    var meta = document.querySelector('meta[name="description"]');
+    if (meta) meta.content = d.desc;
+
+    document.querySelectorAll('[data-i18n]').forEach(function(el){
+      var v = d[el.dataset.i18n];
+      if (v !== undefined) el.textContent = v;
+    });
+    document.querySelectorAll('[data-i18n-html]').forEach(function(el){
+      var v = d[el.dataset.i18nHtml];
+      if (v !== undefined) el.innerHTML = v;
+    });
+    document.querySelectorAll('.lang button').forEach(function(b){
+      b.classList.toggle('on', b.dataset.lang === cur);
+    });
+    document.querySelectorAll('.copy').forEach(function(b){
+      if (b.dataset.copied !== '1') b.textContent = d.copy;
+    });
+    renderTab();
+    if (updateUrl !== false) setUrlLocale(cur);
+  }
+
+  document.querySelectorAll('.lang button').forEach(function(b){
+    b.addEventListener('click', function(){ applyLang(b.dataset.lang, true); });
+  });
+
+  document.querySelectorAll('.tab').forEach(function(t){
+    t.addEventListener('click', function(){
+      document.querySelectorAll('.tab').forEach(function(x){ x.classList.remove('active'); });
+      t.classList.add('active');
+      activeTab = t.dataset.tab;
+      renderTab();
+    });
+  });
+
+  document.querySelectorAll('.copy').forEach(function(b){
+    b.addEventListener('click', function(){
+      var text = b.dataset.copy;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function(){
+          b.textContent = D[cur].copied;
+          b.dataset.copied = '1';
+          setTimeout(function(){ b.textContent = D[cur].copy; delete b.dataset.copied; }, 1600);
+        });
+      } else {
+        b.textContent = D[cur].manual;
+      }
+    });
+  });
+
+  applyLang(pickLocale(), false);
+  window.addEventListener('popstate', function(){ applyLang(pickLocale(), false); });
+})();
+</script>
+</body>
+</html>
