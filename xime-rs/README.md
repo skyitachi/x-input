@@ -67,6 +67,7 @@ wlroots 系用 `zwp_input_method_v2`，KWin 用 `zwp_input_method_v1`（`--front
 | KDE Plasma (KWin) | ✅ | 走 `zwp_input_method_v1`；必须由 KWin 拉起（写 `kwinrc` 的 `InputMethod`，值必须是 `.desktop`）；`xime-setup` 自动接线 |
 | sway / Hyprland / labwc | ✅ | 直接作为普通客户端运行（`zwp_input_method_v2`） |
 | GNOME (Mutter) | ✅ | 用 `--ibus` 前端。Mutter 没实现 `zwp_input_method_v2`，但它实现了 IBus 这条完全不同的路，见「第三条路」 |
+| deepin (DDE) | ✅ | 自带 fcitx5 分支，走 `--dbus` 前端即可；会话类型是 X11 时 Wayland 前端自动不启用 |
 | GTK3 / GTK4 / Qt / Electron 应用 | ✅ | 走 `zwp_text_input_v3`；设了 `QT_IM_MODULE`/`GTK_IM_MODULE` 的 X11/XWayland 应用改由 DBus 前端接（见下） |
 | XWayland 应用 / xterm | ❌ | 不在协议覆盖范围内（要用只能走 XIM，那是框架的路子；KDE 上同理，KWin 只为 wl_surface 建上下文） |
 
@@ -274,6 +275,61 @@ ibus engine xime                 # 切到 xime
 ibus engine                      # 看当前引擎
 ibus list-engine | grep -A2 中文  # 看 xime 有没有被注册上
 ```
+
+### 按应用分默认输入法（KDE / GNOME / Hyprland / deepin）
+
+终端里想默认英文、聊天软件里想默认中文。在 `~/.config/xime/config.ini` 写：
+
+```ini
+[apps]
+konsole       = en
+kate          = en
+code*         = en
+code-insiders = zh
+workbuddy     = zh
+```
+
+规则命中后，该应用**首次**聚焦用这个默认值；用户在里面手动切过中英，结果会被
+记住（`~/.local/state/xime/app-modes.tsv`），下次聚焦恢复上次状态。优先级是
+**记忆 > `[apps]` 规则 > 全局**。多条规则同时命中取最具体的那条（精确名 >
+长前缀 > 短前缀，与书写顺序无关——`[apps]` 的键按散列表存，顺序本来就不稳定）。
+
+```sh
+xime --app-modes            # 看规则与已记住的状态
+xime --app-name             # 排查：当前应用名、来源、最终会用的模式
+xime --app-name --watch 10  # 边切窗口边看推送（不抢键盘，只监听）
+xime --clear-app-modes      # 清空记忆
+```
+
+**难点在这儿**：Wayland 的 `zwp_input_method_v1/v2` 在 activate 时只告诉「有个输入框
+活了」，**不告诉是哪个应用**；IBus 协议同样没有这个字段。所以各桌面得各找门路：
+
+| 环境 | 应用名从哪来 | 要装东西吗 |
+|---|---|---|
+| **Hyprland** | 直连合成器 IPC socket（与 `hyprctl activewindow` 同一个请求） | 不要 |
+| **KDE**（带 fcitx5 模块的应用） | `CreateInputContext` 的 `program` | 不要 |
+| **KDE**（Wayland 原生应用） | KWin 脚本 `callDBus` 推给 `org.xime.Focus` | `xime --install-app-hooks` |
+| **GNOME** | Shell 扩展推给 `org.xime.Focus` | `xime --install-app-hooks`（需重新登录） |
+| **deepin** | 自带 fcitx5 分支，走 `program` | 不要 |
+| **X11 会话 / XWayland** | `_NET_ACTIVE_WINDOW` → `WM_CLASS` | 不要 |
+
+```sh
+xime --install-app-hooks     # 按当前桌面装对应组件（KDE 立即生效 / GNOME 需重新登录）
+xime --uninstall-app-hooks
+```
+
+KDE 与 GNOME 为什么非得装东西：两家都不允许普通进程知道焦点窗口是谁。KDE 的
+`org.kde.KWin.queryWindowInfo` 是给人用的（调用后鼠标变准星、要用户点一个窗口），
+`getWindowInfo` 要一个没人发放的窗口 UUID；GNOME 的
+`org.gnome.Shell.Introspect.GetWindows` 字段其实齐全（`wm-class` / `app-id` /
+`has-focus`），但有 D-Bus 发送方白名单，只放行 XDG portal，普通进程一律
+`AccessDenied`。唯一的路是让代码跑进合成器进程，主动把应用名推出来。
+
+> 踩坑记录：`org.kde.kwin.Scripting.loadScript` 收的是**脚本文件本身**
+> （`contents/code/main.js`），传包的 `metadata.json` 会被当 JS 解析并报
+> `Expected token ','`；而 `loadDeclarativeScript` 收的又必须是文件不是目录。
+> 装完可以用 `isScriptLoaded` 查——但它对普通文件脚本恒为 false，别拿它当判据，
+> 用 `xime --app-name --watch` 看有没有推送才准。
 
 ---
 
@@ -897,6 +953,57 @@ xime --osd-probe /tmp/osd.bmp 中 2    # 2 倍缩放
 | 候选窗整体比光标低 50px | layer 表面默认 `exclusive_zone=0`，被顶栏的独占区推走（Hyprland 实测 50px，正好是 `omarchy-bar-mist` 的高度） | `set_exclusive_zone(-1)`：不占位、也不被推走，边距按输出边缘算 |
 | 提示不消失、上一轮的候选条也赖在屏幕上 | 客户端不调 `DestroyIC` 直接断开时，`NameOwnerChanged` 那条清理路径只回收对象、没清 `popup_owner`。归属指向死 IC 后，`popup_hide_if_owner` 一律对不上号 → 谁都不收窗 | 断开清理时一并 `popup_forget(id)` |
 | 提示把随后弹出的候选条一起收掉 | 900ms 到点时若候选窗已接管，收窗会误伤 | 提示不登记 `popup_owner`（它不属于任何输入上下文），改用自增代号 `osd_gen` 作废自己；候选窗一出现就主动让位 |
+
+### 设置页：`xime --settings`
+
+不用手写 `config.ini` 也能改。三页：**候选窗外观**（布局 / 列数 / 主题 /
+绘制方式）、**按应用分默认输入法**（`[apps]` 规则表增删、已记住的切换一键清空）、
+**诊断**（版本、当前焦点应用、桌面组件装没装、配置文件路径）。改完立刻生效
+（配置热重载），底栏 `Ctrl+S` 保存、`Esc` 关窗；有未保存改动时先提示一次，
+再按一次才丢弃——避免手滑。
+
+```sh
+xime --settings                          # 开窗口
+xime --settings --print                  # 无 GUI 环境：把当前设置打出来
+xime --settings --print-theme            # 当前桌面算出来的颜色与度量
+xime --settings --set xime.layout=grid   # 脚本改一项，可重复给
+xime --settings --set apps='konsole:en,code*:en'
+```
+
+**观感怎么"像原生"**：不做真原生（GTK4/Qt/DTK 三套工具包互斥，与静态单文件
+分发直接冲突，且四个桌面都不接受第三方嵌进系统设置）。落点是两层：
+
+1. **令牌**——按当前桌面读系统配色与强调色（KDE 读 `kdeglobals`、GNOME 读
+   `gsettings`、其余读 `gtk-3.0/4.0/settings.ini`），再套各家的控件度量：
+   Breeze 圆角 4 / 行高 36，Adwaita 圆角 12 / 行高 48 / 胶囊开关，DDE 圆角 8 +
+   `#0081ff`。`--print-theme` 可以直接看算出来的值。
+2. **标题栏**——先向合成器要服务端装饰（`zxdg-decoration`，mode 枚举是
+   **1=客户端 / 2=服务端**，写反了表现为两边都不画）。KDE 会回 2，于是用
+   Breeze 原生标题栏；回 1 或没有这个 global（sway / Hyprland）就切自绘标题栏，
+   拖动走 `xdg_toplevel.move`。`XIME_DECORATION=client` 可强制自绘，便于排障。
+
+**保存是增量 patch，不是重写**：`config.ini` 是手写的，里面有注释、别的段、
+别人的配置。保存时只替换改动的那几行，找不到键就插到该段末尾，段不存在才追加；
+写盘前备份 `config.ini.bak`，用 `tmp` + `rename` 原子落盘。整个文件重写一次
+就等于把用户写的东西全抹了，这是设置界面最容易造成真实损失的地方。
+
+**换 UI 框架的接缝**在 `src/settings/` 这四层：
+
+```text
+schema.rs   有哪些项（const 数据，无 UI 类型）
+   ↓
+model.rs    唯一真相：读 ini、校验、增量写回
+   ↓
+form.rs     FormModel：与 UI 无关的表单快照 + Action
+   ↓
+view.rs     View / Controller 两个 trait  ← 换框架只动这以下
+   ↓
+view_slint.rs / 将来的 gtk.rs、qt.rs、web.rs
+```
+
+判断标准很简单：新写一个后端时，上面四层能不能一行不改。文本后端
+`PrintView` 只有几十行，却完整跑通「读设置 → 生成表单 → 渲染」，就是拿它
+验证中间表示够不够用的。
 
 ### 外观配置：直接吃 fcitx5 的 theme.conf
 
