@@ -37,6 +37,9 @@ fi
 FCITX=${FCITX_BIN:-/usr/bin/fcitx5}
 XIME_UNIT=xime.service
 LOG=${XDG_STATE_HOME:-${HOME}/.local/state}/xime.log
+# xime-both 启动时会写这个用户级服务文件（压过系统里指向真 fcitx5 的同名文件）。
+# 切到 fcitx5 时必须删掉，否则 D-Bus 激活会把 xime 又拉回来。
+DBUS_SERVICE="${XDG_DATA_HOME:-${HOME}/.local/share}/dbus-1/services/org.fcitx.Fcitx5.service"
 
 say() { printf '%s\n' "$*"; }
 # 走 stderr：这些提示出现在被 $(...) 捕获的函数里（如 kde_xime_desktop），
@@ -197,6 +200,12 @@ stop_xime() {
         i=$((i + 1))
         sleep 0.2
     done
+    # 进程都退了，但用户级 D-Bus 服务文件还指着 xime：应用下一次按键会把它激活
+    # 回来，fcitx5 永远抢不到 org.fcitx.Fcitx5，表现成「切了但没生效」。
+    if [ -e "$DBUS_SERVICE" ]; then
+        rm -f "$DBUS_SERVICE" 2>/dev/null || true
+        say "  已移除用户级 D-Bus 服务文件（让 fcitx5 接管服务名）"
+    fi
 }
 
 start_fcitx5() {
