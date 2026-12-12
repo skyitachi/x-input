@@ -37,6 +37,15 @@ const IM_PATH: &str = "/org/freedesktop/portal/inputmethod";
 const CONTROLLER_PATH: &str = "/controller";
 const IC_PREFIX: &str = "/org/freedesktop/portal/inputcontext";
 const SERVICE_MAIN: &str = "org.fcitx.Fcitx5";
+
+/// 实际占用的主服务名。
+///
+/// 默认就是 `SERVICE_MAIN`；`XIME_FCITX_NAME` 允许起一个**隔离实例**：排查候选窗
+/// 这类问题时需要开 verbose 观察，但真实服务名被工作实例占着，抢不到就起不来，
+/// 又不能用 pkill 打断用户正在用的那份。给个别的名字就能并行跑一份不受干扰的。
+fn service_main_name() -> String {
+    std::env::var("XIME_FCITX_NAME").unwrap_or_else(|_| SERVICE_MAIN.to_string())
+}
 /// fcitx5 会同时占这个老名字，客户端两种都可能查
 const SERVICE_LEGACY: &str = "org.fcitx.Fcitx-0";
 
@@ -53,7 +62,13 @@ struct InputContext {
 }
 
 impl InputContext {
-    fn new(id: u32, global: Arc<Global>, variant: Variant) -> InputContext {
+    fn new(
+        id: u32,
+        global: Arc<Global>,
+        variant: Variant,
+        program: Option<String>,
+        chinese_override: Option<bool>,
+    ) -> InputContext {
         let mut engine = Engine::new();
         engine.set_variant(variant);
         InputContext {
@@ -68,6 +83,8 @@ impl InputContext {
                 shift_pending: false,
                 last_consumed: false,
                 cursor: None,
+                chinese_override,
+                program,
             }),
         }
     }
@@ -126,9 +143,16 @@ impl InputContext {
     async fn focus_in(&self) {
         // 只记状态，绝不在这里清组字/推空 UI：微信每敲一个键都会发一次
         // FocusIn，清一次就等于把用户正在打的拼音抹掉。
-        if let Ok(mut st) = self.inner.lock() {
-            st.focused = true;
-        }
+        let ov = match self.inner.lock() {
+            Ok(mut st) => {
+                st.focused = true;
+                st.chinese_override
+            }
+            Err(_) => None,
+        };
+        // 告诉全局「现在焦点在哪个状态的应用上」，状态栏/切换提示据此显示。
+        // 注意：FocusIn 可能每键都来，这里只写一个 Option，代价可忽略。
+        self.global.set_active_override(ov);
         self.global.log(&format!("ic{} FocusIn", self.id));
     }
 
@@ -138,6 +162,8 @@ impl InputContext {
             st.reset_all();
             st.shift_pending = false;
         }
+        // 焦点离开后不再有「活跃应用」的概念，显示回到全局状态
+        self.global.set_active_override(None);
         // 自绘窗口不归客户端管，失焦得自己收——但**只能收自己的**。
         // 候选窗是进程级唯一的，多个输入上下文（终端、浏览器、启动器各一个）
         // 同时存在时，任一失焦都收窗会把别人正在显示的候选条一起抹掉，
@@ -250,8 +276,8 @@ impl InputContext {
         let mut leftover: Option<String> = None;
         let toggled = self.shift_released(keyval, release);
         if toggled {
-            self.global.toggle();
             if let Ok(mut st) = self.inner.lock() {
+                // 先取残余组字串，再切模式（toggle_mode 不清引擎，顺序无碍）
                 let s = if st.engine.active() {
                     st.engine.input.clone()
                 } else if st.en.active() {
@@ -263,6 +289,8 @@ impl InputContext {
                 if !s.is_empty() {
                     leftover = Some(s);
                 }
+                // 带 per-app 覆盖时只翻本地并记忆，否则翻全局
+                crate::session::toggle_mode(&self.global, &mut st);
             }
             // 在光标处闪一下「中 / EN」。放在锁外调用：flash 内部要拿 Global 的锁，
             // 且它会起一条 900 ms 的收回线程，不该压在这个上下文的互斥量里。
@@ -365,6 +393,12 @@ impl InputContext {
         self.global.inner.lock().map(|g| g.verbose).unwrap_or(false)
     }
 
+    /// 本上下文的有效中英状态：有 per-app 覆盖用它，否则跟随全局。
+    fn effective_chinese(&self) -> bool {
+        let ov = self.inner.lock().ok().and_then(|st| st.chinese_override);
+        ov.unwrap_or_else(|| self.global.chinese())
+    }
+
     /// Shift 单击切换中英：按下时已记 shift_pending，这里判断松开
     fn shift_released(&self, keyval: u32, release: bool) -> bool {
         if !release || (keyval != KS_SHIFT_L && keyval != KS_SHIFT_R) {
@@ -429,17 +463,33 @@ impl InputContext {
     async fn push_ui_client(&self, emitter: &SignalEmitter<'_>, snap: &Snapshot) {
         // 自己画候选窗时完全不发这条信号：客户端一旦收到就会画它自己那套，
         // 两边同时出窗会叠成两层。没有光标矩形（客户端没报过）则照旧交给客户端。
+        if std::env::var_os("XIME_DIAG_UI").is_some() {
+            let has_popup = self.global.popup().is_some();
+            let cursor = self.inner.lock().ok().and_then(|st| st.cursor);
+            eprintln!(
+                "xime-dbus: [diag] push_ui popup={has_popup} cursor={cursor:?} cands={} preedit={:?}",
+                snap.cands.len(),
+                snap.preedit
+            );
+        }
         if let Some((popup, rect)) = self.drawn_here() {
             if snap.cands.is_empty() {
                 self.global.popup_hide_if_owner(self.id);
             } else {
-                let mode = if self.global.chinese() {
+                let mode = if self.effective_chinese() {
                     crate::popup::Mode::Zh
                 } else {
                     crate::popup::Mode::En
                 };
                 // 先登记归属再出窗：随后任何别的上下文失焦都不会把它收掉
                 self.global.popup_claim(self.id);
+                if std::env::var_os("XIME_DIAG_UI").is_some() {
+                    eprintln!(
+                        "xime-dbus: [diag] 自绘出窗 rect={rect:?} cands={} sel={}",
+                        snap.cands.len(),
+                        snap.sel
+                    );
+                }
                 popup.show(rect, &snap.cands, snap.sel, mode);
             }
             return;
@@ -508,11 +558,21 @@ fn truncate(s: &str, n: usize) -> String {
 struct InputMethod {
     global: Arc<Global>,
     variant: Variant,
+    /// `[apps]` 规则快照，建上下文时按 program 解析默认输入法。
+    /// 配置热重载不重建这里（重建 InputMethod 需要重绑 DBus 对象），
+    /// 所以改 [apps] 后要重启 xime-dbus 才生效——面板将来可以顺带处理重启。
+    apps: Vec<crate::config::AppRule>,
+}
+
+impl InputMethod {
+    /// 按 `[apps]` 规则查某程序的默认中英状态。
+    fn apps_app_default(&self, program: &str) -> Option<bool> {
+        crate::config::match_app(&self.apps, program)
+    }
 }
 
 #[interface(name = "org.fcitx.Fcitx.InputMethod1")]
-impl InputMethod {
-    async fn create_input_context(
+impl InputMethod {    async fn create_input_context(
         &self,
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(connection)] _conn: &Connection,
@@ -521,7 +581,28 @@ impl InputMethod {
     ) -> zbus::fdo::Result<(zbus::OwnedObjectPath, Vec<u8>)> {
         let id = self.global.alloc_id();
         let path = format!("{IC_PREFIX}/{id}");
-        let ctx = InputContext::new(id, self.global.clone(), self.variant);
+
+        // 客户端在 kvs 里给 program（应用名）。有值才谈得上「按应用」，
+        // 并据此解析这个上下文的初始中英状态。
+        let program = kvs
+            .iter()
+            .find(|(k, _)| k == "program")
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty() && *v != "?");
+        let program = program.map(|s| s.to_string());
+
+        // 解析顺序：上次记住的 > [apps] 配置规则 > None（跟随全局）。
+        let chinese_override = program.as_deref().and_then(|p| {
+            crate::app_mode::get(p).or_else(|| self.apps_app_default(p))
+        });
+
+        let ctx = InputContext::new(
+            id,
+            self.global.clone(),
+            self.variant,
+            program.clone(),
+            chinese_override,
+        );
         server
             .at(path.as_str(), ctx)
             .await
@@ -533,13 +614,15 @@ impl InputMethod {
                 .register_context(owner.as_str().to_string(), path.clone());
         }
 
-        let program = kvs
-            .iter()
-            .find(|(k, _)| k == "program")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("?");
-        self.global
-            .log(&format!("CreateInputContext -> {path}（program={program}）"));
+        let prog_label = program.as_deref().unwrap_or("?");
+        let mode_note = match chinese_override {
+            Some(true) => " 默认中文",
+            Some(false) => " 默认英文",
+            None => " 跟随全局",
+        };
+        self.global.log(&format!(
+            "CreateInputContext -> {path}（program={prog_label}{mode_note}）"
+        ));
 
         let op = zbus::OwnedObjectPath::try_from(path)
             .map_err(|e| zbus::fdo::Error::Failed(format!("路径非法: {e}")))?;
@@ -619,7 +702,7 @@ impl Controller {
     /// 这里是 **6 个独立出参**（不是单个结构体）：omarchy 的状态栏直接按
     /// `info[4]` 取标签、`info[5]` 取语言，多包一层会 IndexError 把指示器打挂。
     fn current_input_method_info(&self) -> (String, String, String, String, String, String) {
-        let e = if self.global.chinese() {
+        let e = if self.global.active_chinese() {
             entry_zh()
         } else {
             entry_en()
@@ -747,25 +830,28 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
     let im = InputMethod {
         global: global.clone(),
         variant,
+        apps: cfg.apps.clone(),
     };
+
+    let svc = service_main_name();
 
     zbus::block_on(async move {
         let conn = zbus::connection::Builder::session()
-            .name(SERVICE_MAIN)
+            .name(svc.as_str())
             .serve_at(IM_PATH, im)
             .serve_at(CONTROLLER_PATH, Controller {
                 global: global.clone(),
             })
             .build()
             .await
-            .map_err(|e| format!("连上总线并申请 {SERVICE_MAIN} 失败（可能有 fcitx5 在跑）: {e}"))?;
+            .map_err(|e| format!("连上总线并申请 {svc} 失败（可能有 fcitx5 在跑）: {e}"))?;
 
         // 老名字尽力而为，失败不影响主名
         if let Err(e) = conn.request_name(SERVICE_LEGACY).await {
             eprintln!("xime-dbus: 附加服务名 {SERVICE_LEGACY} 未申请到（{e}），通常无碍");
         }
 
-        eprintln!("xime-dbus: 已接管 {SERVICE_MAIN}，等待客户端连接");
+        eprintln!("xime-dbus: 已接管 {svc}，等待客户端连接");
 
         // 监听客户端断开：NameOwnerChanged 的 new_owner 变空 = 该唯一名被总线回收，
         // 据此销毁它创建的 input context，避免 busctl tree 里残留 /inputcontext/N。
@@ -784,6 +870,14 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
             };
             if args.new_owner().is_some() {
                 continue;
+            }
+            // 自己的主服务名被回收/被顶替：这一份已经没用了——客户端再也找不到它，
+            // 而进程还活着会让 xime-both 的 start_dbus 误判「已经在跑」而拒绝重启，
+            // 结果是服务名空着、应用去激活系统 fcitx5（2026-12-12 实际踩到）。
+            // 直接退出，把位置让给能重新接管服务名的新实例。
+            if args.name().as_str() == svc {
+                eprintln!("xime-dbus: 丢失服务名 {svc}，退出以便重新接管");
+                std::process::exit(3);
             }
             let owner = args.name().as_str().to_string();
             for p in global.take_contexts(&owner) {

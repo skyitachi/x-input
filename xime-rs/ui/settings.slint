@@ -1,0 +1,688 @@
+// xime 设置界面。
+//
+// 这里的每一处尺寸、圆角、颜色都来自 `Skin`——由 Rust 侧按当前桌面算好
+// （见 src/settings/theme.rs）。文件里不写死颜色常量、不调颜色函数，
+// 这样换一套令牌就是换一个桌面的观感，将来换 UI 框架也不用重新配色。
+//
+// 两个刻意的取舍：
+//   1. 不用下拉框。选项都只有 2~4 个，分段按钮更接近 Adwaita 的 segmented
+//      control，也避开软件渲染器下弹层的不确定性。
+//   2. 表格的增删不在这一层做。Slint 的纯函数不能修改数组，所以点击只是
+//      报告「删第 i 行」/「加一行」，由 Rust 侧改数据后重新下发。
+
+// ---------------------------------------------------------------------------
+// 数据契约：与 src/settings/form.rs 的 FormModel 对应
+// ---------------------------------------------------------------------------
+
+export struct ChoiceOption {
+    id: string,
+    label: string,
+}
+
+export struct TableRow {
+    pattern: string,
+    mode: string,
+}
+
+export struct FieldData {
+    id: string,
+    label: string,
+    help: string,
+    // 0=分段选择 1=步进数字 2=表格 3=只读
+    kind: int,
+    visible: bool,
+    value: string,
+    options: [ChoiceOption],
+    // 选中项下标。由 Rust 算好——在界面里按 value 反查下标要遍历数组，
+    // 纯函数里做不划算，而且每个后端都得重写一遍。
+    selected: int,
+    num: int,
+    num-min: int,
+    num-max: int,
+    rows: [TableRow],
+}
+
+export struct ActionData {
+    id: string,
+    label: string,
+    help: string,
+}
+
+export struct GroupData {
+    id: string,
+    title: string,
+    subtitle: string,
+    fields: [FieldData],
+    actions: [ActionData],
+}
+
+export global Skin {
+    in-out property <color> bg;
+    in-out property <color> surface;
+    in-out property <color> card;
+    in-out property <color> text;
+    in-out property <color> text-dim;
+    in-out property <color> border;
+    in-out property <color> accent;
+    in-out property <color> accent-text;
+    in-out property <color> accent-hover;
+    in-out property <color> danger;
+    in-out property <color> track;
+    in-out property <color> hover;
+
+    in-out property <length> radius-window;
+    in-out property <length> radius-card;
+    in-out property <length> radius-control;
+    in-out property <length> control-h;
+    in-out property <length> row-h;
+    in-out property <length> pad;
+    in-out property <length> gap;
+    in-out property <length> font-size;
+    in-out property <length> title-size;
+    in-out property <length> body-size;
+    in-out property <length> title-h;
+    in-out property <bool> switch-capsule;
+}
+
+// ---------------------------------------------------------------------------
+// 标题栏（客户端装饰）
+// ---------------------------------------------------------------------------
+//
+// 为什么不靠合成器画：桌面装饰要走 zxdg-decoration，KDE 会答应 server_side
+// 却不一定真画，sway / Hyprland 干脆没有服务端装饰这条路。自己画就四个桌面
+// 一个样，而且能跟着 Skin 的度量走（Breeze 细、Adwaita 厚）。
+// 拖动交给 xdg_toplevel.move：我们只上报「开始拖」，位移由合成器算。
+
+component WindowButton inherits Rectangle {
+    in property <string> glyph;
+    callback clicked();
+
+    width: Skin.control-h;
+    height: Skin.control-h;
+    border-radius: Skin.radius-control;
+    background: wta.has-hover ? Skin.hover : transparent;
+
+    Text {
+        text: root.glyph;
+        color: Skin.text;
+        font-size: Skin.body-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: parent.width;
+        height: parent.height;
+    }
+    wta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component TitleBar inherits Rectangle {
+    in property <string> text;
+    callback drag-requested();
+    callback close-requested();
+
+    height: Skin.title-h;
+    background: Skin.surface;
+
+    // 拖动区铺满整条，关闭按钮盖在上面（后声明的在上层）。
+    // 只在「按下那一下」报一次：合成器接到 move 就接管整个拖动过程，
+    // 每次移动都报一遍是白发消息。
+    ta := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.drag-requested();
+            }
+        }
+    }
+
+    // 一条分隔线。标题栏和卡片同色，没有它就看不出窗口从哪儿开始。
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        width: parent.width;
+        background: Skin.border;
+    }
+
+    HorizontalLayout {
+        padding-left: Skin.pad;
+        padding-right: Skin.pad / 2;
+        spacing: Skin.gap;
+        Text {
+            text: root.text;
+            color: Skin.text;
+            font-size: Skin.body-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        WindowButton {
+            glyph: "✕";
+            clicked => { root.close-requested(); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 基础控件
+// ---------------------------------------------------------------------------
+
+/// 分段选择器。选中块按选项数等分。
+component Segmented inherits Rectangle {
+    in property <[ChoiceOption]> options;
+    in property <string> value;
+    in property <int> selected;
+    callback pick(string);
+
+    height: Skin.control-h;
+    width: Math.max(96px, options.length * 72px + 4px);
+    border-radius: Skin.radius-control;
+    background: Skin.track;
+
+    // 选中块：位置由 selected 决定，动一下有点动画但不夸张
+    sel-rect := Rectangle {
+        y: 2px;
+        height: parent.height - 4px;
+        width: (parent.width - 4px) / Math.max(1, root.options.length);
+        x: 2px + root.selected * ((parent.width - 4px) / Math.max(1, root.options.length));
+        border-radius: Math.max(0px, Skin.radius-control - 2px);
+        background: Skin.accent;
+        animate x { duration: 120ms; easing: ease-out; }
+        visible: root.options.length > 0;
+    }
+
+    HorizontalLayout {
+        for opt in options: Rectangle {
+            horizontal-stretch: 1;
+            background: transparent;
+            Text {
+                text: opt.label;
+                color: root.value == opt.id ? Skin.accent-text : Skin.text;
+                font-size: Skin.body-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                clicked => { root.pick(opt.id); }
+            }
+        }
+    }
+}
+
+/// 步进数字（列数这类小范围整数）。范围本来就窄，点两下比选中再打字快。
+component Stepper inherits Rectangle {
+    in property <int> value;
+    in property <int> min;
+    in property <int> max;
+    callback step(int);
+
+    height: Skin.control-h;
+    width: 104px;
+    border-radius: Skin.radius-control;
+    background: Skin.track;
+
+    HorizontalLayout {
+        Rectangle {
+            width: 32px;
+            background: minus-ta.has-hover ? Skin.hover : transparent;
+            border-radius: Skin.radius-control;
+            Text {
+                text: "−";
+                color: root.value <= root.min ? Skin.text-dim : Skin.text;
+                font-size: Skin.font-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            minus-ta := TouchArea {
+                clicked => { if (root.value > root.min) { root.step(-1); } }
+            }
+        }
+        Text {
+            text: root.value;
+            color: Skin.text;
+            font-size: Skin.font-size;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Rectangle {
+            width: 32px;
+            background: plus-ta.has-hover ? Skin.hover : transparent;
+            border-radius: Skin.radius-control;
+            Text {
+                text: "+";
+                color: root.value >= root.max ? Skin.text-dim : Skin.text;
+                font-size: Skin.font-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            plus-ta := TouchArea {
+                clicked => { if (root.value < root.max) { root.step(1); } }
+            }
+        }
+    }
+}
+
+/// 文字按钮。`primary` 用强调色填充，其余是描边。
+/// 宽度由调用方给，免得去量文字宽度（那会跟 Text 的 width 形成循环依赖）。
+component PushButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <length> minw: 64px;
+    callback clicked();
+
+    height: Skin.control-h;
+    width: Math.max(minw, label-text.preferred-width + 24px);
+    border-radius: Skin.radius-control;
+    background: !enabled ? Skin.track
+        : primary ? (ta.has-hover ? Skin.accent-hover : Skin.accent)
+        : (ta.has-hover ? Skin.hover : transparent);
+    border-width: primary ? 0px : 1px;
+    border-color: Skin.border;
+
+    label-text := Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        color: !root.enabled ? Skin.text-dim : root.primary ? Skin.accent-text : Skin.text;
+        font-size: Skin.body-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 表单行
+// ---------------------------------------------------------------------------
+
+/// 一项设置。`kind` 决定右半边画什么，标题与说明共用。
+component FieldRow inherits VerticalLayout {
+    in property <FieldData> f;
+    callback set-value(string, string);
+    callback set-number(string, int);
+    callback table-add(string, string, string);
+    callback table-remove(string, int);
+
+    // 新增规则行的局部状态。每个 FieldRow 各有一份，只有表格行会用到。
+    property <string> new-name: "";
+    property <string> new-mode: "en";
+
+    spacing: 3px;
+    padding-bottom: Skin.gap;
+
+    // 标题行：左标题，右控件。
+    //
+    // 这里用条件元素（`if ... : Element`）而不是 `visible: false`：
+    // 在布局里 `visible: false` 的元素仍然参与尺寸计算，第一版就是因为
+    // 这个把每个设置行撑到了 200 多像素高，行与行之间一片空白。
+    // 条件元素为假时压根不生成，自然不占位。
+    HorizontalLayout {
+        spacing: Skin.gap;
+
+        Text {
+            text: f.label;
+            color: Skin.text;
+            font-size: Skin.font-size;
+            vertical-alignment: center;
+            min-width: 108px;
+        }
+
+        Rectangle { horizontal-stretch: 1; background: transparent; }
+
+        if f.kind == 0 : Segmented {
+            options: f.options;
+            value: f.value;
+            selected: f.selected;
+            pick(v) => { root.set-value(f.id, v); }
+        }
+
+        if f.kind == 1 : Stepper {
+            value: f.num;
+            min: f.num-min;
+            max: f.num-max;
+            step(d) => { root.set-number(f.id, f.num + d); }
+        }
+
+        if f.kind == 3 : Text {
+            text: f.value;
+            color: Skin.text-dim;
+            font-size: Skin.body-size;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+        }
+    }
+
+    if f.help != "" : Text {
+        width: parent.width;
+        text: f.help;
+        color: Skin.text-dim;
+        font-size: Skin.body-size;
+        wrap: word-wrap;
+    }
+
+    // 表格（[apps] 规则）。同样用条件元素，理由见上面标题行那段注释。
+    if f.kind == 2 : VerticalLayout {
+        spacing: 2px;
+        padding-top: 4px;
+
+        for r[i] in f.rows: Rectangle {
+            height: 28px;
+            // 斑马纹：Slint 里取模要用 Math.mod，`%` 对 int 不认
+            background: Math.mod(i, 2) == 0 ? Skin.track : transparent;
+            border-radius: Skin.radius-control;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 4px;
+                spacing: 8px;
+
+                Text {
+                    text: r.pattern;
+                    color: Skin.text;
+                    font-size: Skin.body-size;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: r.mode;
+                    color: r.mode == "zh" ? Skin.accent : Skin.text-dim;
+                    font-size: Skin.body-size;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 22px;
+                    border-radius: Skin.radius-control;
+                    background: del.has-hover ? Skin.hover : transparent;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "×";
+                        color: Skin.text-dim;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    del := TouchArea {
+                        clicked => { root.table-remove(f.id, i); }
+                    }
+                }
+            }
+        }
+
+        // 新增一行
+        HorizontalLayout {
+            height: Skin.control-h;
+            spacing: 6px;
+            padding-top: 4px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: Skin.control-h;
+                border-radius: Skin.radius-control;
+                background: Skin.track;
+                border-width: name-input.has-focus ? 1px : 0px;
+                border-color: Skin.accent;
+
+                // 没有内容时给一行浅色提示。不用 placeholder 属性，
+                // 各版本 Slint 对这个属性的支持不稳定。
+                Text {
+                    visible: root.new-name == "";
+                    x: 9px;
+                    text: "程序名，如 konsole 或 code*";
+                    color: Skin.text-dim;
+                    font-size: Skin.body-size;
+                    vertical-alignment: center;
+                }
+
+                name-input := TextInput {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text <=> root.new-name;
+                    color: Skin.text;
+                    font-size: Skin.body-size;
+                    single-line: true;
+                }
+            }
+
+            PushButton {
+                label: root.new-mode == "zh" ? "中文" : "英文";
+                minw: 60px;
+                clicked => { root.new-mode = root.new-mode == "zh" ? "en" : "zh"; }
+            }
+
+            PushButton {
+                label: "添加";
+                primary: true;
+                minw: 60px;
+                enabled: root.new-name != "";
+                clicked => {
+                    root.table-add(f.id, root.new-name, root.new-mode);
+                    root.new-name = "";
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 主窗口
+// ---------------------------------------------------------------------------
+
+component NavButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    height: 38px;
+    border-radius: Skin.radius-control;
+    background: active ? Skin.accent : (ta.has-hover ? Skin.hover : transparent);
+
+    Text {
+        x: Skin.pad;
+        text: root.label;
+        color: root.active ? Skin.accent-text : Skin.text;
+        font-size: Skin.font-size;
+        vertical-alignment: center;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component SettingsWindow inherits Window {
+    in property <[GroupData]> groups;
+    in-out property <int> current: 0;
+    in property <string> status-text: "";
+    in property <bool> status-ok: true;
+    in property <bool> dirty: false;
+    // 合成器给了服务端装饰（原生标题栏）时置 false：那就用它的，
+    // 自己再画一条就是双标题栏。协商结果见 window.rs 的 decoration configure。
+    in property <bool> custom-titlebar: true;
+
+    callback set-value(string, string);
+    callback set-number(string, int);
+    callback table-add(string, string, string);
+    callback table-remove(string, int);
+    callback run-action(string);
+    callback drag-requested();
+    callback save-requested();
+    callback revert-requested();
+    callback close-requested();
+
+    title: "xime 设置";
+    width: 720px;
+    height: 620px;
+    // 不做 min-width：给了固定 width 就不能再给 min-width（Slint 会报
+    // "Cannot specify both"）。窗口尺寸由 Rust 侧的外壳决定，这里只是初值。
+    background: Skin.bg;
+
+    VerticalLayout {
+        if root.custom-titlebar : TitleBar {
+            text: root.title;
+            drag-requested => { root.drag-requested(); }
+            close-requested => { root.close-requested(); }
+        }
+
+        // 主体
+        HorizontalLayout {
+            padding: Skin.pad;
+            spacing: Skin.pad;
+
+            // 左侧导航
+            VerticalLayout {
+                width: 168px;
+                spacing: 2px;
+
+                // 用 layout 的 padding 而不是给 Text 设 x：在 VerticalLayout 里
+                // 设 x 会被拉伸的宽度推过边界（Slint 会警告）。
+                HorizontalLayout {
+                    height: 26px;
+                    padding-left: 8px;
+                    Text {
+                        text: "设置";
+                        color: Skin.text-dim;
+                        font-size: Skin.body-size;
+                        vertical-alignment: center;
+                    }
+                }
+
+                for g[i] in groups: NavButton {
+                    label: g.title;
+                    active: i == root.current;
+                    clicked => { root.current = i; }
+                }
+
+                Rectangle { vertical-stretch: 1; background: transparent; }
+
+                Text {
+                    text: "改动保存在 ~/.config/xime/config.ini";
+                    color: Skin.text-dim;
+                    font-size: Skin.body-size - 1px;
+                    wrap: word-wrap;
+                }
+            }
+
+            // 右侧内容。ScrollView 自身不吃圆角与背景，
+            // 所以套一层 Rectangle 当卡片。
+            Rectangle {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                background: Skin.card;
+                border-radius: Skin.radius-card;
+                border-width: 1px;
+                border-color: Skin.border;
+
+                // 用内置的 Flickable 而不是 std-widgets 的 ScrollView：
+                // ScrollView 会拖进 Slint 的图片解码 feature，而本项目
+                // 特意关掉了 default-features（静态链接、控体积）。
+                Flickable {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    // Slint 1.19 起这两个属性叫 content-*（viewport-* 已弃用）
+                    content-width: self.width;
+                    content-height: content-col.preferred-height;
+
+                    content-col := VerticalLayout {
+                        padding: Skin.pad;
+                        width: parent.width;
+                        spacing: 0px;
+
+                        // 只渲染当前页，不用「全部生成 + visible 切换」：
+                        // Slint 的布局里不可见的元素照样占位，三个页签会叠成
+                        // 三倍高度，把当前页顶到中间去（踩过）。
+                        // 数组下标越界在 Slint 里返回默认值、不会崩，
+                        // 所以 groups 为空时这里也是安全的。
+                        VerticalLayout {
+                            spacing: Skin.gap;
+
+                            Text {
+                                text: root.groups[root.current].title;
+                                color: Skin.text;
+                                font-size: Skin.title-size;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.groups[root.current].subtitle;
+                                color: Skin.text-dim;
+                                font-size: Skin.body-size;
+                                wrap: word-wrap;
+                            }
+
+                            for f in root.groups[root.current].fields: FieldRow {
+                                f: f;
+                                set-value(id, v) => { root.set-value(id, v); }
+                                set-number(id, n) => { root.set-number(id, n); }
+                                table-add(id, p, m) => { root.table-add(id, p, m); }
+                                table-remove(id, i2) => { root.table-remove(id, i2); }
+                            }
+
+                            for a in root.groups[root.current].actions: HorizontalLayout {
+                                spacing: Skin.gap;
+                                PushButton {
+                                    label: a.label;
+                                    clicked => { root.run-action(a.id); }
+                                }
+                                Text {
+                                    text: a.help;
+                                    color: Skin.text-dim;
+                                    font-size: Skin.body-size;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 底部操作条
+        Rectangle {
+            height: 1px;
+            background: Skin.border;
+        }
+        HorizontalLayout {
+            padding-left: Skin.pad;
+            padding-right: Skin.pad;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: Skin.gap;
+
+            Text {
+                text: root.status-text;
+                color: root.status-ok ? Skin.text-dim : Skin.danger;
+                font-size: Skin.body-size;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: "Ctrl+S 保存 · Esc 关闭";
+                color: Skin.text-dim;
+                font-size: Skin.body-size - 1px;
+                vertical-alignment: center;
+            }
+
+            PushButton {
+                label: "撤销";
+                enabled: root.dirty;
+                clicked => { root.revert-requested(); }
+            }
+            PushButton {
+                label: "保存";
+                primary: true;
+                enabled: root.dirty;
+                clicked => { root.save-requested(); }
+            }
+            PushButton {
+                label: "关闭";
+                clicked => { root.close-requested(); }
+            }
+        }
+    }
+}

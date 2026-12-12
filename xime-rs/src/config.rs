@@ -262,7 +262,9 @@ fn fcitx_dirs() -> Vec<PathBuf> {
     v
 }
 
-fn xime_config_dir() -> Option<PathBuf> {
+/// 用户配置目录（`$XDG_CONFIG_HOME/xime`）。设置页保存时只写这里，
+/// 绝不碰 `/etc/xime`——那是发行版打包的位置，普通用户也没有写权限。
+pub fn config_dir() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("XDG_CONFIG_HOME") {
         return Some(PathBuf::from(h).join("xime"));
     }
@@ -345,7 +347,7 @@ pub fn resolve_theme(spec: &str) -> Option<Theme> {
         });
     }
     // 当成名字：先找 xime 主题目录，再找 fcitx
-    if let Some(dir) = xime_config_dir() {
+    if let Some(dir) = config_dir() {
         for ext in ["ini", "conf"] {
             let p = dir.join("themes").join(format!("{spec}.{ext}"));
             if let Ok(text) = std::fs::read_to_string(&p) {
@@ -380,7 +382,9 @@ pub enum PopupBackend {
 }
 
 impl PopupBackend {
-    fn parse(s: &str) -> Option<PopupBackend> {
+    /// 从配置里的字符串还原。设置页写回的是 `label()` 的那个词，
+    /// 所以这里必须跟 `label()` 一一对应。
+    pub fn parse(s: &str) -> Option<PopupBackend> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" | "" | "self" | "1" | "true" | "yes" | "on" => Some(PopupBackend::Auto),
             "layer" | "layer-shell" | "wayland" => Some(PopupBackend::Layer),
@@ -400,14 +404,70 @@ impl PopupBackend {
     }
 }
 
+/// 一条「按应用设默认输入法」的规则。
+///
+/// `pattern` 已转小写；以 `*` 结尾时表示前缀匹配（`code*` 命中 code / code-insiders）。
+/// `chinese` 为目标状态：true=中文，false=英文。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppRule {
+    pub pattern: String,
+    pub chinese: bool,
+}
+
+impl AppRule {
+    /// 判断这条规则是否命中某个程序名。程序名先转小写并只取 basename。
+    pub(crate) fn matches(&self, program_lc: &str) -> bool {
+        if let Some(prefix) = self.pattern.strip_suffix('*') {
+            program_lc.starts_with(prefix)
+        } else {
+            self.pattern == program_lc
+        }
+    }
+
+    /// 规则的具体度，越大越优先。精确名永远压过通配；同为通配时前缀更长的更具体。
+    ///
+    /// 有了它，`code-insiders=zh` 和 `code*=en` 同时存在时，`code-insiders`
+    /// 一定取中文——与两条规则在配置里的先后无关。
+    fn specificity(&self) -> (bool, usize) {
+        match self.pattern.strip_suffix('*') {
+            Some(prefix) => (false, prefix.len()),
+            None => (true, self.pattern.len()),
+        }
+    }
+}
+
+/// 在一组规则里按程序名求默认中英状态。程序名取 basename、转小写；
+/// 命中多条时取**最具体**的那条（精确名 > 长前缀 > 短前缀）。
+///
+/// 这里刻意不按出现顺序取首条：`[apps]` 的键是按散列表存的，迭代顺序不稳定，
+/// 靠顺序决定优先级会让重叠规则的结果随机。
+pub fn match_app(apps: &[AppRule], program: &str) -> Option<bool> {
+    // 归一化统一走 app_name::normalize：四种来源（fcitx5 program / KWin 推送 /
+    // Hyprland class / X11 WM_CLASS）给的形态不一样，规则匹配前必须先拉平，
+    // 否则同一应用在不同桌面上要写不同规则。
+    let lc = crate::app_name::normalize(program);
+    if lc.is_empty() {
+        return None;
+    }
+    apps.iter()
+        .filter(|r| r.matches(&lc))
+        .max_by_key(|r| r.specificity())
+        .map(|r| r.chinese)
+}
+
 /// 最终生效的设置
-#[derive(Clone, Debug)]
+///
+/// `PartialEq` 是给设置页做脏判定的：保存前拿当前值跟基线比一次，
+/// 没变就不写盘，免得只点了一下开关又关回去也去备份一次配置。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub layout: Layout,
     pub cols: usize,
     pub theme: Theme,
     /// 候选窗由谁画、用哪个后端
     pub popup_backend: PopupBackend,
+    /// 按应用设默认输入法的规则（`[apps]` 段），解析后按程序名排序
+    pub apps: Vec<AppRule>,
 }
 
 impl Default for Settings {
@@ -417,13 +477,14 @@ impl Default for Settings {
             cols: 3,
             theme: Theme::light(),
             popup_backend: PopupBackend::Auto,
+            apps: Vec::new(),
         }
     }
 }
 
 impl Settings {
     /// 叠一份配置文件
-    fn apply(&mut self, ini: &Ini, base: &Path) {
+    pub(crate) fn apply(&mut self, ini: &Ini, base: &Path) {
         if let Some(v) = ini.get("xime", "layout") {
             if let Some(l) = Layout::parse(v) {
                 self.layout = l;
@@ -444,6 +505,26 @@ impl Settings {
             } else if let Some(t) = resolve_theme(v) {
                 self.theme = t;
             }
+        }
+        // 按应用设默认输入法：[apps] 段的 key 是程序名（可尾通配），value 是 zh/en
+        if let Some(sec) = ini.map.get("apps") {
+            for (prog, val) in sec {
+                let chinese = match val.trim().to_ascii_lowercase().as_str() {
+                    "zh" | "chinese" | "cn" | "1" | "true" | "yes" => true,
+                    "en" | "english" | "0" | "false" | "no" => false,
+                    other => {
+                        eprintln!("xime: [apps] {prog}={other} 无法识别，可选 zh/en");
+                        continue;
+                    }
+                };
+                self.apps.push(AppRule {
+                    pattern: prog.trim().to_ascii_lowercase(),
+                    chinese,
+                });
+            }
+            // 键来自散列表，顺序不稳定；排一下让 `--app-modes` 输出可读且可 diff。
+            // 匹配优先级由 AppRule::specificity 决定，与此顺序无关。
+            self.apps.sort_by(|a, b| a.pattern.cmp(&b.pattern));
         }
         // 配置文件里直接写颜色/度量也是合法的（覆盖当前主题）
         if ini.map.contains_key("colors") {
@@ -487,6 +568,12 @@ impl Settings {
         }
     }
 
+    /// 按程序名查 `[apps]` 规则。程序名取 basename、转小写后再匹配；
+    /// 命中多条时取最先出现的那条（配置文件靠后叠加，且后写的分段覆盖前面的）。
+    pub fn app_default(&self, program: &str) -> Option<bool> {
+        match_app(&self.apps, program)
+    }
+
     /// 读全局配置：系统 → 用户 → 环境变量
     pub fn load() -> Settings {
         let mut s = Settings::default();
@@ -494,7 +581,7 @@ impl Settings {
         if let Some(ini) = Ini::load(Path::new("/etc/xime/config.ini")) {
             s.apply(&ini, Path::new("/etc/xime"));
         }
-        if let Some(dir) = xime_config_dir() {
+        if let Some(dir) = config_dir() {
             if let Some(ini) = Ini::load(&dir.join("config.ini")) {
                 s.apply(&ini, &dir);
             }
@@ -521,7 +608,7 @@ impl Settings {
 /// 会被热重载监视的配置文件
 pub fn watched_paths() -> Vec<PathBuf> {
     let mut v = vec![PathBuf::from("/etc/xime/config.ini")];
-    if let Some(dir) = xime_config_dir() {
+    if let Some(dir) = config_dir() {
         v.push(dir.join("config.ini"));
     }
     v
@@ -605,6 +692,62 @@ mod tests {
         // 没写的 key 保持内置默认
         assert_eq!(t.metrics.pad_x, 20);
         assert_eq!(t.metrics.pad_y, Metrics::default().pad_y);
+    }
+
+    #[test]
+    fn apps_section_exact_and_wildcard() {
+        let ini = Ini::parse(
+            "[apps]\n\
+             konsole = en\n\
+             WorkBuddy = zh\n\
+             code* = en\n",
+        );
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        assert_eq!(s.app_default("konsole"), Some(false));
+        assert_eq!(s.app_default("/usr/bin/konsole"), Some(false));
+        assert_eq!(s.app_default("WorkBuddy"), Some(true));
+        assert_eq!(s.app_default("workbuddy"), Some(true));
+        // 尾通配
+        assert_eq!(s.app_default("code-insiders"), Some(false));
+        // 没配的返回 None，调用方回退全局
+        assert_eq!(s.app_default("kate"), None);
+    }
+
+    #[test]
+    fn apps_exact_beats_wildcard_regardless_of_order() {
+        // 精确名必须压过通配，且与两条规则谁先写无关（散列表顺序不稳定）
+        let ini = Ini::parse(
+            "[apps]\n\
+             code* = en\n\
+             code-insiders = zh\n",
+        );
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        assert_eq!(s.app_default("code-insiders"), Some(true), "精确名优先");
+        assert_eq!(s.app_default("code"), Some(false), "只有通配命中");
+    }
+
+    #[test]
+    fn apps_longer_prefix_wins_among_wildcards() {
+        let ini = Ini::parse(
+            "[apps]\n\
+             work* = en\n\
+             workbuddy* = zh\n",
+        );
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        assert_eq!(s.app_default("workbuddy"), Some(true), "长前缀更具体");
+        assert_eq!(s.app_default("workrave"), Some(false), "短前缀兜底");
+    }
+
+    #[test]
+    fn apps_section_bad_value_skipped() {
+        let ini = Ini::parse("[apps]\nkate = maybe\ngedit = zh\n");
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        assert_eq!(s.app_default("kate"), None, "无法识别的值应跳过");
+        assert_eq!(s.app_default("gedit"), Some(true));
     }
 
     #[test]

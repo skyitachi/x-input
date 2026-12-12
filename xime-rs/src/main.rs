@@ -1,3 +1,7 @@
+mod app_hooks;
+mod app_mode;
+mod app_name;
+mod settings;
 mod ngram;
 mod config;
 mod dict;
@@ -156,6 +160,16 @@ struct Xime {
     group: u32,
     consumed: Vec<bool>,
     chinese: bool,
+    /// 当前上下文的按应用中英覆盖。`None` = 跟随全局 `chinese`。
+    ///
+    /// Wayland 的输入法协议不带应用名，这个值靠 `app_name::current()` 在
+    /// 上下文激活时解析一次（KWin 脚本 / GNOME 扩展推送，或 Hyprland / X11
+    /// 自查询）。解析不到就保持 `None`，行为与以前完全一致。
+    chinese_override: Option<bool>,
+    /// 当前上下文对应的应用名（已归一化），切换时按它落记忆。
+    program: Option<String>,
+    /// `[apps]` 规则，启动时从配置读入
+    apps: Vec<config::AppRule>,
     /// 英文模式的组字状态（前缀补全）
     en: en::EnEngine,
     /// 英文模式下完全透传按键，不做补全（回归「能用就行」的做法）
@@ -303,6 +317,9 @@ impl Xime {
                 // 显式 --en 是启动时的强制指定，优先于共享状态。
                 im_state::read().unwrap_or(true)
             },
+            chinese_override: None,
+            program: None,
+            apps: config::Settings::load().apps,
             en: en::EnEngine::new(),
             en_passthrough,
             field_passthrough: false,
@@ -346,7 +363,7 @@ impl Xime {
         if self.visible {
             let cands = self.engine.cands.clone();
             if !cands.is_empty() {
-                let mode = if self.chinese {
+                let mode = if self.eff_chinese() {
                     popup::Mode::Zh
                 } else {
                     popup::Mode::En
@@ -665,6 +682,9 @@ impl Xime {
                 self.log("activate (done)");
                 self.im_active = true;
                 self.im_pending_activate = false;
+                // 新上下文可能属于另一个应用：先定下按应用中英默认值，再重置引擎，
+                // 免得用上一个应用的模式处理第一个按键。
+                self.apply_app_mode();
                 self.engine.reset();
                 self.en.reset();
                 self.page = 0;
@@ -795,6 +815,8 @@ impl Xime {
                 self.ctx = ctx;
                 self.ctx_serial = 0;
                 self.key_serial = 0;
+                // 新上下文可能属于另一个应用：先定下按应用中英默认值
+                self.apply_app_mode();
                 self.engine.reset();
                 self.en.reset();
                 self.consumed.iter_mut().for_each(|c| *c = false);
@@ -1016,7 +1038,7 @@ impl Xime {
         // Ctrl+Shift+F：简体 / 繁体切换（与 fcitx5 同组按键）。
         // 用按键切换而不是命令行参数，是因为形态属于「随手改」的输出偏好：
         // 同一个词在不同语境下要的写法不一样，重启输入法太笨重。
-        if self.chinese && is_variant_toggle(sym, self.mods_depressed) {
+        if self.eff_chinese() && is_variant_toggle(sym, self.mods_depressed) {
             self.variant = self.variant.toggled();
             self.engine.set_variant(self.variant);
             self.page = 0;
@@ -1034,7 +1056,7 @@ impl Xime {
         }
 
         // 英文模式：独立的按键处理（前缀补全），与拼音引擎不共用
-        if !self.chinese {
+        if !self.eff_chinese() {
             return self.on_key_en(time, key, state, sym);
         }
 
@@ -1268,17 +1290,61 @@ impl Xime {
         });
     }
 
+    /// 当前**生效**的中英状态：有按应用覆盖就用覆盖，否则跟随全局。
+    ///
+    /// 所有按键分派、候选窗形态、上屏判断都必须读这个，而不是裸 `self.chinese`：
+    /// `self.chinese` 是全局态（也写进共享文件给另一前端），覆盖只属于当前应用。
+    fn eff_chinese(&self) -> bool {
+        self.chinese_override.unwrap_or(self.chinese)
+    }
+
+    /// 上下文激活时解析焦点应用名，定下本上下文的中英默认值。
+    ///
+    /// 解析顺序与 fcitx5 前端完全一致：**记住的 > `[apps]` 规则 > 全局**。
+    /// 拿不到应用名（GNOME 没装扩展、合成器不提供）就清掉覆盖，跟随全局。
+    fn apply_app_mode(&mut self) {
+        let program = crate::app_name::current();
+        let override_ = program
+            .as_deref()
+            .and_then(|p| app_mode::get(p).or_else(|| config::match_app(&self.apps, p)));
+        if let Some(p) = &program {
+            self.log(&format!(
+                "焦点应用 {p}（{}）→ {}",
+                crate::app_name::last().map(|(_, s)| s.label()).unwrap_or("-"),
+                match override_ {
+                    Some(true) => "中文",
+                    Some(false) => "英文",
+                    None => "跟随全局",
+                }
+            ));
+        }
+        self.program = program;
+        self.chinese_override = override_;
+    }
+
     fn toggle_language(&mut self) -> std::io::Result<()> {
         self.commit_selection()?;
-        self.chinese = !self.chinese;
+        // 有按应用覆盖时只翻本上下文的覆盖，并把结果记进 app-modes；
+        // 没有覆盖时翻全局，与另一前端共享（两个进程各管一半应用）。
+        match self.chinese_override {
+            Some(cur) => {
+                let now = !cur;
+                self.chinese_override = Some(now);
+                if let Some(p) = &self.program {
+                    app_mode::set(p, now);
+                }
+            }
+            None => {
+                self.chinese = !self.chinese;
+                im_state::write(self.chinese);
+            }
+        }
         self.engine.reset();
         self.en.reset();
         self.popup_hide()?;
         self.osd_flash();
-        // 通知另一个前端（DBus）：两个进程各管一半应用，状态必须一起变，
-        // 否则会出现"终端里切英文了、Qt 应用里还是中文"这种无从察觉的错位。
-        im_state::write(self.chinese);
-        self.log(if self.chinese {
+        let now = self.eff_chinese();
+        self.log(if now {
             "切换到中文模式"
         } else if self.en_passthrough {
             "切换到英文模式（直通）"
@@ -1293,7 +1359,7 @@ impl Xime {
     /// 没有独立线程：Wayland 前端是单线程 poll 循环，所以只登记到期时刻，
     /// 由主循环把超时压到最近的期限再收窗。surface 不存在时直接不闪。
     fn osd_flash(&mut self) {
-        let label = if self.chinese { "中" } else { "EN" }.to_string();
+        let label = if self.eff_chinese() { "中" } else { "EN" }.to_string();
         if self.popup_update(&[label], popup::Mode::Osd).is_ok() && self.visible {
             self.osd_deadline = Some(
                 std::time::Instant::now()
@@ -1321,7 +1387,7 @@ impl Xime {
     }
 
     fn commit_selection(&mut self) -> std::io::Result<()> {
-        if !self.chinese {
+        if !self.eff_chinese() {
             if let Some(s) = self.en.cands.first().cloned() {
                 return self.commit_text(&s);
             }
@@ -1352,7 +1418,7 @@ impl Xime {
             return Ok(());
         }
         self.selftest_done = true;
-        if !self.chinese {
+        if !self.eff_chinese() {
             self.log("selftest: 英文模式，钩子不生效");
             return Ok(());
         }
@@ -1490,7 +1556,7 @@ impl Xime {
             return Ok(());
         }
         self.maybe_reload_config();
-        if !self.chinese {
+        if !self.eff_chinese() {
             return self.refresh_en();
         }
         if self.inline_cands {
@@ -2012,7 +2078,19 @@ fn usage() {
     println!("  --probe             枚举合成器提供的全局对象");
     println!("  --bench             解码性能测试");
     println!("  --keymap-test PATH  解析一份 XKB keymap 并抽查按键");
+    println!("  --app-modes         查看 [apps] 规则与按应用记住的输入法状态");
+    println!("  --clear-app-modes   清空按应用记住的输入法状态（回到 [apps] 规则/全局默认）");
+    println!("  --app-name          排查：当前焦点应用名、来源，以及最终会用的中英模式");
+    println!("  --install-app-hooks 安装当前桌面所需的焦点推送组件（KDE 脚本 / GNOME 扩展）");
+    println!("  --uninstall-app-hooks 卸载上面的组件");
     println!("  --version           显示版本");
+    println!();
+    println!("按应用设默认输入法：在 ~/.config/xime/config.ini 写");
+    println!("  [apps]");
+    println!("  konsole = en        # 终端默认英文（支持尾通配 code* = en）");
+    println!("  workbuddy = zh      # 聊天/文档默认中文");
+    println!("  （多条命中取最具体的：精确名 > 长前缀 > 短前缀）");
+    println!("  （当前仅 fcitx5 DBus 前端能拿到程序名；Wayland/IBus 链路拿不到，跟随全局）");
 }
 
 /// 取 `--flag value` 的值
@@ -2098,6 +2176,115 @@ fn parse_frontend(args: &[String]) -> Frontend {
     }
 }
 
+/// `--app-name`：把「当前是谁在收键盘」这条链路的每一段都摊开。
+///
+/// 为什么值得单独一个命令：按应用分中英不生效时，可能卡在四个完全不同的位置
+/// （组件没装 / 推送没到 / 规则没写 / 记忆覆盖了规则），从日志里看不出来。
+/// 这里逐段显示，一眼能定位。
+fn app_name_probe() {
+    let d = app_hooks::desktop();
+    println!("桌面环境 {}", d.label());
+    for k in [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+    ] {
+        match std::env::var(k) {
+            Ok(v) if !v.is_empty() => println!("  {k}={v}"),
+            _ => println!("  {k}=（未设置）"),
+        }
+    }
+    println!();
+
+    // 1. 在跑的那个 xime 收到的推送（本进程看不到它的缓存，只能隔总线问）
+    let pushed = match app_name::remote_pushed() {
+        Ok(Some(p)) => {
+            println!("推送   {p}");
+            Some(p)
+        }
+        Ok(None) => {
+            println!("推送   xime 在跑，但还没收到推送（组件没装 / 没生效）");
+            None
+        }
+        Err(_) => {
+            println!("推送   xime 没在跑，或该进程没启用推送服务");
+            None
+        }
+    };
+
+    // 2. 本进程能直接查到的来源
+    let mut local = None;
+    for (name, hit) in app_name::probe_local() {
+        match hit {
+            Some(p) => {
+                println!("{name:<6} {p}");
+                if local.is_none() {
+                    local = Some(p);
+                }
+            }
+            None => println!("{name:<6} （拿不到）"),
+        }
+    }
+    println!();
+
+    // 3. 最终会用的模式：记忆 > [apps] 规则 > 全局
+    let Some(program) = pushed.or(local) else {
+        println!("结论   拿不到应用名 → 跟随全局中英状态");
+        println!();
+        println!("KDE / GNOME 上推送缓存存在 xime 进程里，xime 没跑时这里读不到；");
+        println!("用 `xime --app-name --watch 10` 单独监听，边切窗口边看。");
+        println!("组件没装的话先跑 `xime --install-app-hooks`。");
+        return;
+    };
+    let cfg = config::Settings::load();
+    let memo = app_mode::get(&program);
+    let rule = config::match_app(&cfg.apps, &program);
+    println!("应用   {program}");
+    match (memo, rule) {
+        (Some(m), _) => println!(
+            "结论   {}（按应用记忆，优先于 [apps] 规则{}）",
+            if m { "中文" } else { "英文" },
+            match rule {
+                Some(r) => format!("，规则给的是{}", if r { "中文" } else { "英文" }),
+                None => String::new(),
+            }
+        ),
+        (None, Some(r)) => println!("结论   {}（[apps] 规则）", if r { "中文" } else { "英文" }),
+        (None, None) => println!("结论   跟随全局（既没记忆也没规则命中）"),
+    }
+}
+
+/// `--app-name --watch N`：自己当一次推送接收方，实时看合成器/扩展有没有在推。
+///
+/// 这是验证「组件装好没有、脚本跑没跑」最直接的办法：不起输入法、不抢键盘，
+/// 只占住 `org.xime.Focus` 这个总线名，把收到的推送逐条打出来。用户在各窗口
+/// 之间切换一遍，就知道链路通不通。
+fn app_name_watch(secs: u64) {
+    let secs = secs.clamp(1, 120);
+    app_name::start_service(true);
+    println!("监听 {secs} 秒 —— 现在请在几个窗口之间切换焦点…");
+    let start = std::time::Instant::now();
+    let mut last_seen = String::new();
+    let mut got_any = false;
+    while start.elapsed() < std::time::Duration::from_secs(secs) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some((name, src)) = app_name::last() {
+            if name != last_seen {
+                println!("  [{}] {name}", src.label());
+                last_seen = name;
+                got_any = true;
+            }
+        }
+    }
+    if !got_any {
+        println!("  没收到任何推送。");
+        println!("  - KDE：确认 `xime --install-app-hooks` 已跑过，或在系统设置里启用该脚本");
+        println!("  - GNOME：扩展要重新登录后才被枚举，然后 `gnome-extensions enable xime-focus@xime`");
+    }
+}
+
 /** 列出能直接用的 fcitx5 主题 */
 fn list_themes() {
     println!("内置主题: light, dark");
@@ -2152,6 +2339,104 @@ fn main() {
     }
     if args.iter().any(|a| a == "--version") {
         println!("xime {VERSION}");
+        return;
+    }
+    // 设置界面入口。后面的参数决定怎么打开：
+    //   不带参数        开图形界面
+    //   --print         打印当前设置（无 GUI 环境 / 脚本 / 排障）
+    //   --print-theme   只打印按当前桌面算出来的主题令牌
+    //   --set id=value  直接改一项，可重复（写完就落盘，脚本用）
+    if let Some(pos) = args.iter().position(|a| a == "--settings") {
+        let rest = &args[pos + 1..];
+        let mode = if rest.iter().any(|a| a == "--print-theme") {
+            settings::Mode::PrintTheme
+        } else if rest.iter().any(|a| a == "--print") {
+            settings::Mode::Print
+        } else if rest.iter().any(|a| a == "--set") {
+            let mut pairs = Vec::new();
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                if a != "--set" {
+                    continue;
+                }
+                match it.next().and_then(|kv| kv.split_once('=')) {
+                    Some((k, v)) => pairs.push((k.to_string(), v.to_string())),
+                    None => {
+                        eprintln!("xime: --set 要写成 id=value（可重复）");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            settings::Mode::Set(pairs)
+        } else {
+            settings::Mode::Gui
+        };
+        if let Err(e) = settings::run(mode) {
+            eprintln!("xime: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--clear-app-modes") {
+        app_mode::clear();
+        println!("按应用记住的输入法状态已清空（下次聚焦将回到 [apps] 规则或全局默认）");
+        return;
+    }
+    if args.iter().any(|a| a == "--app-modes") {
+        match app_mode::path() {
+            Some(p) => println!("按应用记忆 {}", p.display()),
+            None => println!("按应用记忆（找不到 XDG_STATE_HOME / HOME）"),
+        }
+        let cfg = config::Settings::load();
+        if cfg.apps.is_empty() {
+            println!("  （[apps] 未配置规则；在 ~/.config/xime/config.ini 加 [apps] 段，如 konsole=en）");
+        } else {
+            println!("  [apps] 规则：");
+            for r in &cfg.apps {
+                println!(
+                    "    {:<20} -> {}",
+                    r.pattern,
+                    if r.chinese { "中文" } else { "英文" }
+                );
+            }
+        }
+        println!("  （切换时自动写入，切换后的结果下次聚焦生效）");
+        let memo = app_mode::entries();
+        if memo.is_empty() {
+            println!("  （还没有记住任何应用；在某个应用里用 Ctrl+Space / Shift 切过后就会出现）");
+        } else {
+            println!("  已记住：");
+            for (prog, zh) in &memo {
+                println!("    {:<20} {}", prog, if *zh { "中文" } else { "英文" });
+            }
+        }
+        // 演示：对这些常见程序名，规则会给出什么默认值
+        let probe = ["konsole", "workbuddy", "code", "code-insiders", "kate"];
+        let hits: Vec<(&str, &str)> = probe
+            .iter()
+            .filter_map(|p| cfg.app_default(p).map(|zh| (*p, if zh { "中文" } else { "英文" })))
+            .collect();
+        if !hits.is_empty() {
+            println!("  自检（常见程序名命中情况）：");
+            for (p, m) in hits {
+                println!("    {p:<16} -> {m}");
+            }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--app-name") {
+        match flag_value(&args, "--watch") {
+            Some(v) => app_name_watch(v.parse().unwrap_or(6)),
+            None => app_name_probe(),
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--install-app-hooks") {
+        app_hooks::install(args.iter().any(|a| a == "--verbose"));
+        return;
+    }
+    if args.iter().any(|a| a == "--uninstall-app-hooks") {
+        app_hooks::uninstall();
         return;
     }
     if args.iter().any(|a| a == "--clear-history") {
@@ -2318,6 +2603,10 @@ fn main() {
         eprintln!("xime: 已有实例在运行，退出（运行中切换输入法用 xime-switch）");
         std::process::exit(0);
     }
+
+    // 焦点应用名推送服务：KWin 脚本 / GNOME Shell 扩展会把当前焦点应用推过来。
+    // 放在这里而不是 Xime::new 里——测试构造 Xime 不该起线程连会话总线。
+    app_name::start_service(verbose);
 
     let mut x = match Xime::new(
         inline_cands,
@@ -3087,6 +3376,10 @@ xkb_symbols "pc+us" {
             scale_locked: true,
             im: 8,
             grab: 0,
+            // 测试里不解析焦点应用：没有 [apps] 规则、没有覆盖，行为等同改造前
+            chinese_override: None,
+            program: None,
+            apps: Vec::new(),
             im_active: false,
             im_pending_active: false,
             im_pending_activate: false,

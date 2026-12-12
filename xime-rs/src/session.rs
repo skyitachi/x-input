@@ -101,6 +101,9 @@ pub(crate) struct GlobalInner {
     /// 最近一次看到的光标矩形。切换提示的位置来源：按下 Shift 的那个上下文
     /// 不一定报过光标（例如状态栏点切换），此时退回「全局最近一次」。
     pub(crate) last_rect: Option<(i32, i32, i32, i32)>,
+    /// 最近聚焦的输入上下文是否带 per-app 覆盖（`None`=跟随全局）。
+    /// 状态栏 / 候选窗模式显示读它，保证「焦点在哪个应用就显示哪个模式」。
+    pub(crate) active_override: Option<bool>,
 }
 
 /// 英文态的前缀补全是否开启（`XIME_EN_COMPLETION=1` 时恢复旧行为）。
@@ -131,6 +134,7 @@ impl Global {
                 popup_owner: None,
                 osd_gen: 0,
                 last_rect: None,
+                active_override: None,
             }),
         })
     }
@@ -190,7 +194,7 @@ impl Global {
             let Some(rect) = rect.or(g.last_rect) else { return };
             let Some(sink) = g.popup.clone() else { return };
             g.osd_gen += 1;
-            let label = if g.chinese { "中" } else { "EN" };
+            let label = if g.active_override.unwrap_or(g.chinese) { "中" } else { "EN" };
             (sink, label.to_string(), g.osd_gen, rect)
         };
 
@@ -257,6 +261,22 @@ impl Global {
         self.inner.lock().map(|g| g.chinese).unwrap_or(true)
     }
 
+    /// 当前「对外显示」的中英状态：焦点上下文若有 per-app 覆盖就用它，否则用全局。
+    /// 状态栏、切换提示都读这个，而不是裸的 `chinese()`。
+    pub(crate) fn active_chinese(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.active_override.unwrap_or(g.chinese))
+            .unwrap_or(true)
+    }
+
+    /// 记录最近聚焦上下文是否带 per-app 覆盖。`focus_in` / 建上下文时调用。
+    pub(crate) fn set_active_override(&self, v: Option<bool>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.active_override = v;
+        }
+    }
+
     pub(crate) fn en_completion(&self) -> bool {
         self.inner.lock().map(|g| g.en_completion).unwrap_or(false)
     }
@@ -292,6 +312,9 @@ impl Global {
             Err(_) => return false,
         };
         g.chinese = zh;
+        // 显式设全局态时清掉活跃覆盖，否则状态栏/外部工具点了会「看起来没反应」
+        // （显示仍走 per-app 覆盖值）。下次 focus_in 会重新登记覆盖。
+        g.active_override = None;
         crate::im_state::write(zh);
         if g.verbose {
             let tag = g.tag;
@@ -301,7 +324,7 @@ impl Global {
     }
 
     pub(crate) fn im_name(&self) -> &'static str {
-        if self.chinese() {
+        if self.active_chinese() {
             IM_ZH
         } else {
             IM_EN
@@ -449,6 +472,11 @@ pub(crate) struct CtxInner {
     /// 客户端最近一次 `SetCursorRect` 给的光标矩形（根窗口坐标）。
     /// X11 自绘候选窗靠它定位；`None` 表示客户端还没报过，此时只能回退客户端自绘。
     pub(crate) cursor: Option<(i32, i32, i32, i32)>,
+    /// 本上下文的中英状态覆盖。`None` = 跟随全局（Wayland / IBus 前端都是如此）。
+    /// `Some(_)` = 该应用有自己的默认输入法（fcitx DBus 前端按 program 解析出来）。
+    pub(crate) chinese_override: Option<bool>,
+    /// 本上下文对应的应用名（fcitx 的 program 字段），用于切换时记住状态。
+    pub(crate) program: Option<String>,
 }
 
 impl CtxInner {
@@ -719,6 +747,39 @@ fn commit_upper(st: &mut CtxInner, c: char) -> Outcome {
 // 一次按键的完整决策
 // ---------------------------------------------------------------------------
 
+/// 本上下文的有效中英状态：有 per-app 覆盖用它，否则跟随全局。
+pub(crate) fn eff_chinese(global: &Global, st: &CtxInner) -> bool {
+    st.chinese_override.unwrap_or_else(|| global.chinese())
+}
+
+/// 在当前上下文里切换中英。
+///
+/// - 带 per-app 覆盖（DBus 前端识别到 program 且配了规则）：只翻本地值并记忆到
+///   `app_mode`，全局状态不动——这样别的应用不受影响。
+/// - 无覆盖（Wayland / IBus，或没配规则的应用）：和以前一样翻全局，并同步给其它前端。
+///
+/// 返回切换后的状态；`flash_mode` 会读 `active_override` 显示正确标签。
+pub(crate) fn toggle_mode(global: &Arc<Global>, st: &mut CtxInner) -> bool {
+    if let Some(cur) = st.chinese_override {
+        let now = !cur;
+        st.chinese_override = Some(now);
+        if let Some(p) = &st.program {
+            crate::app_mode::set(p, now);
+        }
+        global.set_active_override(Some(now));
+        let prog = st.program.clone().unwrap_or_default();
+        global.log(&format!(
+            "{prog}: 切到{}（按应用记忆）",
+            if now { "中文" } else { "英文" }
+        ));
+        now
+    } else {
+        let now = global.toggle();
+        global.set_active_override(None);
+        now
+    }
+}
+
 /// 按键进来后的全部判断：松开跟随、密码框透传、Ctrl 组合、Shift 记账、
 /// 中英分派。三个前端共用同一份，保证「同一个键在哪儿都一个表现」。
 pub(crate) fn handle_key(
@@ -750,7 +811,7 @@ pub(crate) fn handle_key(
     if ctrl && keyval == KS_SPACE {
         st.shift_pending = false;
         st.reset_all();
-        global.toggle();
+        toggle_mode(global, st);
         global.flash_mode(st.cursor);
         st.last_consumed = true;
         return Outcome {
@@ -790,9 +851,12 @@ pub(crate) fn handle_key(
     }
     st.shift_pending = false;
 
+    // 本上下文的有效中英状态（per-app 覆盖优先，否则全局）
+    let chinese = eff_chinese(global, st);
+
     // 英文直通：与 fcitx5 的 keyboard-us 完全一致——不组字、不推 preedit、
     // 不出候选窗，按键原样交回客户端。前缀补全只在 XIME_EN_COMPLETION=1 时启用。
-    if !global.chinese() && !global.en_completion() {
+    if !chinese && !global.en_completion() {
         if st.en.active() {
             st.reset_all();
         }
@@ -800,7 +864,7 @@ pub(crate) fn handle_key(
         return Outcome::ignore();
     }
 
-    let out = if global.chinese() {
+    let out = if chinese {
         // Shift + 字母：上屏大写字母，不进拼音缓冲。
         // 只认「Shift 真按着」——Caps Lock 造成的大写仍按拼音处理，
         // 否则开了大写锁定就没法打中文。
@@ -945,6 +1009,8 @@ mod tests {
             shift_pending: false,
             last_consumed: false,
             cursor: None,
+            chinese_override: None,
+            program: None,
         }
     }
 
@@ -988,5 +1054,62 @@ mod tests {
         let out = handle_key(&g, &mut st, 'N' as u32, ST_CAPSLOCK, false);
         assert!(out.commit.is_none(), "Caps Lock 的大写不该直接上屏");
         assert!(st.engine.active(), "应当照常进拼音缓冲");
+    }
+
+    /// 有 per-app 覆盖（默认英文）的上下文：打字应走英文直通，不受全局中文影响。
+    #[test]
+    fn app_override_en_passes_through_even_if_global_zh() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+        let mut st = ctx();
+        st.chinese_override = Some(false); // 该应用默认英文
+        // en_completion 默认关，英文态应纯透传
+        let out = handle_key(&g, &mut st, 'a' as u32, 0, false);
+        assert!(!out.consumed, "英文态应把按键交回应用");
+        assert!(out.commit.is_none(), "英文直通不该提交任何字符");
+        assert!(!st.engine.active(), "不该进拼音缓冲");
+    }
+
+    /// 有 per-app 覆盖（默认中文）的上下文：打字应走拼音组字，不受全局英文影响。
+    #[test]
+    fn app_override_zh_composes_even_if_global_en() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_EN);
+        let mut st = ctx();
+        st.chinese_override = Some(true); // 该应用默认中文
+        let out = handle_key(&g, &mut st, 'n' as u32, 0, false);
+        // 单按 n 会进组字并消费
+        assert!(out.consumed || st.engine.active(), "中文态应开始组字");
+    }
+
+    /// 无覆盖时 `eff_chinese` 跟随全局。
+    #[test]
+    fn eff_chinese_falls_back_to_global() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_EN);
+        let st = ctx();
+        assert!(!eff_chinese(&g, &st), "无覆盖应跟随全局英文");
+    }
+
+    /// `toggle_mode` 对带覆盖的上下文只翻本地，不碰全局；对无覆盖的翻全局。
+    #[test]
+    fn toggle_mode_respects_override_boundary() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+
+        // 有覆盖：默认中文 -> 翻成英文，全局仍是中文
+        let mut st = ctx();
+        st.chinese_override = Some(true);
+        st.program = Some("workbuddy".into());
+        let now = toggle_mode(&g, &mut st);
+        assert!(!now, "本地应从中文翻到英文");
+        assert_eq!(st.chinese_override, Some(false));
+        assert!(g.chinese(), "全局状态不该被 per-app 切换改动");
+
+        // 无覆盖：翻全局
+        let mut st2 = ctx();
+        let now2 = toggle_mode(&g, &mut st2);
+        assert!(!now2, "全局从中文翻到英文");
+        assert!(!g.chinese(), "全局状态应被翻转");
     }
 }

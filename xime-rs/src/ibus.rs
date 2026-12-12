@@ -118,6 +118,9 @@ struct IbusEngine {
     path: String,
     global: Arc<Global>,
     inner: Mutex<CtxInner>,
+    /// `[apps]` 规则。IBus 协议本身不带应用名，靠 `app_name` 从别处取
+    /// （GNOME 上是 Shell 扩展推送），取到之后按这套规则定首次默认值。
+    apps: Vec<crate::config::AppRule>,
 }
 
 impl IbusEngine {
@@ -137,7 +140,12 @@ impl IbusEngine {
                 last_consumed: false,
                 // IBus 的候选窗由面板进程画，不需要光标矩形
                 cursor: None,
+                // IBus 协议自身不提供应用名；真正的值在 focus_in 时经
+                // app_name 解析后填入（见 IbusEngine::focus_in）
+                chinese_override: None,
+                program: None,
             }),
+            apps: crate::config::Settings::load().apps,
         }
     }
 
@@ -260,8 +268,21 @@ impl IbusEngine {
 
     async fn focus_in(&self) -> zbus::fdo::Result<()> {
         self.global.log("FocusIn");
+        // IBus 协议不带应用名，但 GNOME 的 Shell 扩展会把焦点应用推到
+        // org.xime.Focus。聚焦时解析一次，套用与 fcitx5 / Wayland 前端完全
+        // 一致的顺序：记忆 > [apps] 规则 > 全局。拿不到就清掉覆盖跟随全局。
+        let program = crate::app_name::current();
+        let ov = program.as_deref().and_then(|p| {
+            crate::app_mode::get(p).or_else(|| crate::config::match_app(&self.apps, p))
+        });
+        if let Some(p) = &program {
+            self.global.log(&format!("焦点应用 {p}"));
+        }
+        self.global.set_active_override(ov);
         if let Ok(mut st) = self.inner.lock() {
             st.focused = true;
+            st.program = program;
+            st.chinese_override = ov;
         }
         self.global.sync_shared();
         Ok(())
@@ -269,6 +290,7 @@ impl IbusEngine {
 
     async fn focus_out(&self) -> zbus::fdo::Result<()> {
         self.global.log("FocusOut");
+        self.global.set_active_override(None);
         if let Ok(mut st) = self.inner.lock() {
             st.focused = false;
             st.reset_all();
@@ -586,6 +608,9 @@ fn wait_for_address(global: &Arc<Global>) -> Result<String, String> {
 /// 以 IBus 引擎身份运行。需要 ibus-daemon 在跑（GNOME 默认就有）。
 pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
     let global = Global::new(variant, verbose, "xime-ibus");
+    // GNOME 上拿不到应用名的唯一出路是 Shell 扩展推送，所以这个服务是
+    // 「按应用分默认中英」的前置条件；拿不到总线名（另一个前端在服务）时静默跳过
+    crate::app_name::start_service(verbose);
     let factory = IbusFactory {
         global: global.clone(),
         next_id: Mutex::new(0),

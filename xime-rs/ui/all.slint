@@ -1,0 +1,26 @@
+// 单一入口：把两个界面汇总成一个模块。
+//
+// 为什么需要这个文件：`slint_build::compile` 每调一次就生成一个模块，
+// 多次调用时 `slint::include_modules!()` 只会拿到最后一次的结果，先编译
+// 的那个界面就「消失」了（表现为 `cannot find type CandidateBar`）。
+// 所以只编译这一个文件，由它把两个界面 import 进来再统一 export。
+//
+// Slint 的 import 是按名字逐项导入的，不会连带把同文件的 global / struct
+// 一起带进来——所以下面每一项都要列出来，再显式 export 一次。
+//
+// 两个文件的类型名不能重名：候选窗用 Theme / Layout / Seg，
+// 设置页用 Skin / ChoiceOption / TableRow / FieldData / GroupData。
+
+import { CandidateBar, Theme, Layout, Seg } from "candidate.slint";
+import {
+    SettingsWindow,
+    Skin,
+    ChoiceOption,
+    TableRow,
+    FieldData,
+    ActionData,
+    GroupData,
+} from "settings.slint";
+
+export { CandidateBar, Theme, Layout, Seg }
+export { SettingsWindow, Skin, ChoiceOption, TableRow, FieldData, ActionData, GroupData }
