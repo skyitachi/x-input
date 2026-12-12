@@ -66,14 +66,42 @@ impl Popup {
         let (ok_tx, ok_rx) = channel();
         let spawned = thread::Builder::new()
             .name("xime-layer-popup".into())
-            .spawn(move || match Win::new(style) {
-                Ok(mut win) => {
-                    let _ = ok_tx.send(true);
-                    win.run(rx);
-                }
-                Err(e) => {
-                    eprintln!("xime-dbus: layer-shell 候选窗不可用（{e}）");
-                    let _ = ok_tx.send(false);
+            .spawn(move || {
+                // 线程级自愈：事件循环退出（连接被合成器断、wl_shm 分配失败…）
+                // 之后重建连接继续服务。没有这一步时，进程还活着、输入法还在
+                // 上屏，候选窗却从某一刻起再也不出现，而且一句日志都没有
+                // ——「第一次输入有候选框，后面就没了」就是这么来的。
+                let mut reported = false;
+                let mut rebuild_fails = 0usize;
+                loop {
+                    match Win::new(style.clone()) {
+                        Ok(mut win) => {
+                            if !reported {
+                                let _ = ok_tx.send(true);
+                                reported = true;
+                            }
+                            rebuild_fails = 0;
+                            if !win.run(&rx) {
+                                // 发送端没了：调用方已经不要这个候选窗了
+                                return;
+                            }
+                            eprintln!("xime-dbus: layer 候选窗事件循环已退出，重建连接后继续");
+                        }
+                        Err(e) => {
+                            if !reported {
+                                eprintln!("xime-dbus: layer-shell 候选窗不可用（{e}）");
+                                let _ = ok_tx.send(false);
+                                return;
+                            }
+                            rebuild_fails += 1;
+                            if rebuild_fails > 5 {
+                                eprintln!("xime-dbus: layer 候选窗重建连续失败 5 次（{e}），放弃");
+                                return;
+                            }
+                            eprintln!("xime-dbus: layer 候选窗重建失败（{e}），稍后重试");
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(200));
                 }
             });
         if spawned.is_err() {
@@ -288,22 +316,31 @@ impl Win {
         Ok(())
     }
 
-    fn run(&mut self, rx: Receiver<Cmd>) {
+    /// 事件循环。返回 false 表示调用方已经关掉发送端，线程该收摊了。
+    ///
+    /// 任何时候退出都要说明原因：这个线程以前有两条静默 `return`，
+    /// 「候选窗突然不再出现」查了整晚才定位到是它悄悄死了。
+    fn run(&mut self, rx: &Receiver<Cmd>) -> bool {
         loop {
             while let Some(m) = self.conn.next_msg() {
                 if self.dispatch(m).is_err() || self.dead {
-                    return;
+                    eprintln!("xime-dbus: layer 候选窗事件循环退出（协议错误或连接已断）");
+                    return true;
                 }
             }
             match self.conn.wait(50) {
                 Ok(true) => {
-                    if self.conn.fill().is_err() {
-                        return;
+                    if let Err(e) = self.conn.fill() {
+                        eprintln!("xime-dbus: layer 候选窗读连接失败（{e}），事件循环退出");
+                        return true;
                     }
                     continue;
                 }
                 Ok(false) => {}
-                Err(_) => return,
+                Err(e) => {
+                    eprintln!("xime-dbus: layer 候选窗等待事件失败（{e}），事件循环退出");
+                    return true;
+                }
             }
             match rx.recv_timeout(Duration::from_millis(1)) {
                 Ok(Cmd::Show { rect, cands, sel, mode }) => {
@@ -317,7 +354,7 @@ impl Win {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => return false,
             }
         }
     }
@@ -435,6 +472,12 @@ impl Win {
         }
         let lw = ((pw + scale - 1) / scale).max(1);
         let lh = ((ph + scale - 1) / scale).max(1);
+        if std::env::var_os("XIME_DIAG_UI").is_some() {
+            eprintln!(
+                "xime-dbus: [diag] layer show rect={rect:?} out={}x{}@{},{} scale={scale} px={pw}x{ph} logical={lw}x{lh}",
+                out.w, out.h, out.x, out.y
+            );
+        }
 
         // 定位：光标矩形是全局坐标，换到这块屏的局部坐标再用 margin 摆
         let (cx, cy, _cw, ch) = rect;
@@ -500,6 +543,12 @@ impl Win {
             .map_err(|e| e.to_string())?;
         proto::surface_commit(&mut self.conn, self.surf).map_err(|e| e.to_string())?;
         self.mapped = true;
+        if std::env::var_os("XIME_DIAG_UI").is_some() {
+            eprintln!(
+                "xime-dbus: [diag] layer flush attach {}x{} at {},{}",
+                f.lw, f.lh, f.x, f.y
+            );
+        }
         Ok(())
     }
 
@@ -513,8 +562,18 @@ impl Win {
         proto::surface_attach(&mut self.conn, self.surf, None, 0, 0).map_err(|e| e.to_string())?;
         proto::surface_commit(&mut self.conn, self.surf).map_err(|e| e.to_string())?;
         self.mapped = false;
-        // 撤回缓冲后合成器会把 surface 置回未映射；「已配置」凭证随之作废，
-        // 下次显示重新走一遍 set_size → configure，才不会撞上那条协议错误
+        // 隐藏后直接把这个 layer surface 拆掉，下次显示重建。
+        //
+        // 不能复用：surface 撤回缓冲就等于 unmap，KWin 之后不会再为
+        // `set_size` 回 configure，而复用的 surface 恰好要等那次 configure
+        // 才肯挂缓冲 —— 于是第二次输入起候选窗永远不出现，且没有任何报错。
+        // 新建 surface 的首次提交必定回 configure，是最省心的路径；
+        // 共用一条连接、共用 wl_shm 缓冲池，开销只有一对对象的新建/销毁。
+        let _ = proto::layer_destroy(&mut self.conn, self.ls);
+        let _ = proto::surface_destroy(&mut self.conn, self.surf);
+        self.ls = 0;
+        self.surf = 0;
+        self.on_output = None;
         self.configured = false;
         self.last_size = (0, 0);
         self.pending = None;
