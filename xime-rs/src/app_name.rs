@@ -79,6 +79,12 @@ struct Cache {
     pushed: Option<String>,
     /// 最近一次解析结果，供 `--app-name` 展示
     last: Option<(String, Source)>,
+    /// 焦点窗口**客户区**在屏幕上的左上角（逻辑像素）。
+    ///
+    /// fcitx5 的 `SetCursorRect` 给的是相对客户区的坐标，而 layer-shell 定位要的是
+    /// 屏幕坐标。没有这份偏移，候选窗就会画到窗口装饰上方去——窗口越大偏得越明显，
+    /// 在左上角的小窗里反而不容易看出来。
+    win_pos: Option<(i32, i32)>,
 }
 
 fn state() -> &'static Mutex<Cache> {
@@ -91,11 +97,45 @@ fn lock() -> std::sync::MutexGuard<'static, Cache> {
     state().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 由 KWin 脚本 / GNOME 扩展调用，报告当前焦点应用。
+/// 由 KWin 脚本 / GNOME 扩展调用，报告当前焦点应用与客户区位置。
 ///
 /// 空字符串表示「目前没有任何窗口有焦点」（例如所有窗口都最小化），
 /// 此时清掉缓存，避免拿上一个应用的名字去套新上下文。
 struct FocusService;
+
+/// 客户区偏移的跨进程共享文件。
+///
+/// `xime-both` 会起两个前端，但 `org.xime.Focus` 只有一个进程抢得到；另一个
+/// （通常是 D-Bus 前端）得靠这个文件读到偏移，否则它的候选窗又会偏回窗口顶部。
+/// 放在 `XDG_RUNTIME_DIR`：每用户一份、随会话清理，不需要权限处理。
+fn offset_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("xime-focus-window"))
+}
+
+/// 把偏移写进共享文件（`None` = 清除）。旧值相同时不重写，避免每两秒一次保活推送
+/// 都在盘上留一笔。
+fn publish_offset(pos: Option<(i32, i32)>) {
+    let Some(path) = offset_file() else { return };
+    match pos {
+        Some((x, y)) => {
+            let text = format!("{x} {y}");
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+                let _ = std::fs::write(&path, text);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_published_offset() -> Option<(i32, i32)> {
+    let text = std::fs::read_to_string(offset_file()?).ok()?;
+    let mut it = text.split_whitespace();
+    let x: i32 = it.next()?.parse().ok()?;
+    let y: i32 = it.next()?.parse().ok()?;
+    Some((x, y))
+}
 
 #[zbus::interface(name = "org.xime.Focus")]
 impl FocusService {
@@ -105,16 +145,44 @@ impl FocusService {
         if app.is_empty() {
             g.pushed = None;
             g.last = None;
+            g.win_pos = None;
+            drop(g);
+            publish_offset(None);
             return;
         }
         g.pushed = Some(app.clone());
         g.last = Some((app, Source::Push));
     }
 
+    /// 焦点窗口的客户区矩形（屏幕坐标），格式 `"x,y,w,h"`。
+    ///
+    /// 用字符串而不是四个数字：KWin 的 `callDBus` 把 JS number 推成 `d` 还是 `i`
+    /// 并不稳定，签名对不上时调用会**静默失败**，连日志都没有。字符串只有一个
+    /// 可能签名，省掉这类排查。
+    ///
+    /// 宽高非正表示「无效/未知」，此时清掉缓存、候选窗按无偏移处理。
+    fn set_active_window_rect(&self, rect: String) {
+        let parts: Vec<f64> = rect
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f64>().ok())
+            .collect();
+        let pos = match parts.as_slice() {
+            [x, y, w, h] if *w > 0.0 && *h > 0.0 && x.is_finite() && y.is_finite() => {
+                Some((*x as i32, *y as i32))
+            }
+            _ => None,
+        };
+        lock().win_pos = pos;
+        publish_offset(pos);
+    }
+
     fn clear_active_app(&self) {
         let mut g = lock();
         g.pushed = None;
         g.last = None;
+        g.win_pos = None;
+        drop(g);
+        publish_offset(None);
     }
 
     /// 读回最近一次推送。给 `xime --app-name` 排障用——那个命令是独立进程，
@@ -200,6 +268,19 @@ pub fn resolve() -> Option<(String, Source)> {
 /// 最近一次解析到的名字与来源，只读缓存、不触发新查询。
 pub fn last() -> Option<(String, Source)> {
     lock().last.clone()
+}
+
+/// 焦点窗口客户区左上角的屏幕坐标；拿不到就是 `(0, 0)`。
+///
+/// 只用于把 fcitx5 的「相对客户区」光标矩形换算成屏幕坐标。本进程没收到推送时
+/// （`xime-both` 下只有拿到 `org.xime.Focus` 的那个前端能收到）读共享文件，所以
+/// D-Bus 前端也能拿到 KWin 推来的几何。完全没有就返回零点，行为与修复前一致——
+/// 宁可位置不准，也不要位置乱跳。
+pub fn window_offset() -> (i32, i32) {
+    match lock().win_pos {
+        Some(p) => p,
+        None => read_published_offset().unwrap_or((0, 0)),
+    }
 }
 
 /// 本进程能直接查到的来源（不含跨进程的推送缓存），供 `--app-name` 逐条展示。

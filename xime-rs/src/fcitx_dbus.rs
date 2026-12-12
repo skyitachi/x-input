@@ -446,7 +446,11 @@ impl InputContext {
     ) -> Option<(std::sync::Arc<dyn crate::session::PopupSink>, (i32, i32, i32, i32))> {
         let popup = self.global.popup()?;
         let rect = self.inner.lock().ok().and_then(|st| st.cursor)?;
-        Some((popup, rect))
+        // fcitx5 的 `SetCursorRect` 给的是「相对应用客户区」的坐标，layer-shell
+        // 定位要的是屏幕坐标。客户区左上角由 KWin 脚本推来（app_name::window_offset）。
+        // 少了这一步，候选窗会被画到窗口装饰上方：窗口越大偏得越离谱。
+        let (ox, oy) = crate::app_name::window_offset();
+        Some((popup, (rect.0 + ox, rect.1 + oy, rect.2, rect.3)))
     }
 
     /// 提交前的 UI 收尾。自绘模式下直接收窗：候选马上失效，画出来只会闪一下。

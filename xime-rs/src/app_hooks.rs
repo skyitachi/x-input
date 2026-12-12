@@ -364,6 +364,9 @@ mod tests {
         assert!(KWIN_METADATA.contains("xime-focus"));
         assert!(KWIN_MAIN_JS.contains("org.xime.Focus"));
         assert!(KWIN_MAIN_JS.contains("SetActiveApp"));
+        // 候选窗定位要靠它把客户区原点推过来，缺了就会退回窗口装饰上方的老位置
+        assert!(KWIN_MAIN_JS.contains("SetActiveWindowRect"));
+        assert!(KWIN_MAIN_JS.contains("clientGeometry"));
         assert!(GNOME_METADATA.contains("xime-focus@xime"));
         assert!(GNOME_EXT_JS.contains("org.xime.Focus"));
         assert!(GNOME_EXT_JS.contains("SetActiveApp"));

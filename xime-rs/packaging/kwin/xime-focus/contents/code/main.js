@@ -23,12 +23,50 @@ function push(win) {
     callDBus(BUS, PATH, IFACE, "SetActiveApp", cls);
 }
 
+// 推客户区矩形。fcitx5 的 SetCursorRect 给的是相对客户区的坐标，xime 画候选窗
+// 要屏幕坐标，得知道客户区左上角在哪。只取位置与尺寸，不读内容。
+//
+// 取 clientGeometry（内容区）而不是 frameGeometry（含标题栏与边框）：前者才是
+// 应用上报坐标的原点。老版本 KWin 没有 clientGeometry 时退回 frameGeometry，
+// 顶多差一个标题栏高度，好歹不会像缺省值那样差一整块。
+function pushRect(win) {
+    if (!win) {
+        return;
+    }
+    var g = null;
+    try {
+        g = win.clientGeometry;
+    } catch (e) {
+        g = null;
+    }
+    if (!g) {
+        try {
+            g = win.frameGeometry;
+        } catch (e) {
+            return;
+        }
+    }
+    if (!g) {
+        return;
+    }
+    // 拼成一个字符串再推：`callDBus` 对数字的类型推断不稳（整数可能被当成
+    // int32），一旦签名对不上，调用会静默失败——没有任何报错可查。字符串
+    // 只有一个可能签名，省掉这类排查。
+    callDBus(BUS, PATH, IFACE, "SetActiveWindowRect",
+        Math.round(g.x) + "," + Math.round(g.y) + "," +
+        Math.round(g.width) + "," + Math.round(g.height));
+}
+
 function pushActive() {
-    push(workspace.activeWindow);
+    var win = workspace.activeWindow;
+    push(win);
+    pushRect(win);
 }
 
 workspace.windowActivated.connect(function (win) {
     push(win);
+    // 切窗口后马上给一次几何，别等两秒一次的保活：用户切过去往往立刻就开始打字。
+    pushRect(win);
 });
 
 // XWayland 应用（如 LibreOffice）会在不失去焦点的情况下改写 WM_CLASS，
