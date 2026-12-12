@@ -36,8 +36,12 @@ use crate::popup::{self, Mode, Style};
 use crate::render::Canvas;
 use crate::ui_slint::SlintUi;
 
-/// 候选窗与光标之间的间隙
-const GAP: i32 = 2;
+/// 候选条与光标行的间距：2px 时中文字形的下伸部分会被候选条压住，
+/// 详情见 `layer_popup::GAP` 的注释。
+const GAP: i32 = 6;
+
+/// 光标矩形高度下限：客户端偶尔只上报 0/1，直接当底边会让候选条落在字行上。
+const MIN_CURSOR_H: i32 = 16;
 /// 一条横排最多展示几条：再多也会被屏幕宽度截掉
 const MAX_ITEMS: usize = 9;
 /// 窗口与屏幕边缘至少留这么多
@@ -328,6 +332,7 @@ impl Win {
         self.size = (w as u16, h as u16);
 
         let (cx, cy, _cw, ch) = rect;
+        let ch = ch.max(MIN_CURSOR_H);
         let mut x = cx;
         let mut y = cy + ch + GAP;
         if y + h > self.screen_h - EDGE {

@@ -30,8 +30,18 @@ use crate::shm::Shm;
 use crate::ui_slint::SlintUi;
 use crate::wire::{Conn, Incoming, DISPLAY_ID};
 
-/// 候选窗与光标之间的间隙
-const GAP: i32 = 2;
+/// 候选条与光标行之间的垂直间距。
+///
+/// 原来是 2px，实际会「压住正在输入的那行字」：客户端上报的 `h` 往往只是字形
+/// 高度（日志里见过 18、甚至 1），而中文字形带下伸部分、行框比它高，
+/// 2px 的缝隙等于没有。给到 6px 才有肉眼可见的分隔。
+const GAP: i32 = 6;
+
+/// 光标矩形高度的下限。
+///
+/// 有的客户端（GTK/Chromium 那条路）上报 `h=1` 甚至 `0`，若直接拿来做
+/// 「光标底边」，候选条会正好落在字行上。不足一行时按一行算。
+const MIN_CURSOR_H: i32 = 16;
 /// 一条横排最多展示几条
 const MAX_ITEMS: usize = 9;
 /// 与屏幕边缘至少留这么多
@@ -481,6 +491,7 @@ impl Win {
 
         // 定位：光标矩形是全局坐标，换到这块屏的局部坐标再用 margin 摆
         let (cx, cy, _cw, ch) = rect;
+        let ch = ch.max(MIN_CURSOR_H);
         let lx = cx - out.x;
         let ly = cy - out.y;
         let mut x = lx;
