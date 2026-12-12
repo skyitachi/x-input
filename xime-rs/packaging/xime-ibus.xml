@@ -12,7 +12,8 @@
     <name>org.freedesktop.IBus.Xime</name>
     <description>xime 拼音（IBus 前端）</description>
     <exec>/usr/bin/xime --ibus</exec>
-    <version>0.3.0</version>
+    <!-- 版本由 build-deb.sh / build-arch.sh 从 Cargo.toml 注入，不在这里写死 -->
+    <version>@VERSION@</version>
     <author>xime &lt;xime@localhost&gt;</author>
     <license>MIT</license>
     <homepage>https://github.com/skyitachi/xime</homepage>

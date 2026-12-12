@@ -1,26 +1,27 @@
 #!/bin/sh
 # 构建 xime（Rust 版）：版本号 → 数据 → 二进制 → 测试 → deb + Arch 包
 #
-# 每次构建先把 Cargo.toml 的 patch 位 +1（0.3.0 -> 0.3.1），让每份产物都有
-# 唯一版本号：二进制里的 CARGO_PKG_VERSION、deb 文件名、Arch 包 pkgver 共用它。
-# 要重打同一版本（不涨号）用：./build.sh --no-bump
+# 版本号以 Cargo.toml 为准（跟代码提交走），构建只读取、不自增：
+# 二进制里的 CARGO_PKG_VERSION、deb 文件名、Arch 包 pkgver、IBus 组件版本
+# 全部取自同一处 VERSION。要升版本就改 Cargo.toml 并提交；需要顺手把 patch
+# 位 +1 时用 ./build.sh --bump（会写回 Cargo.toml，记得一并提交）。
 set -eu
 cd "$(dirname "$0")"
 
 for arg in "$@"; do
     case "$arg" in
-        --no-bump) XIME_NO_BUMP=1 ;;
+        --bump) XIME_BUMP=1 ;;
         -h|--help)
-            sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
-            echo "未知参数: $arg（可用: --no-bump）" >&2
+            echo "未知参数: $arg（可用: --bump）" >&2
             exit 2
             ;;
     esac
 done
-export XIME_NO_BUMP="${XIME_NO_BUMP:-0}"
+export XIME_BUMP="${XIME_BUMP:-0}"
 
 # 候选窗改用 Slint（master 主线）后引入 fontconfig/fontique：其 build script
 # 要用宿主 pkg-config 查 freetype/fontconfig，musl 交叉编译会在 pkg-config
@@ -34,13 +35,14 @@ need cargo
 need python3
 
 printf '== 1/5 版本号 ==\n'
-if [ "$XIME_NO_BUMP" = 1 ]; then
-    VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
-    echo "  保持 $VER（--no-bump）"
-else
+if [ "$XIME_BUMP" = 1 ]; then
     VER=$(sh scripts/bump-version.sh)
-    echo "  $VER（patch 自增，已写回 Cargo.toml）"
+    echo "  $VER（patch 自增，已写回 Cargo.toml，记得提交）"
+else
+    VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+    echo "  $VER（取自 Cargo.toml）"
 fi
+[ -n "$VER" ] || { echo "Cargo.toml 里没找到版本号" >&2; exit 1; }
 
 printf '== 2/5 数据（词库 + 简繁表 + 英文词表 + 字形 + emoji）==\n'
 if [ ! -s data/dict.bin ] || [ ! -s data/zh.bin ] || [ ! -s data/en.bin ] || \

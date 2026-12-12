@@ -1,14 +1,17 @@
 #!/bin/sh
 # 把 Cargo.toml 里 [package] 的 patch 版本号 +1，并把新版本号打到 stdout。
 #
-#   sh scripts/bump-version.sh             # 0.3.0 -> 0.3.1，写回 Cargo.toml
+#   sh scripts/bump-version.sh             # 0.3.10 -> 0.3.11，写回 Cargo.toml
 #   sh scripts/bump-version.sh --dry-run   # 只打印下一个版本号，不动文件
 #
 # 只改 [package] 段里那一行 version，注释、依赖、其它表原样保留。
-# build.sh 在编译前调用它，于是一个版本号同时决定三处：
+# 版本跟代码提交走：默认构建（build.sh）只读取 Cargo.toml、不自增；
+# 只有 ./build.sh --bump 会调用本脚本。改完记得把 Cargo.toml 一并提交。
+# 一个版本号同时决定四处：
 #   二进制里的 CARGO_PKG_VERSION（src/main.rs 用 env! 取）
 #   deb 文件名        dist/xime_<ver>_amd64.deb
 #   Arch 包 pkgver    dist/xime-<ver>-1-x86_64.pkg.tar.zst
+#   IBus 组件 <version>（打包时从 Cargo.toml 注入）
 set -eu
 cd "$(dirname "$0")/.."
 

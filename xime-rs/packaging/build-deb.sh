@@ -49,8 +49,10 @@ install -m 644 packaging/xime.desktop "$STAGE/usr/share/applications/xime.deskto
 install -m 644 packaging/xime-autostart.desktop "$STAGE/etc/xdg/autostart/xime.desktop"
 # 与 fcitx5 同款生命周期管理（Omarchy 上 fcitx5 就是 systemd 用户单元）
 install -m 644 packaging/xime.service "$STAGE/usr/lib/systemd/user/xime.service"
-# IBus 组件：GNOME 靠它发现 xime 引擎（Mutter 没有 zwp_input_method_v2）
-install -m 644 packaging/xime-ibus.xml "$STAGE/usr/share/ibus/component/xime.xml"
+# IBus 组件：GNOME 靠它发现 xime 引擎（Mutter 没有 zwp_input_method_v2）。
+# 模板里的 @VERSION@ 取自 Cargo.toml，保证组件版本与二进制/包名一致。
+sed "s/@VERSION@/$VERSION/g" packaging/xime-ibus.xml > "$STAGE/usr/share/ibus/component/xime.xml"
+chmod 644 "$STAGE/usr/share/ibus/component/xime.xml"
 install -m 644 packaging/postinst "$STAGE/DEBIAN/postinst"
 install -m 644 packaging/prerm "$STAGE/DEBIAN/prerm"
 install -m 644 packaging/postrm "$STAGE/DEBIAN/postrm"

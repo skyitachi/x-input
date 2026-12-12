@@ -59,7 +59,9 @@ install -m 644 packaging/xime-autostart.desktop "$STAGE/etc/xdg/autostart/xime.d
 # 与 fcitx5 同款生命周期管理（Omarchy 上 fcitx5 就是 systemd 用户单元）
 install -m 644 packaging/xime.service "$STAGE/usr/lib/systemd/user/xime.service"
 # GNOME「设置 → 键盘 → 输入源」靠这个 IBus component 发现「xime 拼音」
-install -m 644 packaging/xime-ibus.xml "$STAGE/usr/share/ibus/component/xime.xml"
+# IBus 组件版本取自 Cargo.toml（模板 @VERSION@），与二进制/包名一致
+sed "s/@VERSION@/$VERSION/g" packaging/xime-ibus.xml > "$STAGE/usr/share/ibus/component/xime.xml"
+chmod 644 "$STAGE/usr/share/ibus/component/xime.xml"
 install -m 644 packaging/xime.install "$STAGE/.INSTALL"
 
 SIZE=$(du -sk "$STAGE/usr" | cut -f1)
