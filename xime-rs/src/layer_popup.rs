@@ -20,24 +20,33 @@
 //! 鼠标事件穿透，不会挡住下面的应用。
 
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::config::{self, ConfigStore};
 use crate::popup::{self, Mode, Style};
 use crate::proto;
 use crate::render::Canvas;
-use crate::shm::Shm;
-use crate::ui_slint::SlintUi;
+use crate::ui_slint::SharedSlint;
 use crate::wire::{Conn, Incoming, DISPLAY_ID};
 
-/// 候选窗与光标之间的间隙
-const GAP: i32 = 2;
+/// 候选条与光标行之间的垂直间距。
+///
+/// 原来是 2px，实际会「压住正在输入的那行字」：客户端上报的 `h` 往往只是字形
+/// 高度（日志里见过 18、甚至 1），而中文字形带下伸部分、行框比它高，
+/// 2px 的缝隙等于没有。给到 6px 才有肉眼可见的分隔。
+const GAP: i32 = 6;
+
+/// 光标矩形高度的下限。
+///
+/// 有的客户端（GTK/Chromium 那条路）上报 `h=1` 甚至 `0`，若直接拿来做
+/// 「光标底边」，候选条会正好落在字行上。不足一行时按一行算。
+const MIN_CURSOR_H: i32 = 16;
 /// 一条横排最多展示几条
 const MAX_ITEMS: usize = 9;
 /// 与屏幕边缘至少留这么多
 const EDGE: i32 = 8;
-/// wl_shm 的 argb8888
-const SHM_FORMAT_ARGB8888: u32 = 0;
 /// 命名空间：`hyprctl layers` / `swaymsg -t get_tree` 里能一眼认出是谁
 const NAMESPACE: &str = "xime-popup";
 
@@ -61,19 +70,48 @@ impl Popup {
     ///
     /// 连不上、没有 `zwlr_layer_shell_v1`（GNOME/Mutter 就没有）、线程起不来都
     /// 返回 `None`——调用方据此退回 X11 或客户端自绘，不影响输入本身。
-    pub fn spawn(style: Style) -> Option<Popup> {
+    pub fn spawn(config: Arc<ConfigStore>) -> Option<Popup> {
         let (tx, rx) = channel();
         let (ok_tx, ok_rx) = channel();
         let spawned = thread::Builder::new()
             .name("xime-layer-popup".into())
-            .spawn(move || match Win::new(style) {
-                Ok(mut win) => {
-                    let _ = ok_tx.send(true);
-                    win.run(rx);
-                }
-                Err(e) => {
-                    eprintln!("xime-dbus: layer-shell 候选窗不可用（{e}）");
-                    let _ = ok_tx.send(false);
+            .spawn(move || {
+                // 线程级自愈：事件循环退出（连接被合成器断、wl_shm 分配失败…）
+                // 之后重建连接继续服务。没有这一步时，进程还活着、输入法还在
+                // 上屏，候选窗却从某一刻起再也不出现，而且一句日志都没有
+                // ——「第一次输入有候选框，后面就没了」就是这么来的。
+                // 重连时把同一个 ConfigStore 传进去，样式天然保持最新。
+                let mut reported = false;
+                let mut rebuild_fails = 0usize;
+                loop {
+                    match Win::new(config.clone()) {
+                        Ok(mut win) => {
+                            if !reported {
+                                let _ = ok_tx.send(true);
+                                reported = true;
+                            }
+                            rebuild_fails = 0;
+                            if !win.run(&rx) {
+                                // 发送端没了：调用方已经不要这个候选窗了
+                                return;
+                            }
+                            eprintln!("xime-dbus: layer 候选窗事件循环已退出，重建连接后继续");
+                        }
+                        Err(e) => {
+                            if !reported {
+                                eprintln!("xime-dbus: layer-shell 候选窗不可用（{e}）");
+                                let _ = ok_tx.send(false);
+                                return;
+                            }
+                            rebuild_fails += 1;
+                            if rebuild_fails > 5 {
+                                eprintln!("xime-dbus: layer 候选窗重建连续失败 5 次（{e}），放弃");
+                                return;
+                            }
+                            eprintln!("xime-dbus: layer 候选窗重建失败（{e}），稍后重试");
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(200));
                 }
             });
         if spawned.is_err() {
@@ -83,6 +121,20 @@ impl Popup {
             Ok(true) => Some(Popup { tx }),
             _ => None,
         }
+    }
+
+    /// 离线探针（`--popup-layer-test`）用固定样式启动，不依赖磁盘配置。
+    pub fn spawn_with_style(style: Style) -> Option<Popup> {
+        let settings = config::Settings {
+            layout: style.layout,
+            cols: style.cols,
+            theme: style.theme,
+            ..Default::default()
+        };
+        Self::spawn(ConfigStore::from_settings(
+            settings,
+            config::CliOverrides::default(),
+        ))
     }
 
     pub fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
@@ -134,14 +186,6 @@ struct Frame {
     pixels: Vec<u32>,
 }
 
-struct Buf {
-    shm: Shm,
-    pool: u32,
-    buffer: u32,
-    w: i32,
-    h: i32,
-}
-
 struct Win {
     conn: Conn,
     reg: u32,
@@ -151,7 +195,7 @@ struct Win {
     shell: u32,
     outputs: Vec<Output>,
     /// 只取一个 output 名作为初始绑定；真正要用哪块屏由光标位置决定
-    style: Style,
+    config: Arc<ConfigStore>,
     surf: u32,
     ls: u32,
     /// 当前 layer surface 挂在哪块屏上（outputs 下标）；换屏要重建
@@ -166,16 +210,17 @@ struct Win {
     last_size: (i32, i32),
     /// 等 configure 期间暂存的这一帧
     pending: Option<Frame>,
-    buf: Option<Buf>,
+    buf: Option<xime_wl::ShmBuffer>,
     mapped: bool,
     /// Slint 离屏渲染器；`XIME_POPUP_RENDER=canvas` 时置 None 走位图图集
-    ui: Option<SlintUi>,
+    ui: Option<SharedSlint>,
     dead: bool,
 }
 
 impl Win {
-    fn new(style: Style) -> Result<Win, String> {
+    fn new(config: Arc<ConfigStore>) -> Result<Win, String> {
         let conn = Conn::connect_client().map_err(|e| format!("连不上 Wayland: {e}"))?;
+        let style = config.style();
         let mut win = Win {
             conn,
             reg: 0,
@@ -184,7 +229,7 @@ impl Win {
             shm_global: 0,
             shell: 0,
             outputs: Vec::new(),
-            style,
+            config,
             surf: 0,
             ls: 0,
             on_output: None,
@@ -219,7 +264,7 @@ impl Win {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(1.0);
-            match SlintUi::new(scale, &win.style) {
+            match SharedSlint::get(scale, &style) {
                 Some(u) => {
                     eprintln!("xime-dbus: 候选窗使用 Slint 软件渲染（scale={scale}）");
                     win.ui = Some(u);
@@ -288,22 +333,31 @@ impl Win {
         Ok(())
     }
 
-    fn run(&mut self, rx: Receiver<Cmd>) {
+    /// 事件循环。返回 false 表示调用方已经关掉发送端，线程该收摊了。
+    ///
+    /// 任何时候退出都要说明原因：这个线程以前有两条静默 `return`，
+    /// 「候选窗突然不再出现」查了整晚才定位到是它悄悄死了。
+    fn run(&mut self, rx: &Receiver<Cmd>) -> bool {
         loop {
             while let Some(m) = self.conn.next_msg() {
                 if self.dispatch(m).is_err() || self.dead {
-                    return;
+                    eprintln!("xime-dbus: layer 候选窗事件循环退出（协议错误或连接已断）");
+                    return true;
                 }
             }
             match self.conn.wait(50) {
                 Ok(true) => {
-                    if self.conn.fill().is_err() {
-                        return;
+                    if let Err(e) = self.conn.fill() {
+                        eprintln!("xime-dbus: layer 候选窗读连接失败（{e}），事件循环退出");
+                        return true;
                     }
                     continue;
                 }
                 Ok(false) => {}
-                Err(_) => return,
+                Err(e) => {
+                    eprintln!("xime-dbus: layer 候选窗等待事件失败（{e}），事件循环退出");
+                    return true;
+                }
             }
             match rx.recv_timeout(Duration::from_millis(1)) {
                 Ok(Cmd::Show { rect, cands, sel, mode }) => {
@@ -317,7 +371,7 @@ impl Win {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => return false,
             }
         }
     }
@@ -397,7 +451,7 @@ impl Win {
                     self.configured = false;
                     self.last_size = (0, 0);
                     self.pending = None;
-                    self.buf = None;
+                    let _ = xime_wl::ShmBuffer::destroy(&mut self.buf, &mut self.conn);
                 }
                 _ => {}
             }
@@ -435,9 +489,16 @@ impl Win {
         }
         let lw = ((pw + scale - 1) / scale).max(1);
         let lh = ((ph + scale - 1) / scale).max(1);
+        if std::env::var_os("XIME_DIAG_UI").is_some() {
+            eprintln!(
+                "xime-dbus: [diag] layer show rect={rect:?} out={}x{}@{},{} scale={scale} px={pw}x{ph} logical={lw}x{lh}",
+                out.w, out.h, out.x, out.y
+            );
+        }
 
         // 定位：光标矩形是全局坐标，换到这块屏的局部坐标再用 margin 摆
         let (cx, cy, _cw, ch) = rect;
+        let ch = ch.max(MIN_CURSOR_H);
         let lx = cx - out.x;
         let ly = cy - out.y;
         let mut x = lx;
@@ -482,8 +543,16 @@ impl Win {
         if let Some(serial) = self.need_ack.take() {
             proto::layer_ack(&mut self.conn, self.ls, serial).map_err(|e| e.to_string())?;
         }
-        self.ensure_buffer(f.pw, f.ph)?;
-        if let Some(b) = &mut self.buf {
+        {
+            let b = xime_wl::ShmBuffer::ensure(
+                &mut self.buf,
+                &mut self.conn,
+                self.shm_global,
+                "xime-layer-popup",
+                f.pw,
+                f.ph,
+            )
+            .map_err(|e| e.to_string())?;
             b.shm.upload(&f.pixels);
         }
         proto::layer_set_size(&mut self.conn, self.ls, f.lw as u32, f.lh as u32)
@@ -500,6 +569,12 @@ impl Win {
             .map_err(|e| e.to_string())?;
         proto::surface_commit(&mut self.conn, self.surf).map_err(|e| e.to_string())?;
         self.mapped = true;
+        if std::env::var_os("XIME_DIAG_UI").is_some() {
+            eprintln!(
+                "xime-dbus: [diag] layer flush attach {}x{} at {},{}",
+                f.lw, f.lh, f.x, f.y
+            );
+        }
         Ok(())
     }
 
@@ -513,8 +588,18 @@ impl Win {
         proto::surface_attach(&mut self.conn, self.surf, None, 0, 0).map_err(|e| e.to_string())?;
         proto::surface_commit(&mut self.conn, self.surf).map_err(|e| e.to_string())?;
         self.mapped = false;
-        // 撤回缓冲后合成器会把 surface 置回未映射；「已配置」凭证随之作废，
-        // 下次显示重新走一遍 set_size → configure，才不会撞上那条协议错误
+        // 隐藏后直接把这个 layer surface 拆掉，下次显示重建。
+        //
+        // 不能复用：surface 撤回缓冲就等于 unmap，KWin 之后不会再为
+        // `set_size` 回 configure，而复用的 surface 恰好要等那次 configure
+        // 才肯挂缓冲 —— 于是第二次输入起候选窗永远不出现，且没有任何报错。
+        // 新建 surface 的首次提交必定回 configure，是最省心的路径；
+        // 共用一条连接、共用 wl_shm 缓冲池，开销只有一对对象的新建/销毁。
+        let _ = proto::layer_destroy(&mut self.conn, self.ls);
+        let _ = proto::surface_destroy(&mut self.conn, self.surf);
+        self.ls = 0;
+        self.surf = 0;
+        self.on_output = None;
         self.configured = false;
         self.last_size = (0, 0);
         self.pending = None;
@@ -559,34 +644,37 @@ impl Win {
 
     /// 画一帧，返回（物理宽、物理高、ARGB8888 像素）
     fn render(&mut self, shown: &[String], scale: i32, mode: Mode) -> (i32, i32, Vec<u32>) {
-        // 换屏后 scale 变了：重建渲染器，否则字形按旧倍数画
-        if let Some(ui) = self.ui.as_mut() {
-            if ui.scale() != scale as f32 {
-                self.ui = SlintUi::new(scale as f32, &self.style);
+        self.config.maybe_reload();
+        let style = self.config.style();
+        if let Some(ui) = self.ui.as_ref() {
+            // 切换提示走 .slint 的 osd 分支：单标签、无序号。
+            // scale 随请求携带，换屏后由共享渲染线程自行切换，不需要重建渲染器。
+            let rendered = if mode == Mode::Osd {
+                ui.render_osd(
+                    shown.first().map(String::as_str).unwrap_or(""),
+                    scale as f32,
+                    &style,
+                )
+            } else {
+                ui.render(shown, false, false, scale as f32, &style)
+            };
+            if let Some((w, h, pixels)) = rendered {
+                return (w, h, pixels);
             }
         }
-        if let Some(ui) = self.ui.as_mut() {
-            // 切换提示走 .slint 的 osd 分支：单标签、无序号
-            let (w, h) = if mode == Mode::Osd {
-                ui.render_osd(shown.first().map(String::as_str).unwrap_or(""))
-            } else {
-                ui.render(shown, false, false)
-            };
-            return (w, h, ui.out().to_vec());
-        }
-        // --legacy-ui 或 Slint 初始化失败：退回手写 Canvas
+        // --legacy-ui、Slint 初始化失败或渲染线程退出：退回手写 Canvas
         let probe = Canvas::new(1, 1);
         let text = shown.first().map(String::as_str).unwrap_or("");
         let (w, h) = if mode == Mode::Osd {
-            popup::measure_osd(&probe, text, &self.style)
+            popup::measure_osd(&probe, text, &style)
         } else {
-            popup::measure(&probe, shown, &self.style)
+            popup::measure(&probe, shown, &style)
         };
         if w <= 0 || h <= 0 {
             return (0, 0, Vec::new());
         }
         let mut c = Canvas::new(w, h);
-        popup::paint(&mut c, shown, &self.style, mode);
+        popup::paint(&mut c, shown, &style, mode);
         (w, h, c.px)
     }
 
@@ -601,7 +689,7 @@ impl Win {
             self.ls = 0;
             self.surf = 0;
             self.mapped = false;
-            self.buf = None;
+            let _ = xime_wl::ShmBuffer::destroy(&mut self.buf, &mut self.conn);
         }
         let out_id = self.outputs[out_idx].id;
         let surf = self.conn.alloc_id();
@@ -644,35 +732,4 @@ impl Win {
         Ok(())
     }
 
-    fn ensure_buffer(&mut self, w: i32, h: i32) -> Result<(), String> {
-        if let Some(b) = &self.buf {
-            if b.w == w && b.h == h {
-                return Ok(());
-            }
-        }
-        if let Some(b) = self.buf.take() {
-            let _ = proto::buffer_destroy(&mut self.conn, b.buffer);
-            let _ = proto::pool_destroy(&mut self.conn, b.pool);
-        }
-        let size = (w as usize) * (h as usize) * 4;
-        let shm = Shm::new("xime-layer-popup", size).map_err(|e| e.to_string())?;
-        let fd = shm.fd;
-        let pool = self.conn.alloc_id();
-        proto::create_pool(&mut self.conn, self.shm_global, pool, fd, size as i32)
-            .map_err(|e| e.to_string())?;
-        let buffer = self.conn.alloc_id();
-        proto::pool_create_buffer(
-            &mut self.conn,
-            pool,
-            buffer,
-            0,
-            w,
-            h,
-            w * 4,
-            SHM_FORMAT_ARGB8888,
-        )
-        .map_err(|e| e.to_string())?;
-        self.buf = Some(Buf { shm, pool, buffer, w, h });
-        Ok(())
-    }
 }

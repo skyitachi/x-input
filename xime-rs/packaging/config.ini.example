@@ -47,3 +47,24 @@ hl_radius = 7
 hl_pad_y = 1
 # 面板描边宽度，0 表示不描边
 border_width = 1
+
+[apps]
+# 按应用设默认输入法。程序名取自客户端在 CreateInputContext 里报的 program
+# （一般是可执行名，小写）。值 zh=中文 / en=英文；支持尾通配 code* = en。
+#
+# 只在 fcitx5 DBus 前端生效：Wayland 原生协议与 IBus 协议不携带应用名，
+# 那两条链路上的应用一律跟随全局状态（Ctrl+Space / Shift 切换）。
+#
+# 命中规则后，该应用首次聚焦用这里的默认值；用户若在里面手动切过中英，
+# 结果会被记住（~/.local/state/xime/app-modes.tsv），下次聚焦恢复上次状态。
+# 想回到「每次都用 [apps] 默认」，运行 xime --clear-app-modes。
+#
+# 多条规则同时命中时取最具体的那条：精确名 > 长前缀 > 短前缀，
+# 与书写先后无关。所以下面 code* = en 与 code-insiders = zh 并存时，
+# code-insiders 取中文，code / codium 取英文。
+#
+# konsole       = en
+# kate          = en
+# code*         = en
+# code-insiders = zh
+# workbuddy     = zh

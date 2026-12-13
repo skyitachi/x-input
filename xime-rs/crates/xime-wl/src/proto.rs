@@ -378,3 +378,137 @@ pub fn panel_get_surface(c: &mut Conn, panel: u32, surf: u32, id: u32) -> io::Re
 pub fn panel_set_overlay(c: &mut Conn, psurf: u32) -> io::Result<()> {
     c.send(psurf, 1, &Msg::new())
 }
+
+// ---------------------------------------------------------------------------
+// xdg-shell：设置页这类「普通应用窗口」用 v6 的核心部分
+// ---------------------------------------------------------------------------
+//
+// 候选窗走 layer-shell（要贴光标、不能抢焦点），但设置页是个普通窗口：
+// 要有标题栏、能被平铺、能被 Alt+Tab 选中，这些只有 xdg_toplevel 给。
+
+pub const IFACE_XDG_WM_BASE: &str = "xdg_wm_base";
+pub const IFACE_CURSOR_SHAPE: &str = "wp_cursor_shape_manager_v1";
+pub const IFACE_DECORATION: &str = "zxdg_decoration_manager_v1";
+
+// --- xdg_wm_base
+// request 2: get_xdg_surface(id new_id, surface object)
+pub fn xdg_get_surface(c: &mut Conn, wm: u32, id: u32, surface: u32) -> io::Result<()> {
+    c.send(wm, 2, Msg::new().new_id(id).u32(surface))
+}
+
+// request 3: pong(serial uint)。收到 ping 不回，合成器会判定客户端无响应。
+pub fn xdg_pong(c: &mut Conn, wm: u32, serial: u32) -> io::Result<()> {
+    c.send(wm, 3, Msg::new().u32(serial))
+}
+
+// --- xdg_surface
+// request 0: destroy
+// 关窗时没显式调它：进程紧跟着就退出，断连接时合成器会自己回收。
+// 留着是因为「设置页关掉后主窗口还在」这种多窗口场景会需要。
+#[allow(dead_code)]
+pub fn xdg_surface_destroy(c: &mut Conn, xs: u32) -> io::Result<()> {
+    c.send(xs, 0, &Msg::new())
+}
+
+// request 5: move(seat object, serial uint)。由客户端发起拖动：
+// 合成器接管这次拖动，直到按钮松开——不用自己算位移。
+pub fn toplevel_move(c: &mut Conn, tl: u32, seat: u32, serial: u32) -> io::Result<()> {
+    c.send(tl, 5, Msg::new().u32(seat).u32(serial))
+}
+
+// request 1: get_toplevel(id new_id)
+pub fn xdg_get_toplevel(c: &mut Conn, xs: u32, id: u32) -> io::Result<()> {
+    c.send(xs, 1, Msg::new().new_id(id))
+}
+
+// request 3: set_window_geometry(x int, y int, width int, height int)
+// 告诉合成器哪块是「窗口内容」，阴影/圆角由它自己加。不设的话按整个缓冲算。
+pub fn xdg_set_geometry(c: &mut Conn, xs: u32, x: i32, y: i32, w: i32, h: i32) -> io::Result<()> {
+    c.send(xs, 3, Msg::new().i32(x).i32(y).i32(w).i32(h))
+}
+
+// request 4: ack_configure(serial uint)。不 ack 就 attach 缓冲是协议错误。
+pub fn xdg_ack(c: &mut Conn, xs: u32, serial: u32) -> io::Result<()> {
+    c.send(xs, 4, Msg::new().u32(serial))
+}
+
+// --- xdg_toplevel
+// request 0: destroy
+pub fn toplevel_destroy(c: &mut Conn, tl: u32) -> io::Result<()> {
+    c.send(tl, 0, &Msg::new())
+}
+
+// request 2: set_title(string)
+pub fn toplevel_set_title(c: &mut Conn, tl: u32, title: &str) -> io::Result<()> {
+    c.send(tl, 2, Msg::new().string(title))
+}
+
+// request 3: set_app_id(string)。决定任务栏图标与「按应用分输入法」的匹配名。
+pub fn toplevel_set_app_id(c: &mut Conn, tl: u32, app_id: &str) -> io::Result<()> {
+    c.send(tl, 3, Msg::new().string(app_id))
+}
+
+// request 8: set_min_size(width int, height int)
+pub fn toplevel_set_min_size(c: &mut Conn, tl: u32, w: i32, h: i32) -> io::Result<()> {
+    c.send(tl, 8, Msg::new().i32(w).i32(h))
+}
+
+// --- wl_seat
+// request 0: get_pointer(id new_id)
+pub fn seat_get_pointer(c: &mut Conn, seat: u32, id: u32) -> io::Result<()> {
+    c.send(seat, 0, Msg::new().new_id(id))
+}
+
+// request 1: get_keyboard(id new_id)
+pub fn seat_get_keyboard(c: &mut Conn, seat: u32, id: u32) -> io::Result<()> {
+    c.send(seat, 1, Msg::new().new_id(id))
+}
+
+// ---------------------------------------------------------------------------
+// zxdg-decoration-unstable-v1：向合成器要「服务端装饰」，也就是系统标题栏
+// ---------------------------------------------------------------------------
+//
+// 不声明这个协议，KWin 会按「客户端自己画装饰」处理：既不给标题栏，也不给
+// 关闭按钮，窗口还不能拖动——自绘窗口里最容易被忽略的坑。
+// 声明后由合成器画原生标题栏（Breeze / Adwaita 都是它自己的样式），
+// 点 ✕ 会以 xdg_toplevel.close 发回来。
+
+// zxdg_decoration_manager_v1 request 1: get_toplevel_decoration(new_id, toplevel)
+pub fn decoration_get_toplevel(c: &mut Conn, mgr: u32, id: u32, toplevel: u32) -> io::Result<()> {
+    c.send(mgr, 1, Msg::new().new_id(id).u32(toplevel))
+}
+
+// zxdg_toplevel_decoration_v1 request 1: set_mode(mode uint)
+// 取值是 1 = client_side、2 = server_side（这个枚举从 1 开始，
+// 和 xdg_toplevel 里那些从 0 开始的枚举不一样，写反了会表现为「谁都不画标题栏」）
+pub fn decoration_set_mode(c: &mut Conn, deco: u32, mode: u32) -> io::Result<()> {
+    c.send(deco, 1, Msg::new().u32(mode))
+}
+
+// --- wl_pointer
+// request 0: set_cursor(serial uint, surface object, hotspot_x int, hotspot_y int)
+// 传 0 表示隐藏光标（由合成器决定画什么）。
+// 实际走的是 wp_cursor_shape_manager_v1（能跟随桌面光标主题），
+// 这个留作「没有 cursor-shape 协议」时的兜底。
+#[allow(dead_code)]
+pub fn pointer_set_cursor(c: &mut Conn, ptr: u32, serial: u32, surface: u32, hx: i32, hy: i32) -> io::Result<()> {
+    c.send(ptr, 0, Msg::new().u32(serial).u32(surface).i32(hx).i32(hy))
+}
+
+// --- wp_cursor_shape_manager_v1
+// request 1: get_pointer(cursor_shape_device new_id, pointer object)
+pub fn cursor_shape_get_pointer(c: &mut Conn, mgr: u32, id: u32, pointer: u32) -> io::Result<()> {
+    c.send(mgr, 1, Msg::new().new_id(id).u32(pointer))
+}
+
+// request 1: set_shape(serial uint, shape uint)。1 = default，即系统箭头。
+// 用这个协议而不是自建光标表面：不用读光标主题、不用画，且各桌面都会跟着
+// 自己的光标尺寸与缩放走。
+//
+// 注意 opcode 是 1，不是 0：wp_cursor_shape_device_v1 的 request 0 是
+// destroy。写成 0 的后果极其隐蔽——合成器按 destroy 处理（无参数），多出来的
+// 8 字节被当成下一条消息的头部，整个字节流从此错位；过一会儿才报一句
+// `invalid object N`（N 正是这个已被销毁的光标设备），看起来跟光标毫无关系。
+pub fn cursor_shape_set(c: &mut Conn, dev: u32, serial: u32, shape: u32) -> io::Result<()> {
+    c.send(dev, 1, Msg::new().u32(serial).u32(shape))
+}

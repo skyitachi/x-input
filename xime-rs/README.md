@@ -67,6 +67,7 @@ wlroots 系用 `zwp_input_method_v2`，KWin 用 `zwp_input_method_v1`（`--front
 | KDE Plasma (KWin) | ✅ | 走 `zwp_input_method_v1`；必须由 KWin 拉起（写 `kwinrc` 的 `InputMethod`，值必须是 `.desktop`）；`xime-setup` 自动接线 |
 | sway / Hyprland / labwc | ✅ | 直接作为普通客户端运行（`zwp_input_method_v2`） |
 | GNOME (Mutter) | ✅ | 用 `--ibus` 前端。Mutter 没实现 `zwp_input_method_v2`，但它实现了 IBus 这条完全不同的路，见「第三条路」 |
+| deepin (DDE) | ✅ | 自带 fcitx5 分支，走 `--dbus` 前端即可；会话类型是 X11 时 Wayland 前端自动不启用 |
 | GTK3 / GTK4 / Qt / Electron 应用 | ✅ | 走 `zwp_text_input_v3`；设了 `QT_IM_MODULE`/`GTK_IM_MODULE` 的 X11/XWayland 应用改由 DBus 前端接（见下） |
 | XWayland 应用 / xterm | ❌ | 不在协议覆盖范围内（要用只能走 XIM，那是框架的路子；KDE 上同理，KWin 只为 wl_surface 建上下文） |
 
@@ -81,7 +82,8 @@ GTK_IM_MODULE=fcitx
 XMODIFIERS=@im=fcitx
 ```
 
-现在由 `xime-both` 同时跑两个前端，这条 DBus 通道正好被接下，于是：
+现在由 `xime --both` 在同一进程内同时跑两个前端（`xime-both` 负责包装），
+这条 DBus 通道正好被接下，于是：
 
 | 应用 | 实际走哪条 | 结果 |
 |---|---|---|
@@ -164,7 +166,7 @@ python3 tools/uinput-send.py text:nihao sleep:1.2 shot:/tmp/preedit.png space en
 软光栅绘制，鼠标事件照常接收——候选窗是穿透的，设置窗不必穿透。加一份
 `~/.config/xime/config.toml` 读写即可。这是产品化方向，不动摇零依赖的架构前提。
 
-### 第二条路：DBus 前端（`xime --dbus`），与第一条路同时跑
+### 第二条路：DBus 前端（`--both` 的同进程线程，或独立 `xime --dbus`）
 
 上面表格里打 ❌ 的几种情况——X11/XWayland、以及只认 fcitx 的程序
 （微信、WPS、Electron）——由 `--dbus` 前端覆盖。它根本不碰 Wayland 协议，
@@ -172,15 +174,18 @@ python3 tools/uinput-send.py text:nihao sleep:1.2 shot:/tmp/preedit.png space en
 fcitx5-gtk 客户端连上来：
 
 ```sh
-xime-both                # 推荐：Wayland 前端 + DBus 前端一起起
+xime-both                # 推荐：exec xime --both，单进程提供两个前端
 xime-both --status       # 看两个前端各自在跑没、服务名归谁
+xime --both --verbose    # 直接起单进程双前端
 xime --dbus --verbose    # 只起 DBus 前端（需先停掉 fcitx5，服务名唯一）
 ```
 
-`xime-both` 是普通 shell 脚本（`packaging/xime-both`，装成 `/usr/bin/xime-both`）：
-Wayland 前端在后台语义上前台运行，DBus 前端作为它的兄弟进程；收到 SIGTERM 一并回收，
-Wayland 前端自己崩了也**不**杀 DBus 那半边（X11 应用还要用）。fcitx5 在跑时自动跳过
-DBus 前端，避免抢服务名。
+`xime-both` 是薄 shell 启动器（`packaging/xime-both`，装成 `/usr/bin/xime-both`）：
+正常 Wayland 会话直接 `exec xime --both`，Wayland 主线程与 fcitx5 DBus 后台线程共享
+同一份 `Arc<Global>` / Decoder / 上屏历史 / `SharedSlint`。Wayland 前端退出时先释放
+单实例锁，再继续守候 DBus 线程（X11 应用还要用）；服务名被真 fcitx5 占用时只跳过
+DBus 线程，Wayland 不受影响。KDE 无 `WAYLAND_SOCKET` 时脚本只驻留席位看门狗，
+由 KWin 拉起 `xime --both`，不会抢先抢走服务名。
 
 | 场景 | Wayland 前端 | `--dbus` 前端 | `--ibus` 前端 |
 |---|---|---|---|
@@ -275,34 +280,107 @@ ibus engine                      # 看当前引擎
 ibus list-engine | grep -A2 中文  # 看 xime 有没有被注册上
 ```
 
+### 按应用分默认输入法（KDE / GNOME / Hyprland / deepin）
+
+终端里想默认英文、聊天软件里想默认中文。在 `~/.config/xime/config.ini` 写：
+
+```ini
+[apps]
+konsole       = en
+kate          = en
+code*         = en
+code-insiders = zh
+workbuddy     = zh
+```
+
+规则命中后，该应用**首次**聚焦用这个默认值；用户在里面手动切过中英，结果会被
+记住（`~/.local/state/xime/app-modes.tsv`），下次聚焦恢复上次状态。优先级是
+**记忆 > `[apps]` 规则 > 全局**。多条规则同时命中取最具体的那条（精确名 >
+长前缀 > 短前缀，与书写顺序无关——`[apps]` 的键按散列表存，顺序本来就不稳定）。
+
+改完 `[apps]` 保存后**不用重启输入法**：Wayland 与 DBus 前端共享同一份
+`ConfigStore`，新建窗口与已打开的窗口都会按 `apps_generation` 快路径在下次
+按键/聚焦时切到新规则；`xime --settings` 保存后更是通过 `ReloadConfig` 立即生效。
+
+```sh
+xime --app-modes            # 看规则与已记住的状态
+xime --app-name             # 排查：当前应用名、来源、最终会用的模式
+xime --app-name --watch 10  # 边切窗口边看推送（不抢键盘，只监听）
+xime --clear-app-modes      # 清空记忆
+```
+
+**难点在这儿**：Wayland 的 `zwp_input_method_v1/v2` 在 activate 时只告诉「有个输入框
+活了」，**不告诉是哪个应用**；IBus 协议同样没有这个字段。所以各桌面得各找门路：
+
+| 环境 | 应用名从哪来 | 要装东西吗 |
+|---|---|---|
+| **Hyprland** | 直连合成器 IPC socket（与 `hyprctl activewindow` 同一个请求） | 不要 |
+| **KDE**（带 fcitx5 模块的应用） | `CreateInputContext` 的 `program` | 不要 |
+| **KDE**（Wayland 原生应用） | KWin 脚本 `callDBus` 推给 `org.xime.Focus` | `xime --install-app-hooks` |
+| **GNOME** | Shell 扩展推给 `org.xime.Focus` | `xime --install-app-hooks`（需重新登录） |
+| **deepin** | 自带 fcitx5 分支，走 `program` | 不要 |
+| **X11 会话 / XWayland** | `_NET_ACTIVE_WINDOW` → `WM_CLASS` | 不要 |
+
+```sh
+xime --install-app-hooks     # 按当前桌面装对应组件（KDE 立即生效 / GNOME 需重新登录）
+xime --uninstall-app-hooks
+```
+
+KDE 与 GNOME 为什么非得装东西：两家都不允许普通进程知道焦点窗口是谁。KDE 的
+`org.kde.KWin.queryWindowInfo` 是给人用的（调用后鼠标变准星、要用户点一个窗口），
+`getWindowInfo` 要一个没人发放的窗口 UUID；GNOME 的
+`org.gnome.Shell.Introspect.GetWindows` 字段其实齐全（`wm-class` / `app-id` /
+`has-focus`），但有 D-Bus 发送方白名单，只放行 XDG portal，普通进程一律
+`AccessDenied`。唯一的路是让代码跑进合成器进程，主动把应用名推出来。
+
+> 踩坑记录：`org.kde.kwin.Scripting.loadScript` 收的是**脚本文件本身**
+> （`contents/code/main.js`），传包的 `metadata.json` 会被当 JS 解析并报
+> `Expected token ','`；而 `loadDeclarativeScript` 收的又必须是文件不是目录。
+> 装完可以用 `isScriptLoaded` 查——但它对普通文件脚本恒为 false，别拿它当判据，
+> 用 `xime --app-name --watch` 看有没有推送才准。
+
 ---
 
 
 ## 三、架构
 
 ```
-src/
-├── main.rs     事件循环、按键路由、提交/回注、候选窗生命周期
-├── wire.rs     Wayland wire 协议：连接、编解码、fd 传递（SCM_RIGHTS）
-├── proto.rs    协议请求构造（每个函数对应 XML 里一个 request，opcode 标注来源）
-├── keymap.rs   XKB keymap 文本解析 → keycode/keysym 表（替代 libxkbcommon）
-├── dict.rs     词库：include_bytes! 零拷贝 + 二分查找 + O(1) 长度过滤
-├── engine.rs   N-best 解码器
-├── ngram.rs    三元语言模型：KN 回退链 + 上下文预热（Ctx）
-├── fuzzy.rs    模糊音与拼写错：音节表 + 音节级替换 + 编辑距离 1
-├── render.rs   软光栅：圆角矩形 + 字形 alpha 叠加 + 彩色 emoji 合成 + BMP 输出
-├── font.rs     字形图集解析
-├── emoji.rs    彩色 emoji 词表检索 + CBDT 位图图集（矢量缺字时回退）
+crates/xime-core/src/    核心引擎：零 Wayland / DBus / Slint 依赖
+├── data.rs    只读数据加载层：默认外部 mmap（/usr/share/xime 等），可选 embed-data 内嵌
+├── keymap.rs  XKB keymap 文本解析 → keycode/keysym 表（替代 libxkbcommon）
+├── dict.rs    词库：只读 mmap 零拷贝 + 二分查找 + O(1) 长度过滤
+├── engine.rs  N-best 解码器（进程级共享 Decoder 缓存 + 轻量级每上下文 Engine 会话态）
+├── ngram.rs   三元语言模型：KN 回退链 + 上下文预热（Ctx）
+├── fuzzy.rs   模糊音与拼写错：音节表 + 音节级替换 + 编辑距离 1
+├── render.rs  软光栅：圆角矩形 + 字形 alpha 叠加 + 彩色 emoji 合成 + BMP 输出
+├── font.rs    字形图集解析
+├── emoji.rs   彩色 emoji 词表检索 + CBDT 位图图集（矢量缺字时回退）
 ├── emoji_vec.rs 矢量 emoji：COLRv0 轮廓按目标 DPI 光栅化（tiny-skia）
-├── popup.rs    候选条布局与配色
-├── en.rs       英文前缀补全：字母序二分 + 词频排序
-├── zh.rs       简繁转换：单字映射 + 词级例外 + 词条可见性
-├── session.rs  三个前端共用的按键状态机（中英状态、组字串、翻页、共享状态文件）
-├── fcitx_dbus.rs  DBus 前端：冒充 fcitx5 守护进程（`--dbus`）
-├── ibus.rs     IBus 前端：Factory/Engine 对象 + IBUS_ADDRESS 解析（`--ibus`）
+├── popup.rs   候选条布局与配色
+├── en.rs      英文前缀补全：字母序二分 + 词频排序
+├── zh.rs      简繁转换：单字映射 + 词级例外 + 词条可见性
+├── session.rs 三个前端（Wayland / DBus / IBus）共用的输入会话状态机
+├── config.rs / history.rs / app_mode.rs / im_state.rs
+└── ...
+
+crates/xime-wl/src/      公共 Wayland 底层：仅依赖 libc
+├── wire.rs    Wayland wire 协议：连接、编解码、fd 传递（SCM_RIGHTS）
+├── proto.rs   协议请求构造（每个函数对应 XML 里一个 request，opcode 标注来源）
+├── shm.rs     memfd + mmap 提供 wl_shm 像素内存
+└── buffer.rs  ShmBuffer：wl_shm_pool + wl_buffer 生命周期
+
+src/                     主包 xime：协议前端 + UI 外壳 + CLI
+├── main.rs    命令行入口路由、`--both` 单进程多前端
+├── cli.rs     参数解析、诊断（--check/--probe）、离屏渲染探针与微基准
+├── wayland.rs Wayland 原生前端（v1/v2 协议、键盘抓取与回注、候选窗生命周期）
+├── fcitx_dbus.rs  DBus 前端：冒充 fcitx5 守护进程（`--dbus` / `--both` 线程）
+├── ibus.rs    IBus 前端：Factory/Engine 对象 + IBUS_ADDRESS 解析（`--ibus`）
+├── ui_slint.rs  SlintUi + SharedSlint 进程级共享渲染线程
 ├── layer_popup.rs  DBus 前端的自绘候选窗：layer-shell overlay（独立 Wayland 连接）
 ├── x11_popup.rs    DBus 前端的自绘候选窗：X11 override-redirect（X11 会话 / 回退）
-└── shm.rs      memfd + mmap 提供 wl_shm 像素内存
+├── settings/  独立设置界面（schema → model → form → view trait → Slint）
+├── app_name.rs / app_hooks.rs / single_instance.rs
+└── ...
 data/
 ├── dict.bin    35.2 万词条（10.5MB）
 ├── val_map.bin 词条 id → 词形 id（1.3MB，供 ngram 查概率）
@@ -319,8 +397,9 @@ data/
 └── hant-chars.txt  繁体字符集（供 mkfont 烘焙字形）
 ```
 
-数据在**构建期**烘焙成二进制，运行时用 `include_bytes!` 映射进只读段：
-不解析、不分配、不依赖 fontconfig/freetype，也不携带 TTF 文件。
+数据在**构建期**烘焙成二进制（约 46MB），默认安装到 `/usr/share/xime/`（或 `~/.local/share/xime/`），
+运行时通过 `crates/xime-core/src/data.rs` 只读 `mmap` 零拷贝加载、多进程共享内核页缓存（开发期自动回退到源码 `data/` 目录，
+也支持 `XIME_DATA_DIR` 覆盖）。如需单文件便携构建，可编译时启用 `--features embed-data` 切回 `include_bytes!`。
 
 ### 3.1 彩色 emoji
 
@@ -491,8 +570,10 @@ exact_into: lower_bound(p) → 长度 != len(p) 就返回
 ## 五、验证
 
 ```
-$ cargo test --release
-running 46 tests ... test result: ok. 46 passed; 0 failed
+$ cargo test --workspace --release
+xime (主包):   63 passed; 0 failed
+xime-core:    106 passed; 0 failed
+xime-wl:        8 passed; 0 failed
 ```
 
 覆盖：常用词、整句解码、简拼、尾部补全、多音字（银行/重庆）、ü 写作 v、
@@ -592,15 +673,20 @@ fontconfig 等库；不再需要 musl target。重新生成数据（`scripts/gen
 
 ```sh
 ./build.sh
-#  1/5 版本号（Cargo.toml 的 patch 位 +1，如 0.3.0 -> 0.3.1）
+#  1/5 版本号（读 Cargo.toml，不自增；要抬位用 ./build.sh --bump / --bump-minor）
 #  2/5 数据（复用 data/*.bin，缺失时调用 ../wayland-ime/tools 生成；
 #      简繁表由 scripts/gen-zh.py 用 OpenCC 预生成，并顺带导出繁体字符集给字体烘焙）
 #  3/5 宿主编译（gnu 动态链接；Slint 候选窗需 fontconfig）
 #  4/5 单元测试
 #  5/5 打包 → dist/xime_<ver>_amd64.deb + dist/xime-<ver>-1-x86_64.pkg.tar.zst
 
-# 每次构建版本号都会 +1（scripts/bump-version.sh 改 Cargo.toml，编译期由
-# env!("CARGO_PKG_VERSION") 注入二进制），dist/ 里因此会累积多个包。装最新的那个：
+# 版本跟着代码提交走：Cargo.toml 是唯一版本源，构建只读取。
+# 二进制 CARGO_PKG_VERSION、deb/Arch 文件名、IBus 组件版本都取自它。
+# 要升版本就改 Cargo.toml 并提交，或者让脚本改：
+#   ./build.sh --bump         patch +1（修 bug）
+#   ./build.sh --bump-minor   minor +1，patch 归零（新增功能 / 改默认行为）
+#   ./build.sh --bump-major   major +1（协议或配置格式不兼容）
+# 三个都会写回 Cargo.toml，记得一并提交。装当前版本：
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 
 # Debian/Ubuntu 系：
@@ -609,7 +695,7 @@ sudo apt install "./dist/xime_${VER}_amd64.deb"
 # Arch 系（Arch/CachyOS/Omarchy 等）：
 sudo pacman -U "dist/xime-${VER}-1-x86_64.pkg.tar.zst"
 
-# 只改了打包脚本、想重打同一版本（不涨号）：./build.sh --no-bump
+# 重打同一版本无需加参数（默认就不涨号）；只有 --bump* 才会把版本号往上抬
 
 # 两种包文件布局一致、零依赖；安装/卸载钩子等价。包里带了三样接线材料：
 #   /usr/share/applications/xime.desktop   KDE 系统设置里的「虚拟键盘」条目
@@ -709,6 +795,10 @@ xime-setup --bind        # 给切换绑个快捷键（默认 CTRL + ALT + SPACE�
   KWin 重载（`kwriteconfig6 --notify`），候选窗当场换人，不用注销。
   KWin 6.6 对单次变更常常不重载，`xime-switch` 会自动走「先切对端再切回目标」的
   两段式兜底确保生效；切完还会轮询进程，确认目标输入法真的起来了。
+  切到 `fcitx5` 时会先停掉 `xime.service` 与 `xime-both` 看门狗、删除用户级
+  `org.fcitx.Fcitx5.service`，再用「空串卸载 → fcitx5」两段式切换，避免 D-Bus
+  激活在空窗期把 `xime-both --dbus-only` 拉回来抢服务名；`xime-both` 看门狗
+  也会在发现 `kwinrc` 不再指向 xime 后 5 秒内自退。
   两边的 desktop 条目都**不带** `--dbus`——xime 已有 `zwp_input_method_v1` 前端，
   KDE 下由 `--frontend auto` 自动选中（见 `docs/kde-input-method-v1.md`）。
 
@@ -896,6 +986,68 @@ xime --osd-probe /tmp/osd.bmp 中 2    # 2 倍缩放
 | 提示不消失、上一轮的候选条也赖在屏幕上 | 客户端不调 `DestroyIC` 直接断开时，`NameOwnerChanged` 那条清理路径只回收对象、没清 `popup_owner`。归属指向死 IC 后，`popup_hide_if_owner` 一律对不上号 → 谁都不收窗 | 断开清理时一并 `popup_forget(id)` |
 | 提示把随后弹出的候选条一起收掉 | 900ms 到点时若候选窗已接管，收窗会误伤 | 提示不登记 `popup_owner`（它不属于任何输入上下文），改用自增代号 `osd_gen` 作废自己；候选窗一出现就主动让位 |
 
+### 设置页：`xime --settings`
+
+不用手写 `config.ini` 也能改。三种打开方式：应用菜单 / KRunner 里搜
+**「xime 设置」**点图标（`xime-settings.desktop`，安装时自动装到
+`~/.local/share/applications/`）、终端敲 `xime --settings`、或下面的命令行。
+
+三页：**候选窗外观**（布局 / 列数 / 主题 /
+绘制方式）、**按应用分默认输入法**（`[apps]` 规则表增删、已记住的切换一键清空）、
+**诊断**（版本、当前焦点应用、桌面组件装没装、配置文件路径）。改完立刻生效
+（配置热重载），底栏 `Ctrl+S` 保存、`Esc` 关窗；有未保存改动时先提示一次，
+再按一次才丢弃——避免手滑。
+
+**按应用页的程序选择器**：规则表下方可直接搜索本机已安装的 `.desktop` 应用
+（同时融合当前焦点应用与已记住的应用）。键盘 `↑`/`↓` 移动、`Enter` 选中并
+立即写入/更新规则，`Esc` 只收起列表、不关设置窗；也可以继续手输程序名或
+`code*` 尾通配。匹配键按 `StartupWMClass > Exec basename > desktop id` 推导，
+列表副标题会显示真正写进 `config.ini` 的键（不是「终端」这类显示名）。
+保存后 Wayland 与 DBus 两端立即热生效，无需重启输入法。
+
+```sh
+xime --settings                          # 开窗口
+xime --settings --print                  # 无 GUI 环境：把当前设置打出来
+xime --settings --print-theme            # 当前桌面算出来的颜色与度量
+xime --settings --set xime.layout=grid   # 脚本改一项，可重复给
+xime --settings --set apps='konsole:en,code*:en'
+```
+
+**观感怎么"像原生"**：不做真原生（GTK4/Qt/DTK 三套工具包互斥，与静态单文件
+分发直接冲突，且四个桌面都不接受第三方嵌进系统设置）。落点是两层：
+
+1. **令牌**——按当前桌面读系统配色与强调色（KDE 读 `kdeglobals`、GNOME 读
+   `gsettings`、其余读 `gtk-3.0/4.0/settings.ini`），再套各家的控件度量：
+   Breeze 圆角 4 / 行高 36，Adwaita 圆角 12 / 行高 48 / 胶囊开关，DDE 圆角 8 +
+   `#0081ff`。`--print-theme` 可以直接看算出来的值。
+2. **标题栏**——先向合成器要服务端装饰（`zxdg-decoration`，mode 枚举是
+   **1=客户端 / 2=服务端**，写反了表现为两边都不画）。KDE 会回 2，于是用
+   Breeze 原生标题栏；回 1 或没有这个 global（sway / Hyprland）就切自绘标题栏，
+   拖动走 `xdg_toplevel.move`。`XIME_DECORATION=client` 可强制自绘，便于排障。
+
+**保存是增量 patch，不是重写**：`config.ini` 是手写的，里面有注释、别的段、
+别人的配置。保存时只替换改动的那几行，找不到键就插到该段末尾，段不存在才追加；
+写盘前备份 `config.ini.bak`，用 `tmp` + `rename` 原子落盘。整个文件重写一次
+就等于把用户写的东西全抹了，这是设置界面最容易造成真实损失的地方。
+
+**换 UI 框架的接缝**在 `src/settings/` 这四层：
+
+```text
+schema.rs   有哪些项（const 数据，无 UI 类型）
+   ↓
+model.rs    唯一真相：读 ini、校验、增量写回
+   ↓
+form.rs     FormModel：与 UI 无关的表单快照 + Action
+   ↓
+view.rs     View / Controller 两个 trait  ← 换框架只动这以下
+   ↓
+view_slint.rs / 将来的 gtk.rs、qt.rs、web.rs
+```
+
+判断标准很简单：新写一个后端时，上面四层能不能一行不改。文本后端
+`PrintView` 只有几十行，却完整跑通「读设置 → 生成表单 → 渲染」，就是拿它
+验证中间表示够不够用的。
+
 ### 外观配置：直接吃 fcitx5 的 theme.conf
 
 `Style` 里的颜色和所有边距都能配，落到 `config.ini`：
@@ -932,8 +1084,12 @@ hl_pad_y = 1
 border_width = 1
 ```
 
-**不用重启**：主循环每 400ms 检查一次配置文件指纹（mtime + 大小），变了就重算
-`Style`，接着的 `refresh` 会用新度量重新 `measure`，尺寸变了自动重建 shm 缓冲。
+**不用重启**：Wayland、DBus 与两个自绘候选窗线程共享同一个 `ConfigStore`。
+每 400ms 检查一次配置指纹（mtime 纳秒 + inode + 大小，同秒等长改写也能识别），
+变了就重算 `Style`；后续渲染直接用新度量，尺寸变了自动重建 shm 缓冲。
+`xime --settings` 保存时还会通过 D-Bus `ReloadConfig` 主动通知运行中的实例，
+保存即刻生效；改 `[apps]` 规则同样无需重启，**已打开的窗口**也会在下次按键/聚焦时
+感知变化。唯一例外是 `popup_backend` 切换，仍需重启输入法。
 
 #### 复用 fcitx5 主题
 
@@ -1100,7 +1256,7 @@ cd ../xime-rs && sh scripts/gen-data.sh && cargo build --release
   其中金融与计算机两段覆盖行情与财务、交易动作、宏观指标，以及算法与数据结构、
   操作系统、数据库、分布式与运维、机器学习/大模型的常用术语。加词前先用
   `audit-dict.py` 查一遍，多半已经收录，只是排位问题。
-- **同音窗口分两档**：词按 `MAX_SAME_KEY=6`（与 `src/dict.rs` 的 `HITS` 一致），
+- **同音窗口分两档**：词按 `MAX_SAME_KEY=6`（与 `crates/xime-core/src/dict.rs` 的 `HITS` 一致），
   单字按 `MAX_SAME_CHAR=20`（对应 `engine.rs` 的 `HITS_SINGLE = MAX_SAME_CHAR +
   MAX_SAME_KEY`）。词排到第 7 位以后就等于不存在——要么提频进前 6，要么同步调大
   这两个常量（词库体积线性增长）。
@@ -1363,7 +1519,7 @@ Rust 版比 Python 版快的四个地方，全是「数据搬运」而不是算�
 词库是构建期烘焙的，所有人共用一份。可如果你天天打「呢号」，它在 `nihao`
 里永远排在「利好」后面——因为词库不知道你是谁。
 
-`src/history.rs` 补的就是这一层：记录真正被选中的候选，在候选产出后做一次
+`crates/xime-core/src/history.rs` 补的就是这一层：记录真正被选中的候选，在候选产出后做一次
 小幅提频重排。注意它**不是联想**——联想是「上屏之后提示下一个词」（见
 `../docs/xime-association.md`），这里只是「同一个拼音下，把常用的词提前」。
 

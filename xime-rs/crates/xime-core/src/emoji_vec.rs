@@ -14,8 +14,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-static RAW: &[u8] = include_bytes!("../data/emoji-vec.bin");
-
 const MAGIC: &[u8; 8] = b"XIMEEV01";
 const HDR: usize = 24;
 const EMOJI_REC: usize = 18;
@@ -43,6 +41,7 @@ struct Rec {
 }
 
 struct Table {
+    raw: &'static [u8],
     layers_at: usize,
     cmds_at: usize,
     index: HashMap<u32, Rec>,
@@ -63,35 +62,36 @@ fn rdi16(b: &[u8], off: usize) -> i16 {
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| {
-        assert!(RAW.len() > HDR, "矢量 emoji 数据被截断");
-        assert_eq!(&RAW[0..8], MAGIC, "矢量 emoji 数据标记不匹配");
-        assert!(rd16(RAW, 8) > 0, "矢量 emoji 表缺 unitsPerEM");
-        let n = rd32(RAW, 12) as usize;
-        let n_layer = rd32(RAW, 16) as usize;
+        let raw = crate::data::emoji_vec();
+        assert!(raw.len() > HDR, "矢量 emoji 数据被截断");
+        assert_eq!(&raw[0..8], MAGIC, "矢量 emoji 数据标记不匹配");
+        assert!(rd16(raw, 8) > 0, "矢量 emoji 表缺 unitsPerEM");
+        let n = rd32(raw, 12) as usize;
+        let n_layer = rd32(raw, 16) as usize;
         let layers_at = HDR + n * EMOJI_REC;
         let cmds_at = layers_at + n_layer * LAYER_REC;
-        assert!(cmds_at <= RAW.len(), "矢量 emoji 数据布局不一致");
+        assert!(cmds_at <= raw.len(), "矢量 emoji 数据布局不一致");
 
         let mut index = HashMap::with_capacity(n);
         for i in 0..n {
             let o = HDR + i * EMOJI_REC;
-            let cp = rd32(RAW, o);
+            let cp = rd32(raw, o);
             if cp == 0 {
                 continue; // 该字体没有这个码点
             }
             index.insert(
                 cp,
                 Rec {
-                    first: rd16(RAW, o + 4),
-                    n: rd16(RAW, o + 6),
-                    x0: rdi16(RAW, o + 8),
-                    y0: rdi16(RAW, o + 10),
-                    x1: rdi16(RAW, o + 12),
-                    y1: rdi16(RAW, o + 14),
+                    first: rd16(raw, o + 4),
+                    n: rd16(raw, o + 6),
+                    x0: rdi16(raw, o + 8),
+                    y0: rdi16(raw, o + 10),
+                    x1: rdi16(raw, o + 12),
+                    y1: rdi16(raw, o + 14),
                 },
             );
         }
-        Table { layers_at, cmds_at, index }
+        Table { raw, layers_at, cmds_at, index }
     })
 }
 
@@ -147,10 +147,10 @@ fn rasterize(t: &Table, rec: &Rec, n: i32) -> Raster {
 
     for k in 0..rec.n as usize {
         let lo = t.layers_at + (rec.first as usize + k) * LAYER_REC;
-        let argb = rd32(RAW, lo);
-        let off = rd32(RAW, lo + 4) as usize;
-        let len = rd32(RAW, lo + 8) as usize;
-        let seg = &RAW[t.cmds_at + off..t.cmds_at + off + len];
+        let argb = rd32(t.raw, lo);
+        let off = rd32(t.raw, lo + 4) as usize;
+        let len = rd32(t.raw, lo + 8) as usize;
+        let seg = &t.raw[t.cmds_at + off..t.cmds_at + off + len];
 
         let mut pb = tiny_skia::PathBuilder::new();
         let mut i = 0usize;

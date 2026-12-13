@@ -1,0 +1,11 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Id": "xime-focus",
+        "Name": "Xime Focus Bridge",
+        "Description": "把当前焦点应用的 resourceClass 推给 xime 输入法，让「按应用分默认中英」在 KDE Wayland 上生效",
+        "License": "MIT",
+        "Version": "1.0"
+    },
+    "X-Plasma-API": "javascript"
+}

@@ -17,6 +17,7 @@
 //!
 //! 协议实现依据 `docs/fcitx5-dbus-frontend.md`，并经 Phase 0/0.5 实测验证。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_lite::StreamExt;
@@ -37,8 +38,33 @@ const IM_PATH: &str = "/org/freedesktop/portal/inputmethod";
 const CONTROLLER_PATH: &str = "/controller";
 const IC_PREFIX: &str = "/org/freedesktop/portal/inputcontext";
 const SERVICE_MAIN: &str = "org.fcitx.Fcitx5";
-/// fcitx5 会同时占这个老名字，客户端两种都可能查
-const SERVICE_LEGACY: &str = "org.fcitx.Fcitx-0";
+
+/// 实际占用的主服务名。
+///
+/// 默认就是 `SERVICE_MAIN`；`XIME_FCITX_NAME` 允许起一个**隔离实例**：排查候选窗
+/// 这类问题时需要开 verbose 观察，但真实服务名被工作实例占着，抢不到就起不来，
+/// 又不能用 pkill 打断用户正在用的那份。给个别的名字就能并行跑一份不受干扰的。
+fn service_main_name() -> String {
+    std::env::var("XIME_FCITX_NAME").unwrap_or_else(|_| SERVICE_MAIN.to_string())
+}
+/// fcitx5 的 portal 服务名。
+///
+/// 老版本（如 WPS 内置基于 fcitx-qt5 编译的插件）不认识 `org.fcitx.Fcitx5`，
+/// 会按优先级查 `org.fcitx.Fcitx-0`（fcitx4 `/inputmethod`）和
+/// `org.freedesktop.portal.Fcitx`（`/org/freedesktop/portal/inputmethod` + `InputMethod1`/`InputContext1`）。
+/// 不再空占未实现 `/inputmethod` 的 `org.fcitx.Fcitx-0`，避免误导插件放弃 portal 回退；
+/// 改为申请与当前对象路径完全匹配的 `org.freedesktop.portal.Fcitx`。
+const SERVICE_PORTAL: &str = "org.freedesktop.portal.Fcitx";
+
+/// 只有占用真实主服务名 `org.fcitx.Fcitx5` 时才一并申请 portal 服务名，
+/// 避免 `XIME_FCITX_NAME` 隔离调试实例抢占真实 portal 总线名。
+fn portal_service_name_for(main: &str) -> Option<&'static str> {
+    if main == SERVICE_MAIN {
+        Some(SERVICE_PORTAL)
+    } else {
+        None
+    }
+}
 
 /// 能力位（fcitx5-qt 的 flags.h）：注意 Password 是 bit3、Sensitive 是 bit36。
 /// 曾经误以为在 bit0/bit1，导致微信（caps=0x1e801800032，bit35 Multiline 置位）
@@ -49,16 +75,33 @@ const CAP_SENSITIVE: u64 = 1 << 36;
 struct InputContext {
     id: u32,
     global: Arc<Global>,
+    config: Arc<crate::config::ConfigStore>,
+    /// 已应用到的 `[apps]` generation。无锁快路径用：99.99% 的按键直接返回。
+    apps_gen: AtomicU64,
+    /// 已应用到的 `app-modes.tsv` 指纹（清空记忆也能立即回到 `[apps]`）。
+    apps_memory_stamp: AtomicU64,
     inner: Mutex<CtxInner>,
 }
 
 impl InputContext {
-    fn new(id: u32, global: Arc<Global>, variant: Variant) -> InputContext {
+    fn new(
+        id: u32,
+        global: Arc<Global>,
+        config: Arc<crate::config::ConfigStore>,
+        apps_gen: u64,
+        apps_memory_stamp: u64,
+        variant: Variant,
+        program: Option<String>,
+        chinese_override: Option<bool>,
+    ) -> InputContext {
         let mut engine = Engine::new();
         engine.set_variant(variant);
         InputContext {
             id,
             global,
+            config,
+            apps_gen: AtomicU64::new(apps_gen),
+            apps_memory_stamp: AtomicU64::new(apps_memory_stamp),
             inner: Mutex::new(CtxInner {
                 engine,
                 en: en::EnEngine::new(),
@@ -68,7 +111,51 @@ impl InputContext {
                 shift_pending: false,
                 last_consumed: false,
                 cursor: None,
+                chinese_override,
+                program,
             }),
+        }
+    }
+
+    /// 解析优先级：用户记忆 > `[apps]` 热重载规则。
+    fn resolve_override(
+        program: Option<&str>,
+        config: &crate::config::ConfigStore,
+        memory: Option<bool>,
+    ) -> Option<bool> {
+        memory.or_else(|| program.and_then(|p| config.app_default(p)))
+    }
+
+    /// 已打开的 InputContext 在 FocusIn / 按键时感知 `[apps]` 变化。
+    ///
+    /// 只更新 `chinese_override`；**绝不清组字状态**——微信每敲一个键都会发
+    /// FocusIn，若这里 reset 会把用户正在打的拼音抹掉。
+    fn refresh_app_rule_if_needed(&self) {
+        self.config.maybe_reload();
+        let latest = self.config.apps_generation();
+        let latest_memory = crate::app_mode::stamp();
+        if self.apps_gen.load(Ordering::Acquire) == latest
+            && self.apps_memory_stamp.load(Ordering::Acquire) == latest_memory
+        {
+            return;
+        }
+
+        // 快路径未命中才读 program；查 app-modes.tsv 与规则匹配都在锁外。
+        let (program, focused) = match self.inner.lock() {
+            Ok(st) => (st.program.clone(), st.focused),
+            Err(_) => return,
+        };
+        let memory = program.as_deref().and_then(crate::app_mode::get);
+        let new_override =
+            Self::resolve_override(program.as_deref(), &self.config, memory);
+
+        if let Ok(mut st) = self.inner.lock() {
+            st.chinese_override = new_override;
+            self.apps_gen.store(latest, Ordering::Release);
+            self.apps_memory_stamp.store(latest_memory, Ordering::Release);
+        }
+        if focused {
+            self.global.set_active_override(new_override);
         }
     }
 
@@ -145,9 +232,17 @@ impl InputContext {
     async fn focus_in(&self) {
         // 只记状态，绝不在这里清组字/推空 UI：微信每敲一个键都会发一次
         // FocusIn，清一次就等于把用户正在打的拼音抹掉。
-        if let Ok(mut st) = self.inner.lock() {
-            st.focused = true;
-        }
+        self.refresh_app_rule_if_needed();
+        let ov = match self.inner.lock() {
+            Ok(mut st) => {
+                st.focused = true;
+                st.chinese_override
+            }
+            Err(_) => None,
+        };
+        // 告诉全局「现在焦点在哪个状态的应用上」，状态栏/切换提示据此显示。
+        // 注意：FocusIn 可能每键都来，这里只写一个 Option，代价可忽略。
+        self.global.set_active_override(ov);
         self.global.log(&format!("ic{} FocusIn", self.id));
     }
 
@@ -157,6 +252,8 @@ impl InputContext {
             st.reset_all();
             st.shift_pending = false;
         }
+        // 焦点离开后不再有「活跃应用」的概念，显示回到全局状态
+        self.global.set_active_override(None);
         // 自绘窗口不归客户端管，失焦得自己收——但**只能收自己的**。
         // 候选窗是进程级唯一的，多个输入上下文（终端、浏览器、启动器各一个）
         // 同时存在时，任一失焦都收窗会把别人正在显示的候选条一起抹掉，
@@ -260,6 +357,7 @@ impl InputContext {
         release: bool,
         _time: u32,
     ) -> bool {
+        self.refresh_app_rule_if_needed();
         self.global.sync_shared();
         self.sync_variant();
         let out = self.handle_key(keyval, state, release);
@@ -267,6 +365,7 @@ impl InputContext {
         // 切换中英时先把残留的组字串取出来，随后原样提交 —— 与 fcitx5 一致，
         // 用户按 Shift 不该把已经敲的拼音丢掉。判定与动作都在 session 里，
         // 三个前端共用一份：IBus 以前漏了这段，GNOME 下按 Shift 切不动。
+        // toggle_keep_leftover 内部走 toggle_mode，per-app 覆盖同样生效。
         let toggled = self.shift_click(keyval, release);
         let leftover = if toggled {
             self.toggle_keep_leftover()
@@ -369,6 +468,12 @@ impl InputContext {
         self.global.inner.lock().map(|g| g.verbose).unwrap_or(false)
     }
 
+    /// 本上下文的有效中英状态：有 per-app 覆盖用它，否则跟随全局。
+    fn effective_chinese(&self) -> bool {
+        let ov = self.inner.lock().ok().and_then(|st| st.chinese_override);
+        ov.unwrap_or_else(|| self.global.chinese())
+    }
+
     /// 翻页：中文候选最多 128 条而一屏只放 9 条，边界处不动（不循环）
     async fn shift_page(&self, emitter: &SignalEmitter<'_>, forward: bool) {
         let snap = {
@@ -401,7 +506,11 @@ impl InputContext {
     ) -> Option<(std::sync::Arc<dyn crate::session::PopupSink>, (i32, i32, i32, i32))> {
         let popup = self.global.popup()?;
         let rect = self.inner.lock().ok().and_then(|st| st.cursor)?;
-        Some((popup, rect))
+        // fcitx5 的 `SetCursorRect` 给的是「相对应用客户区」的坐标，layer-shell
+        // 定位要的是屏幕坐标。客户区左上角由 KWin 脚本推来（app_name::window_offset）。
+        // 少了这一步，候选窗会被画到窗口装饰上方：窗口越大偏得越离谱。
+        let (ox, oy) = crate::app_name::window_offset();
+        Some((popup, (rect.0 + ox, rect.1 + oy, rect.2, rect.3)))
     }
 
     /// 提交前的 UI 收尾。自绘模式下直接收窗：候选马上失效，画出来只会闪一下。
@@ -418,17 +527,33 @@ impl InputContext {
     async fn push_ui_client(&self, emitter: &SignalEmitter<'_>, snap: &Snapshot) {
         // 自己画候选窗时完全不发这条信号：客户端一旦收到就会画它自己那套，
         // 两边同时出窗会叠成两层。没有光标矩形（客户端没报过）则照旧交给客户端。
+        if std::env::var_os("XIME_DIAG_UI").is_some() {
+            let has_popup = self.global.popup().is_some();
+            let cursor = self.inner.lock().ok().and_then(|st| st.cursor);
+            eprintln!(
+                "xime-dbus: [diag] push_ui popup={has_popup} cursor={cursor:?} cands={} preedit={:?}",
+                snap.cands.len(),
+                snap.preedit
+            );
+        }
         if let Some((popup, rect)) = self.drawn_here() {
             if snap.cands.is_empty() {
                 self.global.popup_hide_if_owner(self.id);
             } else {
-                let mode = if self.global.chinese() {
+                let mode = if self.effective_chinese() {
                     crate::popup::Mode::Zh
                 } else {
                     crate::popup::Mode::En
                 };
                 // 先登记归属再出窗：随后任何别的上下文失焦都不会把它收掉
                 self.global.popup_claim(self.id);
+                if std::env::var_os("XIME_DIAG_UI").is_some() {
+                    eprintln!(
+                        "xime-dbus: [diag] 自绘出窗 rect={rect:?} cands={} sel={}",
+                        snap.cands.len(),
+                        snap.sel
+                    );
+                }
                 popup.show(rect, &snap.cands, snap.sel, mode);
             }
             return;
@@ -497,11 +622,12 @@ fn truncate(s: &str, n: usize) -> String {
 struct InputMethod {
     global: Arc<Global>,
     variant: Variant,
+    /// 共享配置。改 `[apps]` 时原地更新，不重绑任何 D-Bus 对象。
+    config: Arc<crate::config::ConfigStore>,
 }
 
 #[interface(name = "org.fcitx.Fcitx.InputMethod1")]
-impl InputMethod {
-    async fn create_input_context(
+impl InputMethod {    async fn create_input_context(
         &self,
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(connection)] _conn: &Connection,
@@ -510,7 +636,34 @@ impl InputMethod {
     ) -> zbus::fdo::Result<(zbus::OwnedObjectPath, Vec<u8>)> {
         let id = self.global.alloc_id();
         let path = format!("{IC_PREFIX}/{id}");
-        let ctx = InputContext::new(id, self.global.clone(), self.variant);
+
+        // 客户端在 kvs 里给 program（应用名）。有值才谈得上「按应用」，
+        // 并据此解析这个上下文的初始中英状态。
+        let program = kvs
+            .iter()
+            .find(|(k, _)| k == "program")
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty() && *v != "?");
+        let program = program.map(|s| s.to_string());
+
+        // 新建上下文前先看一眼磁盘：用户刚改完 [apps] 后立刻打开新窗口也应生效。
+        self.config.maybe_reload();
+
+        // 解析顺序：上次记住的 > [apps] 配置规则 > None（跟随全局）。
+        let chinese_override = program
+            .as_deref()
+            .and_then(|p| crate::app_mode::get(p).or_else(|| self.config.app_default(p)));
+
+        let ctx = InputContext::new(
+            id,
+            self.global.clone(),
+            self.config.clone(),
+            self.config.apps_generation(),
+            crate::app_mode::stamp(),
+            self.variant,
+            program.clone(),
+            chinese_override,
+        );
         server
             .at(path.as_str(), ctx)
             .await
@@ -522,13 +675,15 @@ impl InputMethod {
                 .register_context(owner.as_str().to_string(), path.clone());
         }
 
-        let program = kvs
-            .iter()
-            .find(|(k, _)| k == "program")
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("?");
-        self.global
-            .log(&format!("CreateInputContext -> {path}（program={program}）"));
+        let prog_label = program.as_deref().unwrap_or("?");
+        let mode_note = match chinese_override {
+            Some(true) => " 默认中文",
+            Some(false) => " 默认英文",
+            None => " 跟随全局",
+        };
+        self.global.log(&format!(
+            "CreateInputContext -> {path}（program={prog_label}{mode_note}）"
+        ));
 
         let op = zbus::OwnedObjectPath::try_from(path)
             .map_err(|e| zbus::fdo::Error::Failed(format!("路径非法: {e}")))?;
@@ -593,6 +748,7 @@ fn entry_en() -> ImEntry {
 
 struct Controller {
     global: Arc<Global>,
+    config: Arc<crate::config::ConfigStore>,
 }
 
 #[interface(name = "org.fcitx.Fcitx.Controller1")]
@@ -608,7 +764,7 @@ impl Controller {
     /// 这里是 **6 个独立出参**（不是单个结构体）：omarchy 的状态栏直接按
     /// `info[4]` 取标签、`info[5]` 取语言，多包一层会 IndexError 把指示器打挂。
     fn current_input_method_info(&self) -> (String, String, String, String, String, String) {
-        let e = if self.global.chinese() {
+        let e = if self.global.active_chinese() {
             entry_zh()
         } else {
             entry_en()
@@ -654,7 +810,12 @@ impl Controller {
 
     fn refresh(&self) {}
 
-    fn reload_config(&self) {}
+    fn reload_config(&self) {
+        // 设置页保存后主动通知：绕过节流，0ms 生效。
+        if self.config.force_reload() {
+            eprintln!("xime-dbus: 配置已重载（Controller1::ReloadConfig）");
+        }
+    }
 
     fn configure(&self) {}
 
@@ -688,7 +849,7 @@ impl Controller {
 fn install_popup(
     global: &Arc<Global>,
     backend: crate::config::PopupBackend,
-    style: crate::popup::Style,
+    config: Arc<crate::config::ConfigStore>,
 ) {
     use crate::config::PopupBackend;
     if matches!(backend, PopupBackend::Client) {
@@ -697,7 +858,7 @@ fn install_popup(
     }
 
     if matches!(backend, PopupBackend::Auto | PopupBackend::Layer) {
-        if let Some(p) = crate::layer_popup::Popup::spawn(style.clone()) {
+        if let Some(p) = crate::layer_popup::Popup::spawn(config.clone()) {
             eprintln!("xime-dbus: 候选窗由 xime 自绘（后端 {}，配置 popup_backend={}）", p.backend(), backend.label());
             global.set_popup(Some(std::sync::Arc::new(p)));
             return;
@@ -709,7 +870,7 @@ fn install_popup(
         eprintln!("xime-dbus: layer-shell 不可用，退回 X11 自绘候选窗");
     }
 
-    match crate::x11_popup::Popup::spawn(style) {
+    match crate::x11_popup::Popup::spawn(config) {
         Some(p) => {
             eprintln!(
                 "xime-dbus: 候选窗由 xime 自绘（后端 {}，配置 popup_backend={}）",
@@ -722,39 +883,138 @@ fn install_popup(
     }
 }
 
-pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
+pub fn run(
+    variant: Variant,
+    verbose: bool,
+    config: Arc<crate::config::ConfigStore>,
+) -> Result<(), String> {
     let global = Global::new(variant, verbose, "xime-dbus");
-    let cfg = crate::config::Settings::load();
-    let style = crate::popup::Style {
-        layout: cfg.layout,
-        cols: cfg.cols,
-        dark: cfg.theme.dark,
-        theme: cfg.theme,
-    };
-    install_popup(&global, cfg.popup_backend, style);
+    run_with_global(global, variant, config, true, None)
+}
+
+/// 设置页保存后 best-effort 通知运行中的 xime 立即重载配置。
+///
+/// 独立短命线程 + fire-and-forget：D-Bus 服务没运行、总线假死或超时都
+/// 不阻塞设置页保存。手改 `config.ini` 仍由 400ms 节流的 `maybe_reload()` 兜底。
+pub(crate) fn notify_reload_config() {
+    let _ = std::thread::Builder::new()
+        .name("xime-reload-notify".into())
+        .spawn(|| {
+            let _ = futures_lite::future::block_on(async {
+                let conn = zbus::Connection::session().await.ok()?;
+                conn.call_method(
+                    Some(SERVICE_MAIN),
+                    CONTROLLER_PATH,
+                    Some("org.fcitx.Fcitx.Controller1"),
+                    "ReloadConfig",
+                    &(),
+                )
+                .await
+                .ok()?;
+                Some(())
+            });
+        });
+}
+
+/// 同进程运行的 DBus 前端句柄（`xime --both`）。
+pub(crate) struct DbusHandle {
+    /// 是否成功拿到 `org.fcitx.Fcitx5`（false = 被真 fcitx5 占了，线程已退出）。
+    pub(crate) owned: bool,
+    pub(crate) join: std::thread::JoinHandle<Result<(), String>>,
+}
+
+/// 在后台线程启动 DBus 前端，与 Wayland 前端共享同一份 `Global`。
+///
+/// 握手最多等 3 秒拿「是否拿到服务名」。拿不到时线程自行退出、返回
+/// `owned = false`，**不会**调用 `std::process::exit` 连坐 Wayland 前端。
+pub(crate) fn spawn_in_process(
+    global: Arc<Global>,
+    variant: Variant,
+    config: Arc<crate::config::ConfigStore>,
+) -> Option<DbusHandle> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let join = std::thread::Builder::new()
+        .name("xime-dbus".into())
+        .spawn(move || run_with_global(global, variant, config, false, Some(ready_tx)))
+        .ok()?;
+    let owned = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap_or(false);
+    Some(DbusHandle { owned, join })
+}
+
+/// DBus 前端的共享实现。
+///
+/// `exit_on_name_loss`：独立 `--dbus` 模式为 true（保持原来的 `exit(3)` 语义）；
+/// `--both` 同进程模式为 false，丢失服务名时只结束本线程。
+pub(crate) fn run_with_global(
+    global: Arc<Global>,
+    variant: Variant,
+    config: Arc<crate::config::ConfigStore>,
+    exit_on_name_loss: bool,
+    mut ready_tx: Option<std::sync::mpsc::Sender<bool>>,
+) -> Result<(), String> {
+    let popup_backend = config.popup_backend();
 
     let im = InputMethod {
         global: global.clone(),
         variant,
+        config: config.clone(),
     };
 
+    let svc = service_main_name();
+
     zbus::block_on(async move {
-        let conn = zbus::connection::Builder::session()
-            .name(SERVICE_MAIN)
+        let conn = match zbus::connection::Builder::session()
+            .name(svc.as_str())
             .serve_at(IM_PATH, im)
             .serve_at(CONTROLLER_PATH, Controller {
                 global: global.clone(),
+                config: config.clone(),
             })
             .build()
             .await
-            .map_err(|e| format!("连上总线并申请 {SERVICE_MAIN} 失败（可能有 fcitx5 在跑）: {e}"))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("连上总线并申请 {svc} 失败（可能有 fcitx5 在跑）: {e}");
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(false);
+                }
+                if exit_on_name_loss {
+                    return Err(msg);
+                }
+                eprintln!("xime-dbus: {msg}；同进程 DBus 前端跳过，Wayland 前端继续运行");
+                return Ok(());
+            }
+        };
 
-        // 老名字尽力而为，失败不影响主名
-        if let Err(e) = conn.request_name(SERVICE_LEGACY).await {
-            eprintln!("xime-dbus: 附加服务名 {SERVICE_LEGACY} 未申请到（{e}），通常无碍");
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(true);
         }
 
-        eprintln!("xime-dbus: 已接管 {SERVICE_MAIN}，等待客户端连接");
+        // 候选窗只在成功拿到服务名之后再起：抢名失败时不留悬空的 popup 线程。
+        install_popup(&global, popup_backend, config.clone());
+
+        // 申请 portal 服务名：让不认识 org.fcitx.Fcitx5 的 fcitx-qt5 客户端（如 WPS）
+        // 走 /org/freedesktop/portal/inputmethod + InputMethod1/InputContext1 接入。
+        let portal_ok = if let Some(portal) = portal_service_name_for(&svc) {
+            match conn.request_name(portal).await {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("xime-dbus: 附加服务名 {portal} 未申请到（{e}），通常无碍");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        if portal_ok {
+            eprintln!("xime-dbus: 已接管 {svc} 与 {SERVICE_PORTAL}，等待客户端连接");
+        } else {
+            eprintln!("xime-dbus: 已接管 {svc}，等待客户端连接");
+        }
 
         // 监听客户端断开：NameOwnerChanged 的 new_owner 变空 = 该唯一名被总线回收，
         // 据此销毁它创建的 input context，避免 busctl tree 里残留 /inputcontext/N。
@@ -774,6 +1034,21 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
             if args.new_owner().is_some() {
                 continue;
             }
+            // 自己的主服务名被回收/被顶替：这一份已经没用了——客户端再也找不到它，
+            // 而进程还活着会让 xime-both 的 start_dbus 误判「已经在跑」而拒绝重启，
+            // 结果是服务名空着、应用去激活系统 fcitx5（2026-12-12 实际踩到）。
+            // 直接退出，把位置让给能重新接管服务名的新实例。
+            if args.name().as_str() == svc {
+                if exit_on_name_loss {
+                    eprintln!("xime-dbus: 丢失服务名 {svc}，退出以便重新接管");
+                    std::process::exit(3);
+                }
+                // --both：绝不能 exit，否则同进程的 Wayland 前端会被一起杀掉。
+                eprintln!(
+                    "xime-dbus: 丢失服务名 {svc}，停止 DBus 线程（Wayland 前端继续运行）"
+                );
+                break;
+            }
             let owner = args.name().as_str().to_string();
             for p in global.take_contexts(&owner) {
                 let _ = server.remove::<InputContext, _>(p.as_str()).await;
@@ -789,4 +1064,74 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
         }
         Ok::<(), String>(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppRule, CliOverrides, ConfigStore, Settings};
+
+    fn test_context(store: &Arc<ConfigStore>, program: &str) -> InputContext {
+        InputContext::new(
+            1,
+            Global::with_initial(true, Variant::Hans, false, "test"),
+            store.clone(),
+            store.apps_generation(),
+            crate::app_mode::stamp(),
+            Variant::Hans,
+            Some(program.to_string()),
+            None,
+        )
+    }
+
+    #[test]
+    fn existing_input_context_picks_up_reloaded_app_rule() {
+        let store = ConfigStore::from_settings(Settings::default(), CliOverrides::default());
+        let ctx = test_context(&store, "xime-test-nonexistent-app");
+        assert_eq!(ctx.inner.lock().unwrap().chinese_override, None);
+
+        let mut settings = store.settings_snapshot();
+        settings.apps.push(AppRule {
+            pattern: "xime-test-nonexistent-app".into(),
+            chinese: false,
+        });
+        assert!(store.replace_for_test(settings));
+
+        ctx.refresh_app_rule_if_needed();
+        assert_eq!(
+            ctx.inner.lock().unwrap().chinese_override,
+            Some(false),
+            "已打开的 InputContext 应感知 [apps] 热重载"
+        );
+    }
+
+    #[test]
+    fn app_mode_memory_still_overrides_reloaded_app_rule() {
+        let store = ConfigStore::from_settings(Settings::default(), CliOverrides::default());
+        let mut settings = store.settings_snapshot();
+        settings.apps.push(AppRule {
+            pattern: "xime-test-nonexistent-app".into(),
+            chinese: false,
+        });
+        store.replace_for_test(settings);
+
+        assert_eq!(
+            InputContext::resolve_override(
+                Some("xime-test-nonexistent-app"),
+                &store,
+                Some(true)
+            ),
+            Some(true),
+            "用户记忆必须压过 [apps] 规则"
+        );
+    }
+
+    #[test]
+    fn portal_service_name_only_claimed_for_main_instance() {
+        assert_eq!(
+            portal_service_name_for(SERVICE_MAIN),
+            Some("org.freedesktop.portal.Fcitx")
+        );
+        assert_eq!(portal_service_name_for("org.fcitx.Fcitx5.Debug"), None);
+    }
 }

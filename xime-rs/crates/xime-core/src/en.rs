@@ -10,8 +10,6 @@
 
 use std::sync::OnceLock;
 
-static RAW: &[u8] = include_bytes!("../data/en.bin");
-
 const MAGIC: &[u8; 8] = b"XIMEEN01";
 const HDR: usize = 16;
 /// 每条索引：u32 词串偏移 + u16 词频排名
@@ -93,11 +91,12 @@ impl En {
 fn data() -> &'static En {
     static D: OnceLock<En> = OnceLock::new();
     D.get_or_init(|| {
-        assert_eq!(&RAW[..8], MAGIC, "data/en.bin 格式不符（重新运行 scripts/gen-en.py）");
-        let n = rd32(RAW, 8) as usize;
-        let bl = rd32(RAW, 12) as usize;
-        let idx = &RAW[HDR..HDR + n * ENTRY];
-        let blob = &RAW[HDR + n * ENTRY..HDR + n * ENTRY + bl];
+        let raw = crate::data::en();
+        assert_eq!(&raw[..8], MAGIC, "data/en.bin 格式不符（重新运行 scripts/gen-en.py）");
+        let n = rd32(raw, 8) as usize;
+        let bl = rd32(raw, 12) as usize;
+        let idx = &raw[HDR..HDR + n * ENTRY];
+        let blob = &raw[HDR + n * ENTRY..HDR + n * ENTRY + bl];
         En { idx, blob, n }
     })
 }

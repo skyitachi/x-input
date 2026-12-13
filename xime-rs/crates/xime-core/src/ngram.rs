@@ -31,8 +31,6 @@
 
 use std::sync::OnceLock;
 
-static RAW: &[u8] = include_bytes!("../data/ngram.bin");
-
 const MAGIC: &[u8; 8] = b"XIMENG01";
 const BG_ENTRY: usize = 8;
 const TG_ENTRY: usize = 6;
@@ -57,6 +55,7 @@ fn val(b: &[u8], off: usize) -> f32 {
 }
 
 struct Model {
+    raw: &'static [u8],
     v: u32,
     /// 二元/三元条目数。热路径用区间表定位，不需要这两个数；留着给自检与测试断言。
     #[allow(dead_code)]
@@ -73,18 +72,19 @@ struct Model {
 }
 
 fn empty() -> Model {
-    Model { v: 0, n_bg: 0, n_tg: 0, uni_p: 0, uni_bow: 0, bg_off: 0, bg: 0, tg_off: 0, tg: 0 }
+    Model { raw: &[], v: 0, n_bg: 0, n_tg: 0, uni_p: 0, uni_bow: 0, bg_off: 0, bg: 0, tg_off: 0, tg: 0 }
 }
 
 fn data() -> &'static Model {
     static M: OnceLock<Model> = OnceLock::new();
     M.get_or_init(|| {
-        if RAW.len() < 32 || &RAW[0..8] != MAGIC || rd32(RAW, 8) != 3 {
+        let raw = crate::data::ngram();
+        if raw.len() < 32 || &raw[0..8] != MAGIC || rd32(raw, 8) != 3 {
             return empty();
         }
-        let v = rd32(RAW, 12) as usize;
-        let n_bg = rd32(RAW, 16) as usize;
-        let n_tg = rd32(RAW, 20) as usize;
+        let v = rd32(raw, 12) as usize;
+        let n_bg = rd32(raw, 16) as usize;
+        let n_tg = rd32(raw, 20) as usize;
         let uni_p = 32;
         let uni_bow = uni_p + v * 2;
         let bg_off = uni_bow + v * 2;
@@ -93,10 +93,11 @@ fn data() -> &'static Model {
         let tg = tg_off + (n_bg + 1) * 4;
         // 截断/溢出防御：文件不完整时整体退化
         let end = tg.checked_add(n_tg * TG_ENTRY).unwrap_or(usize::MAX);
-        if end > RAW.len() {
+        if end > raw.len() {
             return empty();
         }
         Model {
+            raw,
             v: v as u32,
             n_bg: n_bg as u32,
             n_tg: n_tg as u32,
@@ -117,7 +118,7 @@ pub fn uni_log10(w: u32) -> f32 {
     if w >= m.v || m.v == 0 {
         return -9.0;
     }
-    val(RAW, m.uni_p + w as usize * 2)
+    val(m.raw, m.uni_p + w as usize * 2)
 }
 
 /// 1-gram 回退权重 log10 bow(w)
@@ -127,15 +128,15 @@ fn uni_bow_log10(w: u32) -> f32 {
     if w >= m.v || m.v == 0 {
         return 0.0;
     }
-    val(RAW, m.uni_bow + w as usize * 2)
+    val(m.raw, m.uni_bow + w as usize * 2)
 }
 
 /// 二元条目下标区间
 #[inline]
 fn bg_range(m: &Model, a: u32) -> (usize, usize) {
     (
-        rd32(RAW, m.bg_off + a as usize * 4) as usize,
-        rd32(RAW, m.bg_off + (a as usize + 1) * 4) as usize,
+        rd32(m.raw, m.bg_off + a as usize * 4) as usize,
+        rd32(m.raw, m.bg_off + (a as usize + 1) * 4) as usize,
     )
 }
 
@@ -149,13 +150,13 @@ fn find_bg(m: &Model, a: u32, b: u32) -> Option<usize> {
     let (mut l, mut r) = (lo, hi);
     while l < r {
         let mid = (l + r) / 2;
-        if rd32(RAW, m.bg + mid * BG_ENTRY) < b {
+        if rd32(m.raw, m.bg + mid * BG_ENTRY) < b {
             l = mid + 1;
         } else {
             r = mid;
         }
     }
-    if l < hi && rd32(RAW, m.bg + l * BG_ENTRY) == b {
+    if l < hi && rd32(m.raw, m.bg + l * BG_ENTRY) == b {
         Some(l)
     } else {
         None
@@ -164,13 +165,13 @@ fn find_bg(m: &Model, a: u32, b: u32) -> Option<usize> {
 
 #[inline]
 fn bg_p(m: &Model, idx: usize) -> f32 {
-    val(RAW, m.bg + idx * BG_ENTRY + 4)
+    val(m.raw, m.bg + idx * BG_ENTRY + 4)
 }
 
 /// 三元上下文（二元条目）的回退权重 log10 bow(a,b)
 #[inline]
 fn bg_bow(m: &Model, idx: usize) -> f32 {
-    val(RAW, m.bg + idx * BG_ENTRY + 6)
+    val(m.raw, m.bg + idx * BG_ENTRY + 6)
 }
 
 /// 查三元条目：上下文为二元条目下标
@@ -180,19 +181,19 @@ fn bg_bow(m: &Model, idx: usize) -> f32 {
 #[allow(dead_code)]
 #[inline]
 fn find_tg(m: &Model, bi: usize, w: u32) -> Option<f32> {
-    let lo = rd32(RAW, m.tg_off + bi * 4) as usize;
-    let hi = rd32(RAW, m.tg_off + (bi + 1) * 4) as usize;
+    let lo = rd32(m.raw, m.tg_off + bi * 4) as usize;
+    let hi = rd32(m.raw, m.tg_off + (bi + 1) * 4) as usize;
     let (mut l, mut r) = (lo, hi);
     while l < r {
         let mid = (l + r) / 2;
-        if rd32(RAW, m.tg + mid * TG_ENTRY) < w {
+        if rd32(m.raw, m.tg + mid * TG_ENTRY) < w {
             l = mid + 1;
         } else {
             r = mid;
         }
     }
-    if l < hi && rd32(RAW, m.tg + l * TG_ENTRY) == w {
-        Some(val(RAW, m.tg + l * TG_ENTRY + 4))
+    if l < hi && rd32(m.raw, m.tg + l * TG_ENTRY) == w {
+        Some(val(m.raw, m.tg + l * TG_ENTRY + 4))
     } else {
         None
     }
@@ -286,20 +287,8 @@ impl Ctx {
 
     pub fn prepare(prev2: u32, prev1: u32) -> Ctx {
         let m = data();
-        let mut c = Ctx {
-            ok: m.v > 0 && prev1 != SENTINEL && prev1 < m.v,
-            has_tg_ctx: false,
-            bow: 0.0,
-            tg_lo: 0,
-            tg_hi: 0,
-            tg_n: 0,
-            tg_inline: [(0, 0.0); INLINE],
-            bg_lo: 0,
-            bg_hi: 0,
-            bg_n: 0,
-            bg_inline: [(0, 0.0); INLINE],
-            bg_bow: 0.0,
-        };
+        let mut c = Ctx::empty();
+        c.ok = m.v > 0 && prev1 != SENTINEL && prev1 < m.v;
         if !c.ok {
             return c;
         }
@@ -313,7 +302,7 @@ impl Ctx {
             c.bg_n = n as u8;
             for i in 0..n {
                 let off = m.bg + (lo + i) * BG_ENTRY;
-                c.bg_inline[i] = (rd32(RAW, off), val(RAW, off + 4));
+                c.bg_inline[i] = (rd32(m.raw, off), val(m.raw, off + 4));
             }
         } else {
             c.bg_n = u8::MAX;
@@ -327,8 +316,8 @@ impl Ctx {
         };
         c.has_tg_ctx = true;
         c.bow = bg_bow(m, bi);
-        let lo = rd32(RAW, m.tg_off + bi * 4) as usize;
-        let hi = rd32(RAW, m.tg_off + (bi + 1) * 4) as usize;
+        let lo = rd32(m.raw, m.tg_off + bi * 4) as usize;
+        let hi = rd32(m.raw, m.tg_off + (bi + 1) * 4) as usize;
         c.tg_lo = lo;
         c.tg_hi = hi;
         let n = hi - lo;
@@ -336,7 +325,7 @@ impl Ctx {
             c.tg_n = n as u8;
             for i in 0..n {
                 let off = m.tg + (lo + i) * TG_ENTRY;
-                c.tg_inline[i] = (rd32(RAW, off), val(RAW, off + 4));
+                c.tg_inline[i] = (rd32(m.raw, off), val(m.raw, off + 4));
             }
         } else {
             c.tg_n = u8::MAX;
@@ -382,14 +371,14 @@ impl Ctx {
                 let (mut l, mut r) = (self.tg_lo, self.tg_hi);
                 while l < r {
                     let mid = (l + r) / 2;
-                    if rd32(RAW, m.tg + mid * TG_ENTRY) < w {
+                    if rd32(m.raw, m.tg + mid * TG_ENTRY) < w {
                         l = mid + 1;
                     } else {
                         r = mid;
                     }
                 }
-                if l < self.tg_hi && rd32(RAW, m.tg + l * TG_ENTRY) == w {
-                    Some(val(RAW, m.tg + l * TG_ENTRY + 4))
+                if l < self.tg_hi && rd32(m.raw, m.tg + l * TG_ENTRY) == w {
+                    Some(val(m.raw, m.tg + l * TG_ENTRY + 4))
                 } else {
                     None
                 }
@@ -419,13 +408,13 @@ impl Ctx {
                 let (mut l, mut r) = (self.bg_lo, self.bg_hi);
                 while l < r {
                     let mid = (l + r) / 2;
-                    if rd32(RAW, m.bg + mid * BG_ENTRY) < w {
+                    if rd32(m.raw, m.bg + mid * BG_ENTRY) < w {
                         l = mid + 1;
                     } else {
                         r = mid;
                     }
                 }
-                if l < self.bg_hi && rd32(RAW, m.bg + l * BG_ENTRY) == w {
+                if l < self.bg_hi && rd32(m.raw, m.bg + l * BG_ENTRY) == w {
                     bg_p(m, l)
                 } else {
                     self.bg_bow + uni_log10(w)

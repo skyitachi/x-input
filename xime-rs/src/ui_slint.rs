@@ -24,6 +24,9 @@
 //! 映射进 .slint 的 Theme global 与组件属性，配置热重载时经 reload 重新写入。
 
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::OnceLock;
+use std::thread;
 use std::time::Instant;
 
 use slint::platform::software_renderer::{
@@ -696,4 +699,327 @@ pub fn to_argb(p: PremultipliedRgbaColor) -> u32 {
         | ((p.red as u32) << 16)
         | ((p.green as u32) << 8)
         | (p.blue as u32)
+}
+
+// ---------------------------------------------------------------- 共享渲染线程
+
+/// 渲染线程能执行的最小后端接口。
+///
+/// 真实实现是 [`SlintUi`]；单测用 `MockBackend` 验证 RPC、去重与并发语义，
+/// 从而**不必在主包测试进程里调用 `SlintUi::new()`**——那会与
+/// `settings/view_slint.rs` 的单测争抢进程级唯一的 `slint::platform::set_platform`。
+trait RenderBackend {
+    fn set_scale(&mut self, scale: f32);
+    fn reload(&mut self, style: &Style);
+    fn render(&mut self, cands: &[String], has_prev: bool, has_next: bool) -> (i32, i32, Vec<u32>);
+    fn render_osd(&mut self, label: &str) -> (i32, i32, Vec<u32>);
+}
+
+impl RenderBackend for SlintUi {
+    fn set_scale(&mut self, scale: f32) {
+        SlintUi::set_scale(self, scale);
+    }
+
+    fn reload(&mut self, style: &Style) {
+        SlintUi::reload(self, style);
+    }
+
+    fn render(&mut self, cands: &[String], has_prev: bool, has_next: bool) -> (i32, i32, Vec<u32>) {
+        let (w, h) = SlintUi::render(self, cands, has_prev, has_next);
+        (w, h, self.out().to_vec())
+    }
+
+    fn render_osd(&mut self, label: &str) -> (i32, i32, Vec<u32>) {
+        let (w, h) = SlintUi::render_osd(self, label);
+        (w, h, self.out().to_vec())
+    }
+}
+
+/// 渲染请求。`scale` 与 `style` 随请求一起携带，而不是先发 `SetScale` 再发
+/// `Render`：Wayland 1.5x 屏与 XWayland 1x 屏并发请求时，两次调用不会在
+/// 通道里交错成「A 设完 scale 被 B 改掉，A 再渲染」。
+enum RenderReq {
+    Render {
+        cands: Vec<String>,
+        has_prev: bool,
+        has_next: bool,
+        scale: f32,
+        style: Style,
+        reply: Sender<(i32, i32, Vec<u32>)>,
+    },
+    RenderOsd {
+        label: String,
+        scale: f32,
+        style: Style,
+        reply: Sender<(i32, i32, Vec<u32>)>,
+    },
+    /// 配置热重载预热：下一帧若带同样的 style 就不再重复写主题。
+    Reload { style: Style },
+}
+
+/// 进程级共享的 Slint 渲染句柄。
+///
+/// 进程内只有一条 `xime-slint-render` 线程持有 `!Send` 的 `SlintUi`；所有前端
+/// （Wayland 候选窗、layer_popup、x11_popup）只拿这个 `Clone + Send + Sync`
+/// 的句柄发请求。`set_platform` 因此在整个进程里只调用一次。
+#[derive(Clone)]
+pub struct SharedSlint {
+    tx: Sender<RenderReq>,
+}
+
+impl SharedSlint {
+    /// 首次调用时拉起渲染线程并初始化 `SlintUi`；失败返回 `None`（调用方回退 Canvas）。
+    pub fn get(scale: f32, style: &Style) -> Option<SharedSlint> {
+        static SHARED: OnceLock<Option<SharedSlint>> = OnceLock::new();
+        SHARED.get_or_init(|| Self::init(scale, style)).clone()
+    }
+
+    fn init(scale: f32, style: &Style) -> Option<SharedSlint> {
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+        let style = style.clone();
+        let spawned = thread::Builder::new()
+            .name("xime-slint-render".into())
+            .spawn(move || match SlintUi::new(scale, &style) {
+                Some(ui) => {
+                    let _ = ready_tx.send(true);
+                    run_worker(ui, scale, style, rx);
+                }
+                None => {
+                    let _ = ready_tx.send(false);
+                }
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        // 初始化失败时线程会直接退出并丢掉 rx；这里等到明确的 true 才算成功。
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(true) => Some(SharedSlint { tx }),
+            _ => None,
+        }
+    }
+
+    pub fn render(
+        &self,
+        cands: &[String],
+        has_prev: bool,
+        has_next: bool,
+        scale: f32,
+        style: &Style,
+    ) -> Option<(i32, i32, Vec<u32>)> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(RenderReq::Render {
+                cands: cands.to_vec(),
+                has_prev,
+                has_next,
+                scale,
+                style: style.clone(),
+                reply,
+            })
+            .ok()?;
+        rx.recv().ok()
+    }
+
+    pub fn render_osd(
+        &self,
+        label: &str,
+        scale: f32,
+        style: &Style,
+    ) -> Option<(i32, i32, Vec<u32>)> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(RenderReq::RenderOsd {
+                label: label.to_string(),
+                scale,
+                style: style.clone(),
+                reply,
+            })
+            .ok()?;
+        rx.recv().ok()
+    }
+
+    /// 配置热重载：异步预热主题。真正的渲染请求仍会自带 style，因此丢一帧
+    /// Reload 不会影响正确性。
+    pub fn reload(&self, style: &Style) {
+        let _ = self.tx.send(RenderReq::Reload { style: style.clone() });
+    }
+}
+
+fn run_worker<B: RenderBackend>(
+    mut backend: B,
+    init_scale: f32,
+    init_style: Style,
+    rx: Receiver<RenderReq>,
+) {
+    let mut cur_scale = init_scale;
+    let mut cur_style = init_style;
+    while let Ok(req) = rx.recv() {
+        match req {
+            RenderReq::Render { cands, has_prev, has_next, scale, style, reply } => {
+                apply_backend_state(&mut backend, &mut cur_scale, &mut cur_style, scale, &style);
+                let _ = reply.send(backend.render(&cands, has_prev, has_next));
+            }
+            RenderReq::RenderOsd { label, scale, style, reply } => {
+                apply_backend_state(&mut backend, &mut cur_scale, &mut cur_style, scale, &style);
+                let _ = reply.send(backend.render_osd(&label));
+            }
+            RenderReq::Reload { style } => {
+                if style != cur_style {
+                    backend.reload(&style);
+                    cur_style = style;
+                }
+            }
+        }
+    }
+}
+
+fn apply_backend_state<B: RenderBackend>(
+    backend: &mut B,
+    cur_scale: &mut f32,
+    cur_style: &mut Style,
+    scale: f32,
+    style: &Style,
+) {
+    // 与 SlintUi::set_scale 的夹紧规则保持一致，避免把非法值记进 cur_scale。
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    if (scale - *cur_scale).abs() >= 0.001 {
+        backend.set_scale(scale);
+        *cur_scale = scale;
+    }
+    if style != &*cur_style {
+        backend.reload(style);
+        *cur_style = style.clone();
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct MockBackend {
+        log: Arc<Mutex<Vec<String>>>,
+        scale: f32,
+    }
+
+    impl RenderBackend for MockBackend {
+        fn set_scale(&mut self, scale: f32) {
+            self.scale = scale;
+            self.log.lock().unwrap().push(format!("scale={scale}"));
+        }
+
+        fn reload(&mut self, style: &Style) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("reload.dark={}", style.dark));
+        }
+
+        fn render(
+            &mut self,
+            cands: &[String],
+            has_prev: bool,
+            has_next: bool,
+        ) -> (i32, i32, Vec<u32>) {
+            self.log.lock().unwrap().push(format!(
+                "render@{sc}:{}:{has_prev}:{has_next}",
+                cands.len(),
+                sc = self.scale
+            ));
+            (
+                cands.len() as i32 + 1,
+                cands.len() as i32 + 2,
+                vec![0xAB; cands.len().max(1)],
+            )
+        }
+
+        fn render_osd(&mut self, label: &str) -> (i32, i32, Vec<u32>) {
+            self.log.lock().unwrap().push(format!("osd@{sc}:{label}", sc = self.scale));
+            (label.chars().count() as i32 + 1, 3, vec![0xCD])
+        }
+    }
+
+    fn style(dark: bool) -> Style {
+        Style {
+            layout: crate::popup::Layout::Horizontal,
+            cols: 9,
+            dark,
+            theme: crate::config::Theme::default(),
+        }
+    }
+
+    fn mock_handle(init_style: Style) -> (SharedSlint, Arc<Mutex<Vec<String>>>) {
+        let (tx, rx) = mpsc::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let backend = MockBackend { log: log.clone(), scale: 1.0 };
+        thread::spawn(move || run_worker(backend, 1.0, init_style, rx));
+        (SharedSlint { tx }, log)
+    }
+
+    #[test]
+    fn worker_skips_redundant_scale_and_style_updates() {
+        let base = style(false);
+        let (ui, log) = mock_handle(base.clone());
+
+        ui.render(&["a".into()], false, false, 1.0, &base).unwrap();
+        ui.render(&["b".into()], true, false, 1.0, &base).unwrap();
+
+        let before = log.lock().unwrap().clone();
+        assert_eq!(
+            before,
+            vec!["render@1:1:false:false".to_string(), "render@1:1:true:false".to_string()],
+            "scale/style 未变化时不应触发 set_scale / reload"
+        );
+
+        let dark = style(true);
+        ui.render(&["c".into()], false, true, 2.0, &dark).unwrap();
+        let after = log.lock().unwrap().clone();
+        assert_eq!(&after[2..], &[
+            "scale=2".to_string(),
+            "reload.dark=true".to_string(),
+            "render@2:1:false:true".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn worker_switches_scale_and_style_between_concurrent_callers() {
+        let base = style(false);
+        let (ui, log) = mock_handle(base.clone());
+        let other = style(true);
+
+        ui.render(&["a".into()], false, false, 1.5, &base).unwrap();
+        ui.render(&["b".into()], false, false, 1.0, &other).unwrap();
+        ui.render(&["c".into()], false, false, 1.5, &base).unwrap();
+
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries, vec![
+            "scale=1.5".to_string(),
+            "render@1.5:1:false:false".to_string(),
+            "scale=1".to_string(),
+            "reload.dark=true".to_string(),
+            "render@1:1:false:false".to_string(),
+            "scale=1.5".to_string(),
+            "reload.dark=false".to_string(),
+            "render@1.5:1:false:false".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn worker_handles_render_and_osd_requests() {
+        let base = style(false);
+        let (ui, _log) = mock_handle(base.clone());
+
+        let (w, h, px) = ui.render(&["nihao".into()], false, false, 1.0, &base).unwrap();
+        assert_eq!((w, h), (2, 3));
+        assert_eq!(px, vec![0xAB]);
+
+        let (w, h, px) = ui.render_osd("EN", 2.0, &base).unwrap();
+        assert_eq!((w, h), (3, 3));
+        assert_eq!(px, vec![0xCD]);
+    }
 }

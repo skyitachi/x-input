@@ -18,14 +18,14 @@ Description: 单包装完即用的 Wayland 原生中文输入法（Rust 实现�
  与 fcitx5 完全共存：xime-switch 随时互相切换（systemd 用户单元 / 进程级均可），
  内置会话级单实例锁，重复拉起不会抢席位。
  .
- 纯 Rust 实现：Wayland 协议栈（wire 协议、XKB keymap 解析）与 DBus 前端都在
- Rust 内完成，不引入 fcitx/ibus 框架或 X11/XIM 代码。候选窗自 Slint 合入后
- 改用系统字体，动态链接 fontconfig/freetype（故有少量 Depends）；协议层
- 仍不依赖 libwayland/libxkbcommon 等 .so。
+ 纯 Rust 实现：Wayland 协议栈（wire 协议、XKB keymap 解析）、DBus 与 IBus 前端
+ 都在 Rust 内完成，不依赖 libwayland/libxkbcommon 等 .so。候选窗采用 Slint 软件渲染
+ （动态链接 fontconfig/freetype，故有少量 Depends）；词库与三元模型数据存放于
+ /usr/share/xime/，运行时只读 mmap 零拷贝加载、多进程共享页缓存。
  X11/XWayland 覆盖由 Recommends 的 fcitx5 客户端模块 + 内置 DBus 前端完成。
  .
- 内置 14 万条拼音词条与 7500 字形，支持全拼、简拼（nh -> 你好）、
- 尾部音节补全（nih -> 你好）与整句解码（jintiantianqihenhao -> 今天天气很好）。
+ 内置约 35 万条拼音词条、三阶 Kneser-Ney 语言模型与彩色矢量 emoji，支持全拼、
+ 简拼（nh -> 你好）、尾部音节补全（nih -> 你好）、模糊音/错拼容错与整句解码。
  输出形态可切简体/繁体（--zh hant 或运行中 Ctrl+Shift+F），繁体按词级转换，
- 候选不简繁混排；Shift 切中英，英文模式带 1 万高频词的前缀补全；
+ 候选不简繁混排；Shift 切中英，英文模式可选 1 万高频词前缀补全；
  候选窗支持横排/竖排/网格与明暗两套配色。

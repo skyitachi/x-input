@@ -47,7 +47,7 @@ impl Layout {
 }
 
 /// 候选窗样式：形态 + 网格列数 + 一套主题（颜色 + 度量）
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Style {
     pub layout: Layout,
     pub cols: usize,

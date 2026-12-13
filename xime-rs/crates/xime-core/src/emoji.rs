@@ -13,10 +13,6 @@
 
 use std::sync::OnceLock;
 
-static ATLAS_RAW: &[u8] = include_bytes!("../data/emoji.bin");
-static KEYS_RAW: &[u8] = include_bytes!("../data/emoji-keys.bin");
-static VS16_RAW: &[u8] = include_bytes!("../data/emoji-vs16.bin");
-
 const ATLAS_MAGIC: &[u8; 8] = b"XIMEEJ01";
 const KEYS_MAGIC: &[u8; 8] = b"XIMEEK01";
 const VS16_MAGIC: &[u8; 8] = b"XIMEWV01";
@@ -54,17 +50,18 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 /// 字体渲染；词表与键索引都以单码点为索引单位（u32），塞不下第二个码点，
 /// 所以生成期单独记一份码点表，检索命中时在这里补回去。
 pub fn needs_vs16(cp: u32) -> bool {
-    static N: OnceLock<usize> = OnceLock::new();
-    let n = *N.get_or_init(|| {
-        assert!(VS16_RAW.len() >= 12, "VS16 码点表被截断");
-        assert_eq!(&VS16_RAW[0..8], VS16_MAGIC, "VS16 码点表标记不匹配");
-        rd32(VS16_RAW, 8) as usize
+    static VS16: OnceLock<(&'static [u8], usize)> = OnceLock::new();
+    let &(raw, n) = VS16.get_or_init(|| {
+        let raw = crate::data::emoji_vs16();
+        assert!(raw.len() >= 12, "VS16 码点表被截断");
+        assert_eq!(&raw[0..8], VS16_MAGIC, "VS16 码点表标记不匹配");
+        (raw, rd32(raw, 8) as usize)
     });
     // 生成器按码点升序写入，二分即可；用 rd32 避免依赖切片对齐
     let (mut lo, mut hi) = (0usize, n);
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let v = rd32(VS16_RAW, 12 + mid * 4);
+        let v = rd32(raw, 12 + mid * 4);
         if v == cp {
             return true;
         }
@@ -93,20 +90,21 @@ pub struct Glyphs {
 
 impl Glyphs {
     fn parse() -> Glyphs {
-        assert!(ATLAS_RAW.len() > ATLAS_HDR, "emoji 图集被截断");
-        assert_eq!(&ATLAS_RAW[0..8], ATLAS_MAGIC, "emoji 图集标记不匹配，请重新跑 make emoji");
+        let raw = crate::data::emoji();
+        assert!(raw.len() > ATLAS_HDR, "emoji 图集被截断");
+        assert_eq!(&raw[0..8], ATLAS_MAGIC, "emoji 图集标记不匹配，请重新跑 make emoji");
 
-        let cell = rd32(ATLAS_RAW, 8) as i32;
-        let cols = rd32(ATLAS_RAW, 16) as i32;
-        let n = rd32(ATLAS_RAW, 28) as usize;
+        let cell = rd32(raw, 8) as i32;
+        let cols = rd32(raw, 16) as i32;
+        let n = rd32(raw, 28) as usize;
         let goff = ATLAS_HDR;
         let poff = goff + n * GLYPH_SIZE;
 
         Glyphs {
             cell,
             cols: cols.max(1),
-            glyphs: &ATLAS_RAW[goff..poff],
-            pixels: &ATLAS_RAW[poff..],
+            glyphs: &raw[goff..poff],
+            pixels: &raw[poff..],
             stride: cols as usize * cell as usize * 4,
         }
     }
@@ -191,18 +189,19 @@ pub struct Keys {
 
 impl Keys {
     fn parse() -> Keys {
-        assert!(KEYS_RAW.len() > ATLAS_HDR, "emoji 键索引被截断");
-        assert_eq!(&KEYS_RAW[0..8], KEYS_MAGIC, "emoji 键索引标记不匹配");
+        let raw = crate::data::emoji_keys();
+        assert!(raw.len() > ATLAS_HDR, "emoji 键索引被截断");
+        assert_eq!(&raw[0..8], KEYS_MAGIC, "emoji 键索引标记不匹配");
 
-        let n = rd32(KEYS_RAW, 8) as usize;
-        let blen = rd32(KEYS_RAW, 12) as usize;
+        let n = rd32(raw, 8) as usize;
+        let blen = rd32(raw, 12) as usize;
         let toff = 32;
         let boff = toff + n * KEY_SIZE;
 
         Keys {
             n,
-            tbl: &KEYS_RAW[toff..toff + n * KEY_SIZE],
-            blob: &KEYS_RAW[boff..boff + blen],
+            tbl: &raw[toff..toff + n * KEY_SIZE],
+            blob: &raw[boff..boff + blen],
         }
     }
 

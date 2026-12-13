@@ -13,8 +13,9 @@
 #
 # KDE 上输入法由 KWin 管理，切换 = 改 kwinrc 的 InputMethod 并通知 KWin 重载。
 # KWin 6.6 只提供 zwp_input_method_v1，xime 已实现这个前端（--frontend auto 自动
-# 识别）。desktop 的 Exec 指向 xime-both：由它同时拉起 Wayland 前端与 DBus 前端，
-# 两个进程各服务一类应用；详见 packaging/xime-both 与 README「双进程模式」。
+# 识别）。desktop 的 Exec 指向 xime-both：由它 exec `xime --both`，同一进程内
+# Wayland 与 DBus 两个前端各服务一类应用；详见 packaging/xime-both 与 README
+# 「单进程多前端模式」。
 
 set -eu
 
@@ -26,7 +27,7 @@ if [ -z "$XIME" ]; then
     : "${XIME:=/usr/bin/xime}"
 fi
 
-# 双进程启动器：找不到时退回单进程（旧安装仍可工作）
+# 单进程多前端启动器：找不到时退回直接执行 xime（旧安装仍可工作）
 XIME_BOTH=${XIME_BOTH_BIN:-}
 if [ -z "$XIME_BOTH" ]; then
     for _b in "${XIME%/*}/xime-both" /usr/bin/xime-both /usr/local/bin/xime-both; do
@@ -37,6 +38,9 @@ fi
 FCITX=${FCITX_BIN:-/usr/bin/fcitx5}
 XIME_UNIT=xime.service
 LOG=${XDG_STATE_HOME:-${HOME}/.local/state}/xime.log
+# xime-both 启动时会写这个用户级服务文件（压过系统里指向真 fcitx5 的同名文件）。
+# 切到 fcitx5 时必须删掉，否则 D-Bus 激活会把 xime 又拉回来。
+DBUS_SERVICE="${XDG_DATA_HOME:-${HOME}/.local/share}/dbus-1/services/org.fcitx.Fcitx5.service"
 
 say() { printf '%s\n' "$*"; }
 # 走 stderr：这些提示出现在被 $(...) 捕获的函数里（如 kde_xime_desktop），
@@ -157,9 +161,9 @@ start_xime() {
     else
         mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
         setsid -f "$XIME_BOTH" >>"$LOG" 2>&1
-        say "  xime 已启动（双进程模式，日志: $LOG）"
+        say "  xime 已启动（单进程多前端模式，日志: $LOG）"
     fi
-    # 双进程模式下两条通道同时存在：
+    # 单进程 --both 下两条通道同时存在：
     #   Wayland 应用（未设 IM 变量）→ 原生 text-input
     #   XWayland / X11 / 自带 fcitx5 模块的应用 → DBus
     # 后者只要应用启动时带着 QT_IM_MODULE / GTK_IM_MODULE 即可，
@@ -174,20 +178,19 @@ stop_xime() {
         systemctl --user stop --quiet "$XIME_UNIT" 2>/dev/null || true
         say "  xime 已停止并取消自启"
     fi
-    # 启动器要显式停掉：它是独立进程，pgrep -x xime 抓不到它。
-    # 先给它发 TERM，让它按自己的 trap 回收 DBus 子进程；
-    # 只杀 xime 的话，启动器会把 DBus 那半守着，org.fcitx.Fcitx5 一直不释放。
+    # KDE 下 xime-both 是驻留的席位看门狗（独立进程，pgrep -x xime 抓不到）。
+    # 先给它发 TERM，让它按自己的 trap 清 PID 文件退出。
     if [ -n "$(xime_both_pids)" ]; then
         for _p in $(xime_both_pids); do
             kill "$_p" 2>/dev/null || true
         done
-        say "  xime-both 启动器已终止（子进程随之回收）"
+        say "  xime-both 看门狗已终止"
     fi
     if running xime; then
         pkill -x xime || true
         say "  xime 进程已终止"
     fi
-    # 双进程模式下 DBus 那一半占着 org.fcitx.Fcitx5；名字没释放，fcitx5 起不来。
+    # 单进程 --both 也占着 org.fcitx.Fcitx5；名字没释放，fcitx5 起不来。
     # 等它退干净再往下走，别让切换卡在「fcitx5 已启动但没接管」。
     i=0
     while [ "$i" -lt 25 ]; do
@@ -197,6 +200,12 @@ stop_xime() {
         i=$((i + 1))
         sleep 0.2
     done
+    # 进程都退了，但用户级 D-Bus 服务文件还指着 xime：应用下一次按键会把它激活
+    # 回来，fcitx5 永远抢不到 org.fcitx.Fcitx5，表现成「切了但没生效」。
+    if [ -e "$DBUS_SERVICE" ]; then
+        rm -f "$DBUS_SERVICE" 2>/dev/null || true
+        say "  已移除用户级 D-Bus 服务文件（让 fcitx5 接管服务名）"
+    fi
 }
 
 start_fcitx5() {
@@ -309,8 +318,8 @@ kde_xime_desktop() {
         printf '%s' "$_fallback"
         return 0
     fi
-    # 没有 desktop 就临时造一个。Exec 指向 xime-both：由它同起 Wayland 与 DBus
-    # 两个前端（找不到 xime-both 时 XIME_BOTH 已回退成二进制本身）。
+    # 没有 desktop 就临时造一个。Exec 指向 xime-both：由它 exec xime --both，
+    # 单进程提供 Wayland 与 DBus 两个前端（找不到 xime-both 时 XIME_BOTH 已回退成二进制本身）。
     # 注意别在 Exec 里写 `--dbus`：那样 KWin 拉起的这份就不实现 Wayland 前端了。
     d="${XIME_DESKTOP:-${HOME}/.local/share/applications/xime.desktop}"
     mkdir -p "$(dirname "$d")"
@@ -334,6 +343,22 @@ EOF
     printf '%s' "$d"
 }
 
+# 切回 xime 时恢复 systemd 用户单元（KDE 下它只负责席位看门狗）。
+ensure_xime_unit() {
+    if systemd_ready && unit_installed "$XIME_UNIT"; then
+        systemctl --user enable --quiet "$XIME_UNIT" 2>/dev/null || true
+        systemctl --user start --quiet "$XIME_UNIT" 2>/dev/null || true
+    fi
+}
+
+# 报告 org.fcitx.Fcitx5 当前持有者，切换后用来确认没有被残留 xime 抢走。
+say_dbus_owner() {
+    command -v busctl >/dev/null 2>&1 || return 0
+    _o=$(busctl --user list 2>/dev/null |
+        awk '$1 == "org.fcitx.Fcitx5" { print $3; exit }')
+    say "  服务名 org.fcitx.Fcitx5 持有者: ${_o:-无人}"
+}
+
 kde_switch() {
     target=$1
     f=${KWINRC:-${HOME}/.config/kwinrc}
@@ -352,22 +377,34 @@ kde_switch() {
         _alive=0
         if pgrep -x "$target" >/dev/null 2>&1; then _alive=1; fi
         if [ "$_alive" = 1 ]; then
+            [ "$target" = xime ] && ensure_xime_unit
             say "KDE: 当前已是 $im，无需切换"
             return 0
         fi
         say "KDE: 配置已是 $im 但进程未运行，强制重载让 KWin 重新拉起"
     fi
 
-    # KWin 6.6 对单次 InputMethod 变更经常不重载；两段式（先切到对端再切回目标）
-    # 实测能强制它卸载旧输入法、加载新的，切换当场生效。
-    if [ "$target" = xime ]; then
-        other=$(fcitx_desktop)
+    # KWin 6.6 对单次 InputMethod 变更经常不重载；两段式（先卸载/切到对端，
+    # 再切回目标）实测能强制它卸载旧输入法、加载新的。
+    if [ "$target" = fcitx5 ]; then
+        # 关键：先彻底清掉 xime 侧，再动 KWin。否则 xime-both 看门狗或用户级
+        # D-Bus 服务文件会在切换空窗期把 xime-both --dbus-only 激活回来抢服务名。
+        stop_xime
+        # 第一段用空串卸载当前虚拟键盘（比写 xime.desktop 安全：不会重新拉起 xime）
+        kde_write_im ""
+        sleep 1
+        rm -f "$DBUS_SERVICE" 2>/dev/null || true
+        kde_write_im "$im"
+        sleep 2
+        # 双保险：第二段期间若仍有 D-Bus 激活/残留进程，再清一次
+        rm -f "$DBUS_SERVICE" 2>/dev/null || true
+        pkill -x xime 2>/dev/null || true
     else
-        other=$(kde_xime_desktop)
+        other=$(fcitx_desktop)
+        kde_write_im "$other"
+        sleep 2
+        kde_write_im "$im"
     fi
-    kde_write_im "$other"
-    sleep 2
-    kde_write_im "$im"
     say "KDE: InputMethod → $im"
 
     # 等 KWin 重载拉起目标输入法（最多 ~10 秒），让切换结果当场可见
@@ -382,10 +419,12 @@ kde_switch() {
         sleep 0.5
     done
     if [ "$target" = xime ]; then
+        ensure_xime_unit
         running xime && say "  xime 已由 KWin 拉起 ✅" || say "  ⚠ xime 未启动，可能需要注销重登"
     else
         running fcitx5 && say "  fcitx5 已由 KWin 拉起 ✅" || say "  ⚠ fcitx5 未启动"
     fi
+    say_dbus_owner
 }
 
 usage() {

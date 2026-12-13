@@ -39,11 +39,18 @@ else
 fi
 OUT="$OUTDIR/xime-$VERSION-1-$ARCH.pkg.tar.$EXT"
 
-mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/doc/xime" \
+mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/xime" "$STAGE/usr/share/doc/xime" \
          "$STAGE/usr/share/applications" "$STAGE/etc/xdg/autostart" \
          "$STAGE/usr/lib/systemd/user" "$STAGE/usr/share/ibus/component" "$OUTDIR"
 
 install -m 755 "$BIN" "$STAGE/usr/bin/xime"
+# 运行时只读 mmap 数据（与二进制解耦，多进程共享页缓存）
+for f in dict.bin val_map.bin ngram.bin en.bin zh.bin atlas.bin \
+         emoji.bin emoji-keys.bin emoji-vs16.bin emoji-vec.bin; do
+    if [ -f "data/$f" ]; then
+        install -m 644 "data/$f" "$STAGE/usr/share/xime/$f"
+    fi
+done
 install -m 755 packaging/xime-both "$STAGE/usr/bin/xime-both"
 install -m 755 packaging/xime-setup "$STAGE/usr/bin/xime-setup"
 install -m 755 packaging/xime-switch "$STAGE/usr/bin/xime-switch"
@@ -54,12 +61,17 @@ install -m 644 packaging/copyright "$STAGE/usr/share/doc/xime/copyright"
 install -m 644 packaging/config.ini.example "$STAGE/usr/share/doc/xime/config.ini.example"
 # KDE「系统设置 → 键盘 → 虚拟键盘」靠这个条目发现 xime
 install -m 644 packaging/xime.desktop "$STAGE/usr/share/applications/xime.desktop"
+# 用户点的设置入口：xime.desktop 是 NoDisplay 的（上一条的发现职责），
+# 应用菜单里能看见、点开即设置窗口的是这一份
+install -m 644 packaging/xime-settings.desktop "$STAGE/usr/share/applications/xime-settings.desktop"
 # fcitx5 式的开机自启（NotShowIn 挡掉了 KDE/GNOME；xime 内置单实例锁，重复拉起无害）
 install -m 644 packaging/xime-autostart.desktop "$STAGE/etc/xdg/autostart/xime.desktop"
 # 与 fcitx5 同款生命周期管理（Omarchy 上 fcitx5 就是 systemd 用户单元）
 install -m 644 packaging/xime.service "$STAGE/usr/lib/systemd/user/xime.service"
 # GNOME「设置 → 键盘 → 输入源」靠这个 IBus component 发现「xime 拼音」
-install -m 644 packaging/xime-ibus.xml "$STAGE/usr/share/ibus/component/xime.xml"
+# IBus 组件版本取自 Cargo.toml（模板 @VERSION@），与二进制/包名一致
+sed "s/@VERSION@/$VERSION/g" packaging/xime-ibus.xml > "$STAGE/usr/share/ibus/component/xime.xml"
+chmod 644 "$STAGE/usr/share/ibus/component/xime.xml"
 install -m 644 packaging/xime.install "$STAGE/.INSTALL"
 
 SIZE=$(du -sk "$STAGE/usr" | cut -f1)

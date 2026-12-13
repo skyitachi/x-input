@@ -1,0 +1,5 @@
+appId: wbapp_IppQo7sytDlupoDxHMZt2H
+name: xime 输入法
+localDir: /home/skyitachi/lab/x-input/xime-site
+appType: web
+entryHtml: index.html

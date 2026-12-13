@@ -8,6 +8,8 @@
 //! 代价：每个词 = log10(总词频) - log10(词频)。一个词只付一次常数项，
 //! 因此长词天然优于逐字拼，符合汉语构词习惯。
 
+use std::sync::{Mutex, OnceLock};
+
 use crate::ngram;
 use crate::dict;
 use crate::fuzzy::{self, FUZZY_PENALTY, REPAIR_PENALTY};
@@ -73,12 +75,14 @@ struct Edge {
     uni: f32,
 }
 
-pub struct Engine {
-    pub input: String,
-    pub preedit: String,
-    pub cands: Vec<String>,
-    /// 各候选的解码代价，越小越可信（调试用）
-    pub cost: Vec<f32>,
+/// 进程级共享的解码器工作区与语言模型直映缓存。
+///
+/// 为什么从 `Engine` 拆出来：DBus / IBus 前端会为每个客户端窗口创建一个
+/// `InputContext`（各自持有一份 `Engine`），而同一时刻用户只在一个输入框打字。
+/// 若把 1 MiB 的 `cost_cache` 与路径/边工作区挂在每个 `Engine` 实例上，开 20 个窗口
+/// 就会凭空多出几十 MB 冷缓存；抽成进程级共享后，每个 `Engine` 只有几百字节的
+/// 会话态，且跨窗口切焦点直接命中热缓存（`cost_cache` 仅依赖静态 `ngram.bin`，纯函数）。
+struct Decoder {
     /// 每个输入位置上的 N 条最优路径。跨次重算复用，避免每次按键都重新分配。
     /// 后两维是末词与倒数第二词的 val_id（句首为 u32::MAX 哨兵），供三元查询。
     paths: Vec<Vec<(f32, String, u32, u32)>>,
@@ -86,22 +90,231 @@ pub struct Engine {
     edges: Vec<Edge>,
     /// 词库查表结果缓冲，复用
     hits: Vec<dict::Hit>,
-    /// 本次重算的精确同音上限 / 路径上限。默认是 HITS / BEST，单音节输入
-    /// 放宽到 HITS_SINGLE / BEST_SINGLE（见 `recompute` 开头的判定）。
-    hits_cap: usize,
-    best_cap: usize,
     /// 音节切分缓冲（fuzzy::split 的输出）
     syl: [usize; MAX_INPUT + 1],
     /// 上下文代价的直映缓存：(prev2, prev1, w) -> cost。代价是纯函数，可以跨按键
-    /// 复用——每次按键都会把整句从头重算一遍，前缀的上下文重复率很高。
+    /// 与跨窗口复用——每次按键都会把整句从头重算一遍，前缀上下文重复率很高。
     /// 空槽用 NaN 标记（代价不可能是 NaN）。
     cost_cache: Vec<(u32, u32, u32, f32)>,
-    /// 预热好的上下文缓存：(prev2, prev1) -> Ctx。省掉重复的三元/二元段装载。
-    /// 空槽用 (u32::MAX, u32::MAX - 1) 标记，它不是合法词形对。
-    ctx_cache: Vec<(u32, u32, ngram::Ctx)>,
     /// 模糊变体拼接缓冲，两级（音节级 / 整串级），复用避免热路径分配
     fbuf: String,
     fbuf2: String,
+}
+
+impl Decoder {
+    fn new() -> Decoder {
+        Decoder {
+            paths: Vec::new(),
+            edges: Vec::with_capacity(EDGES),
+            hits: Vec::with_capacity(HITS),
+            syl: [0; MAX_INPUT + 1],
+            cost_cache: vec![(0, 0, 0, f32::NAN); 1 << 16],
+            fbuf: String::with_capacity(MAX_INPUT),
+            fbuf2: String::with_capacity(MAX_INPUT),
+        }
+    }
+
+    fn global() -> &'static Mutex<Decoder> {
+        static DECODER: OnceLock<Mutex<Decoder>> = OnceLock::new();
+        DECODER.get_or_init(|| Mutex::new(Decoder::new()))
+    }
+
+    fn decode(
+        &mut self,
+        input: &str,
+        variant: Variant,
+        cands: &mut Vec<String>,
+        cost: &mut Vec<f32>,
+    ) {
+        let len = input.len();
+        // 输入恰好是一个完整音节（`ni`、`shi`、`liang`）时必然是单字，放宽候选上限。
+        // 判定用 fuzzy::split 而不是「长度 ≤ 6」这类近似：它给出的是同一个音节表
+        // 定义的切分，`zhong`/`xian` 算一个音节，`nihao`/`women` 算两个，`nih`
+        // 的尾巴会落到 bad 上——三种情况都不会被误判成单字。
+        // 半截音节（`zhon`、`lia`）不算：那是用户还在打字，此时铺一屏同音字反而碍事。
+        let single = len > 0 && {
+            let mut b = [0usize; MAX_INPUT + 1];
+            let sp = fuzzy::split(input, &mut b);
+            sp.n == 1 && sp.bad.is_none()
+        };
+        let hits_cap = if single { HITS_SINGLE } else { HITS };
+        let best_cap = if single { BEST_SINGLE } else { BEST };
+
+        // 复用路径表：容量在多次重算之间保留，避免每键都重新分配 len+1 个 Vec
+        if self.paths.len() < len + 1 {
+            self.paths.resize_with(len + 1, Vec::new);
+        }
+        for p in self.paths.iter_mut().take(len + 1) {
+            p.clear();
+        }
+        self.paths[0].push((0.0, String::new(), u32::MAX, u32::MAX));
+
+        // 前向 N-best：所有边都从已到达的位置向右延伸，按 i 递增扫描即拓扑序
+        for i in 0..len {
+            if self.paths[i].is_empty() {
+                continue;
+            }
+            self.collect_edges(input, i, hits_cap, variant);
+            if self.edges.is_empty() {
+                continue;
+            }
+            // 拆成「i 及之前」与「i+1 及之后」两半：前者只读、后者只写，
+            // 这样不必克隆 paths[i]，也不触发借用冲突。
+            let (left, right) = self.paths.split_at_mut(i + 1);
+            let cur = &left[i];
+            let cache = &mut self.cost_cache;
+            let mask = cache.len() - 1;
+            for (pcost, ptext, plast, psecond) in cur.iter() {
+                // 同一上下文对所有出边只预热一次
+                let ctx = ngram::Ctx::prepare(*psecond, *plast);
+                for e in self.edges.iter() {
+                    let slot = &mut right[e.to - (i + 1)];
+                    let c = ctx_cost(cache, mask, &ctx, *psecond, *plast, e.val_id, e.uni);
+                    push_path(slot, best_cap, ptext, e.val, pcost + e.cost + CTX_WEIGHT * c, e.val_id, *plast);
+                }
+            }
+        }
+
+        for (c, t, _, _) in self.paths[len].iter() {
+            if cands.len() >= CAND_MAX {
+                break;
+            }
+            // 繁体模式下在输出环节转换：路径本身仍按简体词条排名，
+            // 这样简体/繁体两套排库共用同一套词频，不会因为转换而改变候选顺序。
+            let text = if variant == Variant::Hant {
+                match zh::to_hant(t) {
+                    std::borrow::Cow::Borrowed(_) => t.clone(),
+                    std::borrow::Cow::Owned(s) => s,
+                }
+            } else {
+                t.clone()
+            };
+            if cands.iter().any(|x| *x == text) {
+                continue;
+            }
+            cands.push(text);
+            cost.push(*c);
+        }
+    }
+
+    /// 枚举从位置 i 出发的所有边，写入复用的 edges 缓冲
+    fn collect_edges(&mut self, input: &str, i: usize, hits_cap: usize, variant: Variant) {
+        self.edges.clear();
+        let len = input.len();
+        let rem = len - i;
+
+        for l in 1..=rem.min(MAX_KEY) {
+            let Some(sub) = input.get(i..i + l) else { continue };
+            // 只有「整个输入就是一个完整音节」时才会走到放宽的 cap；其余情况
+            // l 等于全长意味着多音节输入的最后一段，仍是 HITS。
+            let cap = if l == len && i == 0 { hits_cap } else { HITS };
+            dict::exact_into(sub, cap, variant, &mut self.hits);
+            for h in &self.hits {
+                self.edges.push(Edge {
+                    to: i + l,
+                    cost: word_cost(h.freq),
+                    val: h.val,
+                    val_id: h.val_id,
+                    uni: ngram::uni_log10(h.val_id),
+                });
+            }
+        }
+
+        // 简拼：每个音节只打首字母，"nh" -> 你好/南海
+        for l in 2..=rem.min(6) {
+            let Some(sub) = input.get(i..i + l) else { continue };
+            dict::initials_into(sub, HITS, variant, &mut self.hits);
+            for h in &self.hits {
+                self.edges.push(Edge {
+                    to: i + l,
+                    cost: word_cost(h.freq) + INITIALS_PENALTY,
+                    val: h.val,
+                    val_id: h.val_id,
+                    uni: ngram::uni_log10(h.val_id),
+                });
+            }
+        }
+
+        // 尾部音节没输完：用词条补全，代价随缺字数量增加
+        if rem > 0 {
+            let sub = &input[i..];
+            dict::prefix_into(sub, 3, HITS, variant, &mut self.hits);
+            for h in &self.hits {
+                let extra = (h.key_len - rem) as f32;
+                self.edges.push(Edge {
+                    to: len,
+                    cost: word_cost(h.freq) + PARTIAL_BASE + PARTIAL_SLOPE * (extra - 1.0),
+                    val: h.val,
+                    val_id: h.val_id,
+                    uni: ngram::uni_log10(h.val_id),
+                });
+            }
+        }
+
+        // 近似匹配：模糊音（sijian -> shijian）与拼写错（nihap -> nihao）。
+        //
+        // 只在两种情况下动：剩余串能完整切成合法音节（用户打完了，但可能打错），
+        // 或者坏尾确实不是任何音节的前缀（用户不是「还在打字」，是真打错了）。
+        // 所以正常输入——停在完整音节 `ni` 或半截音节 `zhon`——一行都不多跑。
+        // 命中的词带 FUZZY_PENALTY，精确匹配永远排在前面。
+        if rem >= 2 {
+            let sub = &input[i..];
+            let mut syl = std::mem::replace(&mut self.syl, [0usize; MAX_INPUT + 1]);
+            let sp = fuzzy::split(sub, &mut syl);
+            let mut hits = std::mem::take(&mut self.hits);
+            let mut fbuf = std::mem::take(&mut self.fbuf);
+            let mut fbuf2 = std::mem::take(&mut self.fbuf2);
+            let edges = &mut self.edges;
+            // 模糊音是「口音」，修复是「猜」，两者惩罚不同（见 fuzzy.rs 的常量）。
+            let pen = if sp.bad.is_none() { FUZZY_PENALTY } else { REPAIR_PENALTY };
+            // 修复后的串长度可能与输入不同（漏打/多打一个字母），但都消费掉
+            // 整个剩余输入，所以 to 恒为 len，不能按 v.len() 算。
+            let mut push = |v: &str| {
+                dict::exact_into(v, HITS, variant, &mut hits);
+                for h in &hits {
+                    edges.push(Edge {
+                        to: len,
+                        cost: word_cost(h.freq) + pen,
+                        val: h.val,
+                        val_id: h.val_id,
+                        uni: ngram::uni_log10(h.val_id),
+                    });
+                }
+            };
+            match sp.bad {
+                // 整串都是合法音节：每个音节试一次等长的声母/韵母替换
+                None => fuzzy::for_each_variant(sub, &syl, sp.n, &mut fbuf, &mut fbuf2, &mut push),
+                // 坏尾不像任何音节：整段当拼写错去修
+                Some(bad) if !fuzzy::is_syllable_prefix(&sub[bad..]) => {
+                    fuzzy::for_each_repair(sub, bad, &mut fbuf, &mut fbuf2, &mut push)
+                }
+                // 坏尾是音节前缀（像是还在打），但并回上一音节后就不像了：
+                // 说明是上一音节打错，而不是正在输入（nihap -> ni|ha|p -> nihao）
+                Some(_) if sp.n > 0 => {
+                    fuzzy::for_each_tail_repair(sub, &syl, sp.n, &mut fbuf, &mut fbuf2, &mut push)
+                }
+                _ => {}
+            }
+            self.syl = syl;
+            self.hits = hits;
+            self.fbuf = fbuf;
+            self.fbuf2 = fbuf2;
+        }
+
+        if self.edges.len() > EDGES {
+            self.edges.truncate(EDGES);
+        }
+    }
+}
+
+/// 轻量级拼音会话态：只保存本输入上下文的输入串与当前候选结果。
+/// 实际的 N-best 网格工作区与语言模型缓存由进程级 `Decoder` 共享。
+pub struct Engine {
+    pub input: String,
+    pub preedit: String,
+    pub cands: Vec<String>,
+    /// 各候选的解码代价，越小越可信（调试用）
+    pub cost: Vec<f32>,
     /// 输出形态：简体（默认）/ 繁体
     pub variant: Variant,
 }
@@ -109,20 +322,10 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Engine {
         Engine {
-            input: String::with_capacity(MAX_INPUT),
+            input: String::new(),
             preedit: String::new(),
-            cands: Vec::with_capacity(CAND_MAX),
-            cost: Vec::with_capacity(CAND_MAX),
-            paths: Vec::new(),
-            edges: Vec::with_capacity(EDGES),
-            hits: Vec::with_capacity(HITS),
-            hits_cap: HITS,
-            best_cap: BEST,
-            syl: [0; MAX_INPUT + 1],
-            cost_cache: vec![(0, 0, 0, f32::NAN); 1 << 16],
-            ctx_cache: vec![(u32::MAX, u32::MAX - 1, ngram::Ctx::empty()); 1 << 13],
-            fbuf: String::with_capacity(MAX_INPUT),
-            fbuf2: String::with_capacity(MAX_INPUT),
+            cands: Vec::new(),
+            cost: Vec::new(),
             variant: Variant::Hans,
         }
     }
@@ -197,78 +400,9 @@ impl Engine {
 
         self.preedit = self.input.clone();
 
-        let len = self.input.len();
-        // 输入恰好是一个完整音节（`ni`、`shi`、`liang`）时必然是单字，放宽候选上限。
-        // 判定用 fuzzy::split 而不是「长度 ≤ 6」这类近似：它给出的是同一个音节表
-        // 定义的切分，`zhong`/`xian` 算一个音节，`nihao`/`women` 算两个，`nih`
-        // 的尾巴会落到 bad 上——三种情况都不会被误判成单字。
-        // 半截音节（`zhon`、`lia`）不算：那是用户还在打字，此时铺一屏同音字反而碍事。
-        let single = len > 0 && {
-            let mut b = [0usize; MAX_INPUT + 1];
-            let sp = fuzzy::split(&self.input, &mut b);
-            sp.n == 1 && sp.bad.is_none()
-        };
-        self.hits_cap = if single { HITS_SINGLE } else { HITS };
-        self.best_cap = if single { BEST_SINGLE } else { BEST };
-        // 复用路径表：容量在多次重算之间保留，避免每键都重新分配 len+1 个 Vec
-        if self.paths.len() < len + 1 {
-            self.paths.resize_with(len + 1, Vec::new);
-        }
-        for p in self.paths.iter_mut().take(len + 1) {
-            p.clear();
-        }
-        self.paths[0].push((0.0, String::new(), u32::MAX, u32::MAX));
-
-        // 前向 N-best：所有边都从已到达的位置向右延伸，按 i 递增扫描即拓扑序
-        for i in 0..len {
-            if self.paths[i].is_empty() {
-                continue;
-            }
-            self.collect_edges(i);
-            if self.edges.is_empty() {
-                continue;
-            }
-            // 拆成「i 及之前」与「i+1 及之后」两半：前者只读、后者只写，
-            // 这样不必克隆 paths[i]，也不触发借用冲突。
-            let (left, right) = self.paths.split_at_mut(i + 1);
-            let cur = &left[i];
-            let cache = &mut self.cost_cache;
-            let mask = cache.len() - 1;
-            let ctx_cache = &mut self.ctx_cache;
-            let ctx_mask = ctx_cache.len() - 1;
-            let best = self.best_cap;
-            for (pcost, ptext, plast, psecond) in cur.iter() {
-                // 同一上下文对所有出边只预热一次；跨按键也复用（上下文是纯函数）
-                let h = psecond.wrapping_mul(0x9E37_79B1).wrapping_add(plast.wrapping_mul(0x85EB_CA77));
-                let slot = &mut ctx_cache[h as usize & ctx_mask];
-                let ctx = { let _ = &slot; ngram::Ctx::prepare(*psecond, *plast) };
-                for e in self.edges.iter() {
-                    let slot = &mut right[e.to - (i + 1)];
-                    let c = ctx_cost(cache, mask, &ctx, *psecond, *plast, e.val_id, e.uni);
-                    push_path(slot, best, ptext, e.val, pcost + e.cost + CTX_WEIGHT * c, e.val_id, *plast);
-                }
-            }
-        }
-
-        for (c, t, _, _) in self.paths[len].iter() {
-            if self.cands.len() >= CAND_MAX {
-                break;
-            }
-            // 繁体模式下在输出环节转换：路径本身仍按简体词条排名，
-            // 这样简体/繁体两套排库共用同一套词频，不会因为转换而改变候选顺序。
-            let text = if self.variant == Variant::Hant {
-                match zh::to_hant(t) {
-                    std::borrow::Cow::Borrowed(_) => t.clone(),
-                    std::borrow::Cow::Owned(s) => s,
-                }
-            } else {
-                t.clone()
-            };
-            if self.cands.iter().any(|x| *x == text) {
-                continue;
-            }
-            self.cands.push(text);
-            self.cost.push(*c);
+        {
+            let mut dec = Decoder::global().lock().unwrap_or_else(|e| e.into_inner());
+            dec.decode(&self.input, self.variant, &mut self.cands, &mut self.cost);
         }
 
         // 历史提频：把常上屏的词往前挪一点。必须放在 emoji 插入之前——
@@ -292,116 +426,6 @@ impl Engine {
                 self.cost.insert(slot, 1e6);
                 slot += 1;
             }
-        }
-    }
-
-    /// 枚举从位置 i 出发的所有边，写入复用的 edges 缓冲
-    fn collect_edges(&mut self, i: usize) {
-        self.edges.clear();
-        let len = self.input.len();
-        let rem = len - i;
-
-        for l in 1..=rem.min(MAX_KEY) {
-            let Some(sub) = self.input.get(i..i + l) else { continue };
-            // 只有「整个输入就是一个完整音节」时才会走到放宽的 cap；其余情况
-            // l 等于全长意味着多音节输入的最后一段，仍是 HITS。
-            let cap = if l == len && i == 0 { self.hits_cap } else { HITS };
-            dict::exact_into(sub, cap, self.variant, &mut self.hits);
-            for h in &self.hits {
-                self.edges.push(Edge {
-                    to: i + l,
-                    cost: word_cost(h.freq),
-                    val: h.val,
-                    val_id: h.val_id,
-                    uni: ngram::uni_log10(h.val_id),
-                });
-            }
-        }
-
-        // 简拼：每个音节只打首字母，"nh" -> 你好/南海
-        for l in 2..=rem.min(6) {
-            let Some(sub) = self.input.get(i..i + l) else { continue };
-            dict::initials_into(sub, HITS, self.variant, &mut self.hits);
-            for h in &self.hits {
-                self.edges.push(Edge {
-                    to: i + l,
-                    cost: word_cost(h.freq) + INITIALS_PENALTY,
-                    val: h.val,
-                    val_id: h.val_id,
-                    uni: ngram::uni_log10(h.val_id),
-                });
-            }
-        }
-
-        // 尾部音节没输完：用词条补全，代价随缺字数量增加
-        if rem > 0 {
-            let sub = &self.input[i..];
-            dict::prefix_into(sub, 3, HITS, self.variant, &mut self.hits);
-            for h in &self.hits {
-                let extra = (h.key_len - rem) as f32;
-                self.edges.push(Edge {
-                    to: len,
-                    cost: word_cost(h.freq) + PARTIAL_BASE + PARTIAL_SLOPE * (extra - 1.0),
-                    val: h.val,
-                    val_id: h.val_id,
-                    uni: ngram::uni_log10(h.val_id),
-                });
-            }
-        }
-
-        // 近似匹配：模糊音（sijian -> shijian）与拼写错（nihap -> nihao）。
-        //
-        // 只在两种情况下动：剩余串能完整切成合法音节（用户打完了，但可能打错），
-        // 或者坏尾确实不是任何音节的前缀（用户不是「还在打字」，是真打错了）。
-        // 所以正常输入——停在完整音节 `ni` 或半截音节 `zhon`——一行都不多跑。
-        // 命中的词带 FUZZY_PENALTY，精确匹配永远排在前面。
-        if rem >= 2 {
-            let sub = &self.input[i..];
-            let variant = self.variant;
-            let mut syl = std::mem::replace(&mut self.syl, [0usize; MAX_INPUT + 1]);
-            let sp = fuzzy::split(sub, &mut syl);
-            let mut hits = std::mem::take(&mut self.hits);
-            let mut fbuf = std::mem::take(&mut self.fbuf);
-            let mut fbuf2 = std::mem::take(&mut self.fbuf2);
-            let edges = &mut self.edges;
-            // 模糊音是「口音」，修复是「猜」，两者惩罚不同（见 fuzzy.rs 的常量）。
-            let pen = if sp.bad.is_none() { FUZZY_PENALTY } else { REPAIR_PENALTY };
-            // 修复后的串长度可能与输入不同（漏打/多打一个字母），但都消费掉
-            // 整个剩余输入，所以 to 恒为 len，不能按 v.len() 算。
-            let mut push = |v: &str| {
-                dict::exact_into(v, HITS, variant, &mut hits);
-                for h in &hits {
-                    edges.push(Edge {
-                        to: len,
-                        cost: word_cost(h.freq) + pen,
-                        val: h.val,
-                        val_id: h.val_id,
-                        uni: ngram::uni_log10(h.val_id),
-                    });
-                }
-            };
-            match sp.bad {
-                // 整串都是合法音节：每个音节试一次等长的声母/韵母替换
-                None => fuzzy::for_each_variant(sub, &syl, sp.n, &mut fbuf, &mut fbuf2, &mut push),
-                // 坏尾不像任何音节：整段当拼写错去修
-                Some(bad) if !fuzzy::is_syllable_prefix(&sub[bad..]) => {
-                    fuzzy::for_each_repair(sub, bad, &mut fbuf, &mut fbuf2, &mut push)
-                }
-                // 坏尾是音节前缀（像是还在打），但并回上一音节后就不像了：
-                // 说明是上一音节打错，而不是正在输入（nihap -> ni|ha|p -> nihao）
-                Some(_) if sp.n > 0 => {
-                    fuzzy::for_each_tail_repair(sub, &syl, sp.n, &mut fbuf, &mut fbuf2, &mut push)
-                }
-                _ => {}
-            }
-            self.syl = syl;
-            self.hits = hits;
-            self.fbuf = fbuf;
-            self.fbuf2 = fbuf2;
-        }
-
-        if self.edges.len() > EDGES {
-            self.edges.truncate(EDGES);
         }
     }
 }
@@ -832,5 +856,26 @@ mod tests {
         assert_eq!(e.cands[0], "變成", "切换后应立即按新形态重算");
         e.set_variant(Variant::Hans);
         assert_eq!(e.cands[0], "变成");
+    }
+
+    #[test]
+    fn engine_instance_is_lightweight_and_isolated() {
+        crate::dict::init();
+        let mut a = Engine::new();
+        let mut b = Engine::new();
+        assert_eq!(a.input.capacity(), 0);
+        assert_eq!(a.cands.capacity(), 0);
+        assert_eq!(a.cost.capacity(), 0);
+        assert!(std::mem::size_of::<Engine>() <= 128);
+
+        for ch in "nihao".chars() {
+            a.push_char(ch);
+        }
+        b.set_variant(Variant::Hant);
+        for ch in "toufa".chars() {
+            b.push_char(ch);
+        }
+        assert_eq!(a.cands[0], "你好");
+        assert_eq!(b.cands[0], "頭髮");
     }
 }

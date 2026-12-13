@@ -33,15 +33,15 @@ if [ "$owner" != "xime" ]; then
     exit 0
 fi
 
-# 2) 找 DBus 前端 PID（命令行含 --dbus）
+# 2) 找 DBus 前端 PID（命令行含 --dbus；单进程 --both 也算）
 xime_pid=
 for p in $(pgrep -x xime 2>/dev/null || true); do
-    if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q -- '--dbus'; then
+    if tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -qE -- '--(dbus|both)'; then
         xime_pid=$p
         break
     fi
 done
-[ -n "$xime_pid" ] || { log "未找到 xime --dbus 进程"; exit 0; }
+[ -n "$xime_pid" ] || { log "未找到 xime --dbus/--both 进程"; exit 0; }
 
 # 3) 找正在运行的 shell
 qs_pid=$(pgrep -x quickshell 2>/dev/null | head -1)

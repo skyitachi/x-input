@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::en;
 use crate::engine::Engine;
@@ -21,49 +22,75 @@ use crate::zh::Variant;
 
 /// 状态栏（omarchy 的 indicator）认这两个名字：keyboard-us = 英文直通，
 /// pinyin = 中文组字。
-pub(crate) const IM_EN: &str = "keyboard-us";
-pub(crate) const IM_ZH: &str = "pinyin";
+pub const IM_EN: &str = "keyboard-us";
+pub const IM_ZH: &str = "pinyin";
 
 /// 修饰键位（与 fcitx5-qt 的 flags.h、X11 modifier mask 一致）
-pub(crate) const ST_SHIFT: u32 = 1 << 0;
-pub(crate) const ST_CAPSLOCK: u32 = 1 << 1;
-pub(crate) const ST_CTRL: u32 = 1 << 2;
+pub const ST_SHIFT: u32 = 1 << 0;
+pub const ST_CAPSLOCK: u32 = 1 << 1;
+pub const ST_CTRL: u32 = 1 << 2;
 #[allow(dead_code)]
-pub(crate) const ST_ALT: u32 = 1 << 3;
+pub const ST_ALT: u32 = 1 << 3;
 
-/// X11 keysym
-pub(crate) const KS_SPACE: u32 = 0x20;
-pub(crate) const KS_BACKSPACE: u32 = 0xFF08;
-pub(crate) const KS_RETURN: u32 = 0xFF0D;
-pub(crate) const KS_ESCAPE: u32 = 0xFF1B;
-pub(crate) const KS_SHIFT_L: u32 = 0xFFE1;
-pub(crate) const KS_SHIFT_R: u32 = 0xFFE2;
-/// 翻页键：`-` / `=` 与 PageUp / PageDown（fcitx5 拼音的默认绑定）
-pub(crate) const KS_MINUS: u32 = 0x2D;
-pub(crate) const KS_EQUAL: u32 = 0x3D;
-pub(crate) const KS_PAGE_UP: u32 = 0xFF55;
-pub(crate) const KS_PAGE_DOWN: u32 = 0xFF56;
+/// X11 keysym（与 keymap 复用同一套常量，避免重复定义）
+pub const KS_SPACE: u32 = 0x20;
+pub use crate::keymap::{
+    KS_BACKSPACE, KS_DOWN, KS_EQUAL, KS_ESCAPE, KS_MINUS, KS_PAGE_DOWN, KS_PAGE_UP, KS_RETURN,
+    KS_SHIFT_L, KS_SHIFT_R, KS_UP,
+};
+
+/// 候选按页切片的 `[start, end)`。`page` 越界时收在 `total`（空切片）。
+pub fn page_range(total: usize, page: usize, page_size: usize) -> (usize, usize) {
+    let start = (page * page_size).min(total);
+    let end = (start + page_size).min(total);
+    (start, end)
+}
+
+/// keysym → 中文标点。三个前端共用同一张表，避免一个全角一个半角。
+pub fn punct_of(sym: u32) -> Option<&'static str> {
+    Some(match sym {
+        0x2c => "，",
+        0x2e => "。",
+        0x3f => "？",
+        0x21 => "！",
+        0x3a => "：",
+        0x3b => "；",
+        0x28 => "（",
+        0x29 => "）",
+        0x5b => "【",
+        0x5d => "】",
+        0x3c => "《",
+        0x3e => "》",
+        0x2f => "、",
+        0x22 => "“”",
+        0x27 => "’",
+        _ => return None,
+    })
+}
 
 /// fcitx5 客户端自绘候选窗的 `layout` 提示：2 = 水平排列（Phase 0.5 实测微信能正确渲染）。
 ///
 /// **不要拿它当 IBus 的 orientation 用**：fcitx 与 IBus 的枚举值不一样，
 /// 混用会让 IBus 面板收到「交给系统决定」，gnome-shell 默认就是竖直一列。
-pub(crate) const FCITX_LAYOUT_HORIZONTAL: i32 = 2;
+pub const FCITX_LAYOUT_HORIZONTAL: i32 = 2;
 
 /// IBus `IBusOrientation`：0 = 水平、1 = 竖直、2 = 交给系统默认。
 ///
 /// gnome-shell 的 `ibusCandidatePopup.js` 会读这个字段（`setOrientation`），
 /// 传 0 它才把候选排成一行；传 2 它走自己的默认布局，也就是竖直列表。
-pub(crate) const IBUS_ORIENTATION_HORIZONTAL: i32 = 0;
+pub const IBUS_ORIENTATION_HORIZONTAL: i32 = 0;
+
+/// 候选窗排版：2 = 水平排列（Phase 0.5 实测微信能正确渲染）
+pub const LAYOUT_HORIZONTAL: i32 = 2;
 
 /// 每页候选数：必须正好 9，数字键 1-9 才与之一一对应
-pub(crate) const PAGE_SIZE: usize = 9;
+pub const PAGE_SIZE: usize = 9;
 
 /// 中英切换提示停留时间（毫秒）。
 ///
 /// 900 是「看得清、又不碍事」的折中：短于 500 容易错过（尤其是快捷键切换时
 /// 视线在别处），长过 1.2 s 就开始挡字。fcitx5 的默认提示也在这个量级。
-pub(crate) const MODE_OSD_MS: u64 = 900;
+pub const MODE_OSD_MS: u64 = 900;
 
 // ---------------------------------------------------------------------------
 // 全局状态
@@ -71,45 +98,52 @@ pub(crate) const MODE_OSD_MS: u64 = 900;
 
 /// 自绘候选窗的后端。DBus 前端在 Wayland 会话下用 layer-shell overlay，
 /// X11 会话下用 override-redirect 窗口——两者接口一致，由启动时探测决定用哪个。
-pub(crate) trait PopupSink: Send + Sync {
+pub trait PopupSink: Send + Sync {
     fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: crate::popup::Mode);
     fn hide(&self);
     /// 后端标识，写进日志与 `--status`，排查「候选窗到底由谁画」
     fn backend(&self) -> &'static str;
 }
 
-pub(crate) struct Global {
-    pub(crate) inner: Mutex<GlobalInner>,
+pub struct Global {
+    pub inner: Mutex<GlobalInner>,
 }
 
-pub(crate) struct GlobalInner {
-    pub(crate) chinese: bool,
+pub struct GlobalInner {
+    pub chinese: bool,
     /// 英文态是否启用「前缀补全 + 候选窗」。
     /// 默认关闭：fcitx5 的 keyboard-us 不出候选窗，xime 也照此处理（纯透传）。
-    pub(crate) en_completion: bool,
-    pub(crate) variant: Variant,
-    pub(crate) verbose: bool,
+    pub en_completion: bool,
+    pub variant: Variant,
+    pub verbose: bool,
     /// 日志前缀，让三个前端的日志能一眼区分
-    pub(crate) tag: &'static str,
-    pub(crate) next_id: u32,
+    pub tag: &'static str,
+    pub next_id: u32,
     /// DBus 客户端唯一名 → 它创建的 input context 路径列表。
     /// 客户端断开（唯一名被总线回收）时据此销毁它的全部 IC，避免 busctl tree 残留。
-    pub(crate) contexts: HashMap<String, Vec<String>>,
+    pub contexts: HashMap<String, Vec<String>>,
     /// 自绘候选窗。仅 DBus 前端会装；Wayland 前端用 input_popup_surface，
     /// ibus 前端由面板负责。`None` 表示回退到客户端自绘（`UpdateClientSideUI`）。
-    pub(crate) popup: Option<Arc<dyn PopupSink>>,
+    pub popup: Option<Arc<dyn PopupSink>>,
     /// 当前「拥有」候选窗的 input context id。
     ///
     /// 候选窗是**进程级唯一**的：同一时刻只能显示一个。所以必须记住是谁让它出来的，
     /// 否则任何一个上下文失焦都会把它收掉。实测踩过：Quickshell 的输入框在打字时，
     /// 终端那边恰好发来 FocusOut，候选窗当场消失，看起来像「偶发闪没」。
-    pub(crate) popup_owner: Option<u32>,
+    pub popup_owner: Option<u32>,
     /// 切换提示的代号。每次 `flash_mode` 自增，超时那条线程只在代号没变、
     /// 且候选窗没有新归属时才收窗——否则会把随后弹出的候选条一起收掉。
-    pub(crate) osd_gen: u64,
+    pub osd_gen: u64,
     /// 最近一次看到的光标矩形。切换提示的位置来源：按下 Shift 的那个上下文
     /// 不一定报过光标（例如状态栏点切换），此时退回「全局最近一次」。
-    pub(crate) last_rect: Option<(i32, i32, i32, i32)>,
+    pub last_rect: Option<(i32, i32, i32, i32)>,
+    /// 最近聚焦的输入上下文是否带 per-app 覆盖（`None`=跟随全局）。
+    /// 状态栏 / 候选窗模式显示读它，保证「焦点在哪个应用就显示哪个模式」。
+    pub active_override: Option<bool>,
+    /// 上次读 `xime-im-state` 时看到的指纹。
+    pub im_state_stamp: u64,
+    /// 上次检查 `xime-im-state` 的时间（500ms 热路径节流）。
+    pub im_state_checked: Option<Instant>,
 }
 
 /// 英文态的前缀补全是否开启（`XIME_EN_COMPLETION=1` 时恢复旧行为）。
@@ -125,11 +159,24 @@ fn en_completion_enabled() -> bool {
 }
 
 impl Global {
-    pub(crate) fn new(variant: Variant, verbose: bool, tag: &'static str) -> Arc<Global> {
+    pub fn new(variant: Variant, verbose: bool, tag: &'static str) -> Arc<Global> {
+        // 多前端共享中英状态（见 im_state 模块）：文件里有就以文件为准
+        Self::with_initial(crate::im_state::read().unwrap_or(true), variant, verbose, tag)
+    }
+
+    /// 不读 `im_state` 的构造入口：`--en` 启动与单测用。
+    ///
+    /// 单测若走 `new()` 会读到宿主真实的 `$XDG_RUNTIME_DIR/xime-im-state`，
+    /// 「本机切过英文」会让测试莫名失败，因此需要这个隔离入口。
+    pub fn with_initial(
+        chinese: bool,
+        variant: Variant,
+        verbose: bool,
+        tag: &'static str,
+    ) -> Arc<Global> {
         Arc::new(Global {
             inner: Mutex::new(GlobalInner {
-                // 多前端共享中英状态（见 im_state 模块）：文件里有就以文件为准
-                chinese: crate::im_state::read().unwrap_or(true),
+                chinese,
                 en_completion: en_completion_enabled(),
                 variant,
                 verbose,
@@ -140,29 +187,32 @@ impl Global {
                 popup_owner: None,
                 osd_gen: 0,
                 last_rect: None,
+                active_override: None,
+                im_state_stamp: crate::im_state::stamp(),
+                im_state_checked: None,
             }),
         })
     }
 
     /// 装上自绘候选窗（DBus 前端启动时调用一次）
-    pub(crate) fn set_popup(&self, popup: Option<Arc<dyn PopupSink>>) {
+    pub fn set_popup(&self, popup: Option<Arc<dyn PopupSink>>) {
         if let Ok(mut g) = self.inner.lock() {
             g.popup = popup;
         }
     }
 
     /// 取弹窗句柄；`None` 表示这个前端不自己画
-    pub(crate) fn popup(&self) -> Option<Arc<dyn PopupSink>> {
+    pub fn popup(&self) -> Option<Arc<dyn PopupSink>> {
         self.inner.lock().ok().and_then(|g| g.popup.clone())
     }
 
     /// 当前候选窗归谁（`None` = 没显示）
-    pub(crate) fn popup_owner(&self) -> Option<u32> {
+    pub fn popup_owner(&self) -> Option<u32> {
         self.inner.lock().ok().and_then(|g| g.popup_owner)
     }
 
     /// 声明「这次候选窗是我让它出来的」。后续只有这个上下文能收窗。
-    pub(crate) fn popup_claim(&self, ic: u32) {
+    pub fn popup_claim(&self, ic: u32) {
         if let Ok(mut g) = self.inner.lock() {
             g.popup_owner = Some(ic);
             // 候选窗接管了屏幕：作废还在路上的提示收回，
@@ -172,7 +222,7 @@ impl Global {
     }
 
     /// 记住最近一次光标矩形（DBus 前端在 `SetCursorRect` 时调用）。
-    pub(crate) fn remember_rect(&self, rect: Option<(i32, i32, i32, i32)>) {
+    pub fn remember_rect(&self, rect: Option<(i32, i32, i32, i32)>) {
         if let Ok(mut g) = self.inner.lock() {
             g.last_rect = rect;
         }
@@ -183,7 +233,7 @@ impl Global {
     /// 不登记 `popup_owner`：它不属于任何输入上下文，任何 IC 失焦都不该收它
     /// （那正是「候选窗偶发闪没」的老毛病）。取而代之的是用 `osd_gen` 自我作废，
     /// 一旦候选窗真的接管（`popup_claim`），提示的收回就自动让位。
-    pub(crate) fn flash_mode(self: &Arc<Self>, rect: Option<(i32, i32, i32, i32)>) {
+    pub fn flash_mode(self: &Arc<Self>, rect: Option<(i32, i32, i32, i32)>) {
         self.flash_mode_for(rect, MODE_OSD_MS);
     }
 
@@ -199,7 +249,7 @@ impl Global {
             let Some(rect) = rect.or(g.last_rect) else { return };
             let Some(sink) = g.popup.clone() else { return };
             g.osd_gen += 1;
-            let label = if g.chinese { "中" } else { "EN" };
+            let label = if g.active_override.unwrap_or(g.chinese) { "中" } else { "EN" };
             (sink, label.to_string(), g.osd_gen, rect)
         };
 
@@ -230,7 +280,7 @@ impl Global {
     /// 这是「候选窗偶发闪没」的修法：多个输入上下文同时存在时，任一失焦都收窗
     /// 会把别人正在显示的候选条一起抹掉。锁在收窗之前释放，避免与 `popup()`
     /// 里的加锁互相等待。
-    pub(crate) fn popup_hide_if_owner(&self, ic: u32) {
+    pub fn popup_hide_if_owner(&self, ic: u32) {
         let sink = {
             let mut g = match self.inner.lock() {
                 Ok(g) => g,
@@ -248,11 +298,11 @@ impl Global {
     }
 
     /// 丢弃某个上下文的候选窗归属（DestroyIC 时用），顺带收窗
-    pub(crate) fn popup_forget(&self, ic: u32) {
+    pub fn popup_forget(&self, ic: u32) {
         self.popup_hide_if_owner(ic);
     }
 
-    pub(crate) fn log(&self, msg: &str) {
+    pub fn log(&self, msg: &str) {
         let (on, tag) = match self.inner.lock() {
             Ok(g) => (g.verbose, g.tag),
             Err(_) => (false, "xime"),
@@ -262,20 +312,36 @@ impl Global {
         }
     }
 
-    pub(crate) fn chinese(&self) -> bool {
+    pub fn chinese(&self) -> bool {
         self.inner.lock().map(|g| g.chinese).unwrap_or(true)
     }
 
-    pub(crate) fn en_completion(&self) -> bool {
+    /// 当前「对外显示」的中英状态：焦点上下文若有 per-app 覆盖就用它，否则用全局。
+    /// 状态栏、切换提示都读这个，而不是裸的 `chinese()`。
+    pub fn active_chinese(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.active_override.unwrap_or(g.chinese))
+            .unwrap_or(true)
+    }
+
+    /// 记录最近聚焦上下文是否带 per-app 覆盖。`focus_in` / 建上下文时调用。
+    pub fn set_active_override(&self, v: Option<bool>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.active_override = v;
+        }
+    }
+
+    pub fn en_completion(&self) -> bool {
         self.inner.lock().map(|g| g.en_completion).unwrap_or(false)
     }
 
-    pub(crate) fn variant(&self) -> Variant {
+    pub fn variant(&self) -> Variant {
         self.inner.lock().map(|g| g.variant).unwrap_or(Variant::Hans)
     }
 
     /// 简繁切换（Ctrl+Shift+F），返回切换后的形态，调用方据此就地重算
-    pub(crate) fn toggle_variant(&self) -> Variant {
+    pub fn toggle_variant(&self) -> Variant {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return Variant::Hans,
@@ -290,50 +356,64 @@ impl Global {
     }
 
     /// 按输入法名设置中英状态，供状态栏 / 外部工具调用
-    pub(crate) fn set_im(&self, name: &str) -> bool {
+    pub fn set_im(&self, name: &str) -> bool {
         let zh = match name {
             IM_ZH => true,
             IM_EN => false,
             _ => return false,
         };
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
+        let (verbose, tag) = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            g.chinese = zh;
+            // 显式设全局态时清掉活跃覆盖，否则状态栏/外部工具点了会「看起来没反应」
+            // （显示仍走 per-app 覆盖值）。下次 focus_in 会重新登记覆盖。
+            g.active_override = None;
+            (g.verbose, g.tag)
         };
-        g.chinese = zh;
+        // 锁内只做纯内存计算：写文件放在锁外，避免阻塞另一前端按键。
         crate::im_state::write(zh);
-        if g.verbose {
-            let tag = g.tag;
+        // 自己刚写完，刷新指纹，避免下一次 sync_shared_changed 误判为外部变更。
+        if let Ok(mut g) = self.inner.lock() {
+            g.im_state_stamp = crate::im_state::stamp();
+        }
+        if verbose {
             eprintln!("{tag}: 切到 {name}（{}）", if zh { "中文" } else { "英文" });
         }
         true
     }
 
-    pub(crate) fn im_name(&self) -> &'static str {
-        if self.chinese() {
+    pub fn im_name(&self) -> &'static str {
+        if self.active_chinese() {
             IM_ZH
         } else {
             IM_EN
         }
     }
 
-    pub(crate) fn toggle(&self) -> bool {
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return true,
+    pub fn toggle(&self) -> bool {
+        let (now, verbose, tag) = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return true,
+            };
+            g.chinese = !g.chinese;
+            (g.chinese, g.verbose, g.tag)
         };
-        g.chinese = !g.chinese;
-        let now = g.chinese;
-        // 同步给其它前端，避免各自漂移
+        // 同步给其它前端，避免各自漂移。写文件放在锁外。
         crate::im_state::write(now);
-        if g.verbose {
-            let tag = g.tag;
+        if let Ok(mut g) = self.inner.lock() {
+            g.im_state_stamp = crate::im_state::stamp();
+        }
+        if verbose {
             eprintln!("{tag}: 切换为{}", if now { "中文" } else { "英文" });
         }
         now
     }
 
-    pub(crate) fn alloc_id(&self) -> u32 {
+    pub fn alloc_id(&self) -> u32 {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return 1,
@@ -346,33 +426,69 @@ impl Global {
     ///
     /// 几个进程分别服务不同应用：在终端（Wayland）里按 Shift 切英文，Qt / GNOME
     /// 这边必须跟着变，否则用户会遇到「同一个键在两边表现不同」且毫无提示。
-    pub(crate) fn sync_shared(&self) {
-        let Some(zh) = crate::im_state::read() else {
-            return;
-        };
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if g.chinese == zh {
-            return;
+    pub fn sync_shared(&self) {
+        let _ = self.sync_shared_changed();
+    }
+
+    /// 与 `sync_shared` 相同，但把「是否真的发生了变化」返回给调用方。
+    ///
+    /// `--both` 同进程下 Wayland 前端需要这个返回值来决定是否清空组字状态。
+    pub fn sync_shared_changed(&self) -> Option<bool> {
+        // 500ms 节流：按键热路径不再每次都 open+read，最多两秒一次也不影响手感。
+        {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
+            let now = Instant::now();
+            if let Some(last) = g.im_state_checked {
+                if now.duration_since(last).as_millis() < 500 {
+                    return None;
+                }
+            }
+            g.im_state_checked = Some(now);
         }
-        g.chinese = zh;
-        if g.verbose {
-            let tag = g.tag;
+
+        // stat 在锁外；指纹没变就不读文件。
+        let stamp = crate::im_state::stamp();
+        {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
+            if g.im_state_stamp == stamp {
+                return None;
+            }
+            g.im_state_stamp = stamp;
+        }
+
+        let zh = crate::im_state::read()?;
+        let (verbose, tag) = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
+            if g.chinese == zh {
+                return None;
+            }
+            g.chinese = zh;
+            (g.verbose, g.tag)
+        };
+        if verbose {
             eprintln!("{tag}: 同步为{}（另一前端切换）", if zh { "中文" } else { "英文" });
         }
+        Some(zh)
     }
 
     /// 记录某个客户端（owner 唯一名）名下新注册的 input context 路径。
-    pub(crate) fn register_context(&self, owner: String, path: String) {
+    pub fn register_context(&self, owner: String, path: String) {
         if let Ok(mut g) = self.inner.lock() {
             g.contexts.entry(owner).or_default().push(path);
         }
     }
 
     /// 取走某个客户端名下的全部 IC 路径（并清空该条目），用于断开时回收。
-    pub(crate) fn take_contexts(&self, owner: &str) -> Vec<String> {
+    pub fn take_contexts(&self, owner: &str) -> Vec<String> {
         self.inner
             .lock()
             .map(|mut g| g.contexts.remove(owner).unwrap_or_default())
@@ -383,7 +499,7 @@ impl Global {
     ///
     /// 客户端自己发 DestroyIC 时用：路径要立刻从清单里移除，否则它断开连接时
     /// 还会对这个已不存在的对象再 remove 一次，日志里出现一串无害但误导的报错。
-    pub(crate) fn forget_context(&self, path: &str) {
+    pub fn forget_context(&self, path: &str) {
         if let Ok(mut g) = self.inner.lock() {
             for v in g.contexts.values_mut() {
                 v.retain(|p| p != path);
@@ -398,24 +514,24 @@ impl Global {
 // ---------------------------------------------------------------------------
 
 /// 一次按键处理后需要对外做的事，全部在锁外执行（信号发送是 async）
-pub(crate) struct Outcome {
-    pub(crate) consumed: bool,
-    pub(crate) commit: Option<String>,
+pub struct Outcome {
+    pub consumed: bool,
+    pub commit: Option<String>,
     /// Some 表示要推送一次 UI（组字串 / 候选）
-    pub(crate) ui: Option<Snapshot>,
+    pub ui: Option<Snapshot>,
 }
 
-pub(crate) struct Snapshot {
-    pub(crate) preedit: String,
+pub struct Snapshot {
+    pub preedit: String,
     /// 当前页的候选（最多 PAGE_SIZE 条）
-    pub(crate) cands: Vec<String>,
-    pub(crate) sel: usize,
-    pub(crate) has_prev: bool,
-    pub(crate) has_next: bool,
+    pub cands: Vec<String>,
+    pub sel: usize,
+    pub has_prev: bool,
+    pub has_next: bool,
 }
 
 impl Snapshot {
-    pub(crate) fn empty() -> Snapshot {
+    pub fn empty() -> Snapshot {
         Snapshot {
             preedit: String::new(),
             cands: Vec::new(),
@@ -427,7 +543,7 @@ impl Snapshot {
 }
 
 impl Outcome {
-    pub(crate) fn ignore() -> Outcome {
+    pub fn ignore() -> Outcome {
         Outcome {
             consumed: false,
             commit: None,
@@ -440,29 +556,51 @@ impl Outcome {
 // 会话内部状态
 // ---------------------------------------------------------------------------
 
-pub(crate) struct CtxInner {
+pub struct CtxInner {
     /// 中文：拼音解码
-    pub(crate) engine: Engine,
+    pub engine: Engine,
     /// 英文：前缀补全（中文模式下始终为空，切换时两边一起清）
-    pub(crate) en: en::EnEngine,
+    pub en: en::EnEngine,
     /// 候选页码。中文候选最多 128 条，一屏只放 9 条，需翻页
-    pub(crate) page: usize,
-    pub(crate) focused: bool,
+    pub page: usize,
+    pub focused: bool,
     /// 当前焦点是密码框：全键透传
-    pub(crate) sensitive: bool,
+    pub sensitive: bool,
     /// Shift 按下但未松开：松开时决定是切换中英还是输入大写
-    pub(crate) shift_pending: bool,
+    pub shift_pending: bool,
     /// 上一次「按下」是否被消费。松开事件跟着它走，避免「按下吞了、松开没吞」
     /// 导致客户端把字符又插进缓冲区。
-    pub(crate) last_consumed: bool,
+    pub last_consumed: bool,
     /// 客户端最近一次 `SetCursorRect` 给的光标矩形（根窗口坐标）。
     /// X11 自绘候选窗靠它定位；`None` 表示客户端还没报过，此时只能回退客户端自绘。
-    pub(crate) cursor: Option<(i32, i32, i32, i32)>,
+    pub cursor: Option<(i32, i32, i32, i32)>,
+    /// 本上下文的中英状态覆盖。`None` = 跟随全局（Wayland / IBus 前端都是如此）。
+    /// `Some(_)` = 该应用有自己的默认输入法（fcitx DBus 前端按 program 解析出来）。
+    pub chinese_override: Option<bool>,
+    /// 本上下文对应的应用名（fcitx 的 program 字段），用于切换时记住状态。
+    pub program: Option<String>,
 }
 
 impl CtxInner {
+    pub fn new(variant: Variant) -> CtxInner {
+        let mut engine = Engine::new();
+        engine.set_variant(variant);
+        CtxInner {
+            engine,
+            en: en::EnEngine::new(),
+            page: 0,
+            focused: false,
+            sensitive: false,
+            shift_pending: false,
+            last_consumed: false,
+            cursor: None,
+            chinese_override: None,
+            program: None,
+        }
+    }
+
     /// 两个引擎互斥，切换中英 / 放弃组字时一起清，避免残留串串味
-    pub(crate) fn reset_all(&mut self) {
+    pub fn reset_all(&mut self) {
         self.engine.reset();
         self.en.reset();
         self.page = 0;
@@ -473,16 +611,44 @@ impl CtxInner {
 // 按键处理
 // ---------------------------------------------------------------------------
 
-/// 中文模式的按键处理：组字、候选、翻页
-pub(crate) fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
+/// 中文模式的按键处理：组字、候选、翻页（DBus / IBus 使用默认每页 9 条、回车上屏首选）
+pub fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
+    key_zh_with(st, keyval, PAGE_SIZE, false)
+}
+
+/// 中文模式的可参数化按键处理，供三前端共用：
+/// - `page_size`：每页候选数（DBus/IBus 固定 9；Wayland 按候选窗形态 6 或 9）
+/// - `enter_raw`：回车是否上屏原始拼音（Wayland 沿用回车提交原拼音的习惯；DBus/IBus 回车提交首选）
+pub fn key_zh_with(
+    st: &mut CtxInner,
+    keyval: u32,
+    page_size: usize,
+    enter_raw: bool,
+) -> Outcome {
     let composing = st.engine.active();
 
     if composing {
         match keyval {
-            // 空格 / 回车：提交当前页首候选
-            KS_SPACE | KS_RETURN => {
-                let text = pick(st.page * PAGE_SIZE, &st.engine.cands)
+            // 空格：提交当前页首候选
+            KS_SPACE => {
+                let text = pick(st.page * page_size, &st.engine.cands)
                     .unwrap_or_else(|| st.engine.input.clone());
+                st.engine.reset();
+                st.page = 0;
+                return Outcome {
+                    consumed: true,
+                    commit: Some(text),
+                    ui: Some(Snapshot::empty()),
+                };
+            }
+            // 回车：按前端约定提交原始拼音或当前页首候选
+            KS_RETURN => {
+                let text = if enter_raw {
+                    st.engine.input.clone()
+                } else {
+                    pick(st.page * page_size, &st.engine.cands)
+                        .unwrap_or_else(|| st.engine.input.clone())
+                };
                 st.engine.reset();
                 st.page = 0;
                 return Outcome {
@@ -507,39 +673,42 @@ pub(crate) fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
                 return Outcome {
                     consumed: true,
                     commit: None,
-                    ui: Some(snapshot(st)),
+                    ui: Some(snapshot_with(st, page_size)),
                 };
             }
             // 翻页：到边界就吞键不动作（与 fcitx5 一致，不会把 - 漏给应用）
-            KS_MINUS | KS_PAGE_UP => {
+            KS_MINUS | KS_PAGE_UP | KS_UP => {
                 st.page = st.page.saturating_sub(1);
                 return Outcome {
                     consumed: true,
                     commit: None,
-                    ui: Some(snapshot(st)),
+                    ui: Some(snapshot_with(st, page_size)),
                 };
             }
-            KS_EQUAL | KS_PAGE_DOWN => {
-                if (st.page + 1) * PAGE_SIZE < st.engine.cands.len() {
+            KS_EQUAL | KS_PAGE_DOWN | KS_DOWN => {
+                if (st.page + 1) * page_size < st.engine.cands.len() {
                     st.page += 1;
                 }
                 return Outcome {
                     consumed: true,
                     commit: None,
-                    ui: Some(snapshot(st)),
+                    ui: Some(snapshot_with(st, page_size)),
                 };
             }
             // 数字 1-9 选词：序号按当前页算，不是全局序号
             0x31..=0x39 => {
-                let idx = st.page * PAGE_SIZE + (keyval - 0x31) as usize;
-                if let Some(w) = pick(idx, &st.engine.cands) {
-                    st.engine.reset();
-                    st.page = 0;
-                    return Outcome {
-                        consumed: true,
-                        commit: Some(w),
-                        ui: Some(Snapshot::empty()),
-                    };
+                let in_page = (keyval - 0x31) as usize;
+                let idx = st.page * page_size + in_page;
+                if in_page < page_size {
+                    if let Some(w) = pick(idx, &st.engine.cands) {
+                        st.engine.reset();
+                        st.page = 0;
+                        return Outcome {
+                            consumed: true,
+                            commit: Some(w),
+                            ui: Some(Snapshot::empty()),
+                        };
+                    }
                 }
                 // 超出候选范围：不吞键
                 return Outcome::ignore();
@@ -555,16 +724,16 @@ pub(crate) fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
         return Outcome {
             consumed: true,
             commit: None,
-            ui: Some(snapshot(st)),
+            ui: Some(snapshot_with(st, page_size)),
         };
     }
 
-    // 中文标点：与 Wayland 前端共用同一张映射表，组字中先把候选上屏。
+    // 中文标点：三个前端共用同一张映射表，组字中先把候选上屏。
     // 注意 `-` / `=` / PageUp / PageDown 在上面已作为翻页键处理掉了，
     // 这里不会被误判成标点。
-    if let Some(p) = crate::punct_of(keyval) {
+    if let Some(p) = punct_of(keyval) {
         let cand = if composing {
-            pick(st.page * PAGE_SIZE, &st.engine.cands)
+            pick(st.page * page_size, &st.engine.cands)
                 .unwrap_or_else(|| st.engine.input.clone())
         } else {
             String::new()
@@ -583,7 +752,11 @@ pub(crate) fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
 }
 
 /// 英文模式的按键处理：前缀补全 + 候选窗，与中文共用同一套 UI 流程
-pub(crate) fn key_en(st: &mut CtxInner, keyval: u32, state: u32) -> Outcome {
+pub fn key_en(st: &mut CtxInner, keyval: u32, state: u32) -> Outcome {
+    key_en_with(st, keyval, state, PAGE_SIZE)
+}
+
+pub fn key_en_with(st: &mut CtxInner, keyval: u32, state: u32, cap: usize) -> Outcome {
     if st.en.active() {
         match keyval {
             // 空格确认补全，但空格本身不吞——「hel␣」应得到「hello␣」
@@ -618,23 +791,25 @@ pub(crate) fn key_en(st: &mut CtxInner, keyval: u32, state: u32) -> Outcome {
                 };
             }
             KS_BACKSPACE => {
-                st.en.backspace(PAGE_SIZE);
+                st.en.backspace(cap);
                 return Outcome {
                     consumed: true,
                     commit: None,
-                    ui: Some(snapshot(st)),
+                    ui: Some(snapshot_with(st, cap)),
                 };
             }
             0x31..=0x39 => {
                 let idx = (keyval - 0x31) as usize;
-                if let Some(w) = pick(idx, &st.en.cands) {
-                    st.en.reset();
-                    st.page = 0;
-                    return Outcome {
-                        consumed: true,
-                        commit: Some(w),
-                        ui: Some(Snapshot::empty()),
-                    };
+                if idx < cap {
+                    if let Some(w) = pick(idx, &st.en.cands) {
+                        st.en.reset();
+                        st.page = 0;
+                        return Outcome {
+                            consumed: true,
+                            commit: Some(w),
+                            ui: Some(Snapshot::empty()),
+                        };
+                    }
                 }
                 return Outcome::ignore();
             }
@@ -644,19 +819,42 @@ pub(crate) fn key_en(st: &mut CtxInner, keyval: u32, state: u32) -> Outcome {
 
     if let Some(c) = char::from_u32(keyval).filter(|c| c.is_ascii_alphabetic()) {
         st.en.set_caps((state & ST_CAPSLOCK) != 0);
-        st.en.push_char(c, PAGE_SIZE);
+        st.en.push_char(c, cap);
         st.page = 0;
         return Outcome {
             consumed: true,
             commit: None,
-            ui: Some(snapshot(st)),
+            ui: Some(snapshot_with(st, cap)),
         };
     }
 
     Outcome::ignore()
 }
 
-pub(crate) fn pick(idx: usize, cands: &[String]) -> Option<String> {
+/// 提交当前组字的首选候选（中英切换、自检等场景）；经 `pick` 记录上屏历史。
+pub fn commit_current(st: &mut CtxInner, chinese: bool, page_size: usize) -> Option<String> {
+    let text = if !chinese {
+        if let Some(s) = st.en.cands.first().cloned() {
+            Some(s)
+        } else if st.en.active() {
+            Some(st.en.raw())
+        } else {
+            None
+        }
+    } else if let Some(s) = pick(st.page * page_size, &st.engine.cands) {
+        Some(s)
+    } else if st.engine.active() {
+        Some(st.engine.input.clone())
+    } else {
+        None
+    };
+    if text.is_some() {
+        st.reset_all();
+    }
+    text
+}
+
+pub fn pick(idx: usize, cands: &[String]) -> Option<String> {
     let w = cands.get(idx)?.clone();
     // 所有上屏路径（空格/数字键/回车/DBus 选词）都收敛在这里，记一次历史。
     // 放在 pick 而不是各调用点：漏一个调用点就是「某些词永远学不到」，
@@ -666,11 +864,14 @@ pub(crate) fn pick(idx: usize, cands: &[String]) -> Option<String> {
 }
 
 /// 取一次 UI 快照。中文按页切片，英文本来就只够一页。
-pub(crate) fn snapshot(st: &CtxInner) -> Snapshot {
+pub fn snapshot(st: &CtxInner) -> Snapshot {
+    snapshot_with(st, PAGE_SIZE)
+}
+
+pub fn snapshot_with(st: &CtxInner, page_size: usize) -> Snapshot {
     if st.engine.active() {
         let total = st.engine.cands.len();
-        let start = (st.page * PAGE_SIZE).min(total);
-        let end = (start + PAGE_SIZE).min(total);
+        let (start, end) = page_range(total, st.page, page_size);
         return Snapshot {
             preedit: st.engine.input.clone(),
             cands: st.engine.cands[start..end].to_vec(),
@@ -691,7 +892,7 @@ pub(crate) fn snapshot(st: &CtxInner) -> Snapshot {
     Snapshot::empty()
 }
 
-pub(crate) fn ascii_letter(keyval: u32) -> Option<char> {
+pub fn ascii_letter(keyval: u32) -> Option<char> {
     let c = char::from_u32(keyval)?;
     if c.is_ascii_alphabetic() {
         Some(c)
@@ -710,8 +911,12 @@ pub(crate) fn ascii_letter(keyval: u32) -> Option<char> {
 /// 组字中先按标点的同一约定上屏首候选：大写字母夹在 preedit 中间时，
 /// 落点和顺序取决于客户端，不可控。
 fn commit_upper(st: &mut CtxInner, c: char) -> Outcome {
+    commit_upper_with(st, c, PAGE_SIZE)
+}
+
+pub fn commit_upper_with(st: &mut CtxInner, c: char, page_size: usize) -> Outcome {
     let head = if st.engine.active() {
-        pick(st.page * PAGE_SIZE, &st.engine.cands).unwrap_or_else(|| st.engine.input.clone())
+        pick(st.page * page_size, &st.engine.cands).unwrap_or_else(|| st.engine.input.clone())
     } else {
         String::new()
     };
@@ -729,7 +934,7 @@ fn commit_upper(st: &mut CtxInner, c: char) -> Outcome {
 /// 三个前端以前各写一份，IBus 那份漏了——GNOME 下（Mutter 不实现
 /// `zwp_input_method_v2`，只能走 IBus）按 Shift 永远停在中文，用户只能靠
 /// Ctrl+Space。判定收在这里，前端只剩「切换后把残串送出去」这一步。
-pub(crate) fn shift_click(st: &mut CtxInner, keyval: u32, release: bool) -> bool {
+pub fn shift_click(st: &mut CtxInner, keyval: u32, release: bool) -> bool {
     if !release || (keyval != KS_SHIFT_L && keyval != KS_SHIFT_R) {
         return false;
     }
@@ -742,11 +947,13 @@ pub(crate) fn shift_click(st: &mut CtxInner, keyval: u32, release: bool) -> bool
 ///
 /// 光标矩形是给 `flash_mode` 用的——它要拿 Global 的锁，调用方得在释放
 /// 上下文锁之后再弹提示，所以只能连同残串一起返回。
-pub(crate) type ToggleResult = (Option<String>, Option<(i32, i32, i32, i32)>);
+pub type ToggleResult = (Option<String>, Option<(i32, i32, i32, i32)>);
 
 /// 切换中英，并把切换前的残留组字串交出来——按 Shift 不该把已敲的拼音丢掉。
-pub(crate) fn toggle_keep_leftover(global: &Arc<Global>, st: &mut CtxInner) -> ToggleResult {
-    global.toggle();
+pub fn toggle_keep_leftover(global: &Arc<Global>, st: &mut CtxInner) -> ToggleResult {
+    // 走 toggle_mode 而非 global.toggle()：带 per-app 覆盖时只翻本地，
+    // 与 Ctrl+Space 的路径一致（远端新架构）。
+    toggle_mode(global, st);
     let leftover = if st.engine.active() {
         st.engine.input.clone()
     } else if st.en.active() {
@@ -767,9 +974,42 @@ pub(crate) fn toggle_keep_leftover(global: &Arc<Global>, st: &mut CtxInner) -> T
 // 一次按键的完整决策
 // ---------------------------------------------------------------------------
 
+/// 本上下文的有效中英状态：有 per-app 覆盖用它，否则跟随全局。
+pub fn eff_chinese(global: &Global, st: &CtxInner) -> bool {
+    st.chinese_override.unwrap_or_else(|| global.chinese())
+}
+
+/// 在当前上下文里切换中英。
+///
+/// - 带 per-app 覆盖（DBus 前端识别到 program 且配了规则）：只翻本地值并记忆到
+///   `app_mode`，全局状态不动——这样别的应用不受影响。
+/// - 无覆盖（Wayland / IBus，或没配规则的应用）：和以前一样翻全局，并同步给其它前端。
+///
+/// 返回切换后的状态；`flash_mode` 会读 `active_override` 显示正确标签。
+pub fn toggle_mode(global: &Arc<Global>, st: &mut CtxInner) -> bool {
+    if let Some(cur) = st.chinese_override {
+        let now = !cur;
+        st.chinese_override = Some(now);
+        if let Some(p) = &st.program {
+            crate::app_mode::set(p, now);
+        }
+        global.set_active_override(Some(now));
+        let prog = st.program.clone().unwrap_or_default();
+        global.log(&format!(
+            "{prog}: 切到{}（按应用记忆）",
+            if now { "中文" } else { "英文" }
+        ));
+        now
+    } else {
+        let now = global.toggle();
+        global.set_active_override(None);
+        now
+    }
+}
+
 /// 按键进来后的全部判断：松开跟随、密码框透传、Ctrl 组合、Shift 记账、
 /// 中英分派。三个前端共用同一份，保证「同一个键在哪儿都一个表现」。
-pub(crate) fn handle_key(
+pub fn handle_key(
     global: &Arc<Global>,
     st: &mut CtxInner,
     keyval: u32,
@@ -798,7 +1038,7 @@ pub(crate) fn handle_key(
     if ctrl && keyval == KS_SPACE {
         st.shift_pending = false;
         st.reset_all();
-        global.toggle();
+        toggle_mode(global, st);
         global.flash_mode(st.cursor);
         st.last_consumed = true;
         return Outcome {
@@ -838,9 +1078,12 @@ pub(crate) fn handle_key(
     }
     st.shift_pending = false;
 
+    // 本上下文的有效中英状态（per-app 覆盖优先，否则全局）
+    let chinese = eff_chinese(global, st);
+
     // 英文直通：与 fcitx5 的 keyboard-us 完全一致——不组字、不推 preedit、
     // 不出候选窗，按键原样交回客户端。前缀补全只在 XIME_EN_COMPLETION=1 时启用。
-    if !global.chinese() && !global.en_completion() {
+    if !chinese && !global.en_completion() {
         if st.en.active() {
             st.reset_all();
         }
@@ -848,7 +1091,7 @@ pub(crate) fn handle_key(
         return Outcome::ignore();
     }
 
-    let out = if global.chinese() {
+    let out = if chinese {
         // Shift + 字母：上屏大写字母，不进拼音缓冲。
         // 只认「Shift 真按着」——Caps Lock 造成的大写仍按拼音处理，
         // 否则开了大写锁定就没法打中文。
@@ -993,6 +1236,8 @@ mod tests {
             shift_pending: false,
             last_consumed: false,
             cursor: None,
+            chinese_override: None,
+            program: None,
         }
     }
 
@@ -1084,5 +1329,113 @@ mod tests {
         let out = handle_key(&g, &mut st, 'N' as u32, ST_CAPSLOCK, false);
         assert!(out.commit.is_none(), "Caps Lock 的大写不该直接上屏");
         assert!(st.engine.active(), "应当照常进拼音缓冲");
+    }
+
+    /// 有 per-app 覆盖（默认英文）的上下文：打字应走英文直通，不受全局中文影响。
+    #[test]
+    fn app_override_en_passes_through_even_if_global_zh() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+        let mut st = ctx();
+        st.chinese_override = Some(false); // 该应用默认英文
+        // en_completion 默认关，英文态应纯透传
+        let out = handle_key(&g, &mut st, 'a' as u32, 0, false);
+        assert!(!out.consumed, "英文态应把按键交回应用");
+        assert!(out.commit.is_none(), "英文直通不该提交任何字符");
+        assert!(!st.engine.active(), "不该进拼音缓冲");
+    }
+
+    /// 有 per-app 覆盖（默认中文）的上下文：打字应走拼音组字，不受全局英文影响。
+    #[test]
+    fn app_override_zh_composes_even_if_global_en() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_EN);
+        let mut st = ctx();
+        st.chinese_override = Some(true); // 该应用默认中文
+        let out = handle_key(&g, &mut st, 'n' as u32, 0, false);
+        // 单按 n 会进组字并消费
+        assert!(out.consumed || st.engine.active(), "中文态应开始组字");
+    }
+
+    /// 无覆盖时 `eff_chinese` 跟随全局。
+    #[test]
+    fn eff_chinese_falls_back_to_global() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_EN);
+        let st = ctx();
+        assert!(!eff_chinese(&g, &st), "无覆盖应跟随全局英文");
+    }
+
+    /// `toggle_mode` 对带覆盖的上下文只翻本地，不碰全局；对无覆盖的翻全局。
+    #[test]
+    fn toggle_mode_respects_override_boundary() {
+        let g = Global::new(Variant::Hans, false, "test");
+        g.set_im(IM_ZH);
+
+        // 有覆盖：默认中文 -> 翻成英文，全局仍是中文
+        let mut st = ctx();
+        st.chinese_override = Some(true);
+        st.program = Some("workbuddy".into());
+        let now = toggle_mode(&g, &mut st);
+        assert!(!now, "本地应从中文翻到英文");
+        assert_eq!(st.chinese_override, Some(false));
+        assert!(g.chinese(), "全局状态不该被 per-app 切换改动");
+
+        // 无覆盖：翻全局
+        let mut st2 = ctx();
+        let now2 = toggle_mode(&g, &mut st2);
+        assert!(!now2, "全局从中文翻到英文");
+        assert!(!g.chinese(), "全局状态应被翻转");
+    }
+
+    /// Wayland 路径共用的 `key_zh_with`：支持每页 6 条、回车上屏原拼音、翻页与页内序号选词。
+    #[test]
+    fn key_zh_with_respects_page_size_and_enter_raw() {
+        crate::dict::init();
+        let mut st = ctx();
+        for ch in "yi".chars() {
+            let out = key_zh_with(&mut st, ch as u32, 6, true);
+            assert!(out.consumed);
+        }
+        assert!(st.engine.cands.len() > 6, "单音节 yi 候选应超过 6 条");
+        let seventh = st.engine.cands[6].clone();
+
+        // 第 0 页下按 7（超过 page_size=6）：不消费
+        let out = key_zh_with(&mut st, b'7' as u32, 6, true);
+        assert!(!out.consumed);
+
+        // 翻到第 1 页再按 1：应选中全局第 7 条（下标 6）
+        let out = key_zh_with(&mut st, KS_EQUAL, 6, true);
+        assert!(out.consumed);
+        assert_eq!(st.page, 1);
+        let out = key_zh_with(&mut st, b'1' as u32, 6, true);
+        assert!(out.consumed);
+        assert_eq!(out.commit.as_deref(), Some(seventh.as_str()));
+
+        // enter_raw=true：回车提交原始拼音
+        for ch in "nihao".chars() {
+            key_zh_with(&mut st, ch as u32, 6, true);
+        }
+        let out = key_zh_with(&mut st, KS_RETURN, 6, true);
+        assert!(out.consumed);
+        assert_eq!(out.commit.as_deref(), Some("nihao"));
+    }
+
+    /// 英文补全 `key_en_with`：保留输入大小写，空格上屏但不吞空格键。
+    #[test]
+    fn key_en_with_preserves_case_and_forwards_space() {
+        let mut st = ctx();
+        for ch in ['H', 'e', 'l'] {
+            let out = key_en_with(&mut st, ch as u32, 0, 6);
+            assert!(out.consumed);
+        }
+        assert_eq!(st.en.preedit(), "Hel");
+        let out = key_en_with(&mut st, KS_SPACE, 0, 6);
+        assert!(!out.consumed, "英文空格确认补全后空格本身应透传");
+        assert!(
+            out.commit.as_deref().unwrap_or("").starts_with("Hel"),
+            "应保留首字母大写: {:?}",
+            out.commit
+        );
     }
 }

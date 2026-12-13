@@ -1,0 +1,15 @@
+[package]
+name = "xime-core"
+version = "0.1.0"
+edition = "2021"
+description = "xime 的核心引擎（不依赖 Wayland / D-Bus / Slint）"
+
+[features]
+default = []
+# 与主包同名：把 data/*.bin 内嵌进二进制，用于单文件便携构建。
+embed-data = []
+
+[dependencies]
+libc = "0.2"
+# 矢量 emoji 的光栅化；纯 Rust，不拖 GUI 运行时。
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }

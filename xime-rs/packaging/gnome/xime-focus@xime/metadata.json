@@ -1,0 +1,7 @@
+{
+    "uuid": "xime-focus@xime",
+    "name": "Xime Focus Bridge",
+    "description": "把当前焦点应用推给 xime 输入法，让「按应用分默认中英」在 GNOME 上生效",
+    "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+    "version": 1
+}

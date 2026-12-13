@@ -1,0 +1,8 @@
+[package]
+name = "xime-wl"
+version = "0.1.0"
+edition = "2021"
+description = "xime 的公共 Wayland wire / 协议 / SHM 封装"
+
+[dependencies]
+libc = "0.2"
