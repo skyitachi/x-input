@@ -836,7 +836,7 @@ impl Controller {
 fn install_popup(
     global: &Arc<Global>,
     backend: crate::config::PopupBackend,
-    style: crate::popup::Style,
+    config: Arc<crate::config::ConfigStore>,
 ) {
     use crate::config::PopupBackend;
     if matches!(backend, PopupBackend::Client) {
@@ -845,7 +845,7 @@ fn install_popup(
     }
 
     if matches!(backend, PopupBackend::Auto | PopupBackend::Layer) {
-        if let Some(p) = crate::layer_popup::Popup::spawn(style.clone()) {
+        if let Some(p) = crate::layer_popup::Popup::spawn(config.clone()) {
             eprintln!("xime-dbus: 候选窗由 xime 自绘（后端 {}，配置 popup_backend={}）", p.backend(), backend.label());
             global.set_popup(Some(std::sync::Arc::new(p)));
             return;
@@ -857,7 +857,7 @@ fn install_popup(
         eprintln!("xime-dbus: layer-shell 不可用，退回 X11 自绘候选窗");
     }
 
-    match crate::x11_popup::Popup::spawn(style) {
+    match crate::x11_popup::Popup::spawn(config) {
         Some(p) => {
             eprintln!(
                 "xime-dbus: 候选窗由 xime 自绘（后端 {}，配置 popup_backend={}）",
@@ -917,7 +917,6 @@ pub(crate) fn run_with_global(
     exit_on_name_loss: bool,
     mut ready_tx: Option<std::sync::mpsc::Sender<bool>>,
 ) -> Result<(), String> {
-    let style = config.style();
     let popup_backend = config.popup_backend();
 
     let im = InputMethod {
@@ -958,7 +957,7 @@ pub(crate) fn run_with_global(
         }
 
         // 候选窗只在成功拿到服务名之后再起：抢名失败时不留悬空的 popup 线程。
-        install_popup(&global, popup_backend, style);
+        install_popup(&global, popup_backend, config.clone());
 
         // 老名字尽力而为，失败不影响主名
         if let Err(e) = conn.request_name(SERVICE_LEGACY).await {

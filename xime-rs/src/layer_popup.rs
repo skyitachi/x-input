@@ -20,9 +20,11 @@
 //! 鼠标事件穿透，不会挡住下面的应用。
 
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use crate::config::{self, ConfigStore};
 use crate::popup::{self, Mode, Style};
 use crate::proto;
 use crate::render::Canvas;
@@ -68,7 +70,7 @@ impl Popup {
     ///
     /// 连不上、没有 `zwlr_layer_shell_v1`（GNOME/Mutter 就没有）、线程起不来都
     /// 返回 `None`——调用方据此退回 X11 或客户端自绘，不影响输入本身。
-    pub fn spawn(style: Style) -> Option<Popup> {
+    pub fn spawn(config: Arc<ConfigStore>) -> Option<Popup> {
         let (tx, rx) = channel();
         let (ok_tx, ok_rx) = channel();
         let spawned = thread::Builder::new()
@@ -78,10 +80,11 @@ impl Popup {
                 // 之后重建连接继续服务。没有这一步时，进程还活着、输入法还在
                 // 上屏，候选窗却从某一刻起再也不出现，而且一句日志都没有
                 // ——「第一次输入有候选框，后面就没了」就是这么来的。
+                // 重连时把同一个 ConfigStore 传进去，样式天然保持最新。
                 let mut reported = false;
                 let mut rebuild_fails = 0usize;
                 loop {
-                    match Win::new(style.clone()) {
+                    match Win::new(config.clone()) {
                         Ok(mut win) => {
                             if !reported {
                                 let _ = ok_tx.send(true);
@@ -118,6 +121,20 @@ impl Popup {
             Ok(true) => Some(Popup { tx }),
             _ => None,
         }
+    }
+
+    /// 离线探针（`--popup-layer-test`）用固定样式启动，不依赖磁盘配置。
+    pub fn spawn_with_style(style: Style) -> Option<Popup> {
+        let settings = config::Settings {
+            layout: style.layout,
+            cols: style.cols,
+            theme: style.theme,
+            ..Default::default()
+        };
+        Self::spawn(ConfigStore::from_settings(
+            settings,
+            config::CliOverrides::default(),
+        ))
     }
 
     pub fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
@@ -178,7 +195,7 @@ struct Win {
     shell: u32,
     outputs: Vec<Output>,
     /// 只取一个 output 名作为初始绑定；真正要用哪块屏由光标位置决定
-    style: Style,
+    config: Arc<ConfigStore>,
     surf: u32,
     ls: u32,
     /// 当前 layer surface 挂在哪块屏上（outputs 下标）；换屏要重建
@@ -201,8 +218,9 @@ struct Win {
 }
 
 impl Win {
-    fn new(style: Style) -> Result<Win, String> {
+    fn new(config: Arc<ConfigStore>) -> Result<Win, String> {
         let conn = Conn::connect_client().map_err(|e| format!("连不上 Wayland: {e}"))?;
+        let style = config.style();
         let mut win = Win {
             conn,
             reg: 0,
@@ -211,7 +229,7 @@ impl Win {
             shm_global: 0,
             shell: 0,
             outputs: Vec::new(),
-            style,
+            config,
             surf: 0,
             ls: 0,
             on_output: None,
@@ -246,7 +264,7 @@ impl Win {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(1.0);
-            match SharedSlint::get(scale, &win.style) {
+            match SharedSlint::get(scale, &style) {
                 Some(u) => {
                     eprintln!("xime-dbus: 候选窗使用 Slint 软件渲染（scale={scale}）");
                     win.ui = Some(u);
@@ -626,6 +644,8 @@ impl Win {
 
     /// 画一帧，返回（物理宽、物理高、ARGB8888 像素）
     fn render(&mut self, shown: &[String], scale: i32, mode: Mode) -> (i32, i32, Vec<u32>) {
+        self.config.maybe_reload();
+        let style = self.config.style();
         if let Some(ui) = self.ui.as_ref() {
             // 切换提示走 .slint 的 osd 分支：单标签、无序号。
             // scale 随请求携带，换屏后由共享渲染线程自行切换，不需要重建渲染器。
@@ -633,10 +653,10 @@ impl Win {
                 ui.render_osd(
                     shown.first().map(String::as_str).unwrap_or(""),
                     scale as f32,
-                    &self.style,
+                    &style,
                 )
             } else {
-                ui.render(shown, false, false, scale as f32, &self.style)
+                ui.render(shown, false, false, scale as f32, &style)
             };
             if let Some((w, h, pixels)) = rendered {
                 return (w, h, pixels);
@@ -646,15 +666,15 @@ impl Win {
         let probe = Canvas::new(1, 1);
         let text = shown.first().map(String::as_str).unwrap_or("");
         let (w, h) = if mode == Mode::Osd {
-            popup::measure_osd(&probe, text, &self.style)
+            popup::measure_osd(&probe, text, &style)
         } else {
-            popup::measure(&probe, shown, &self.style)
+            popup::measure(&probe, shown, &style)
         };
         if w <= 0 || h <= 0 {
             return (0, 0, Vec::new());
         }
         let mut c = Canvas::new(w, h);
-        popup::paint(&mut c, shown, &self.style, mode);
+        popup::paint(&mut c, shown, &style, mode);
         (w, h, c.px)
     }
 

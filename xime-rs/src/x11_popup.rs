@@ -19,6 +19,7 @@
 //! 依赖只有 `x11rb`（纯 Rust，不引 C 库），维持「静态链接、运行时零依赖」。
 
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::protocol::Event;
 
+use crate::config::{self, ConfigStore};
 use crate::popup::{self, Mode, Style};
 use crate::render::Canvas;
 use crate::ui_slint::SharedSlint;
@@ -65,12 +67,12 @@ enum Cmd {
 impl Popup {
     /// 起一个 X11 线程并建好窗口。连不上、没有 ARGB visual、线程起不来都返回
     /// `None`——调用方据此回退到客户端自绘，不影响输入本身。
-    pub fn spawn(style: Style) -> Option<Popup> {
+    pub fn spawn(config: Arc<ConfigStore>) -> Option<Popup> {
         let (tx, rx) = channel();
         let (ok_tx, ok_rx) = channel();
         let spawned = thread::Builder::new()
             .name("xime-x11-popup".into())
-            .spawn(move || match Win::new(style) {
+            .spawn(move || match Win::new(config) {
                 Ok(mut win) => {
                     let _ = ok_tx.send(true);
                     win.run(rx);
@@ -87,6 +89,20 @@ impl Popup {
             Ok(true) => Some(Popup { tx }),
             _ => None,
         }
+    }
+
+    /// 离线探针（`--popup-x11-test`）用固定样式启动，不依赖磁盘配置。
+    pub fn spawn_with_style(style: Style) -> Option<Popup> {
+        let settings = config::Settings {
+            layout: style.layout,
+            cols: style.cols,
+            theme: style.theme,
+            ..Default::default()
+        };
+        Self::spawn(ConfigStore::from_settings(
+            settings,
+            config::CliOverrides::default(),
+        ))
     }
 
     pub fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
@@ -119,7 +135,7 @@ struct Win {
     depth: u8,
     screen_w: i32,
     screen_h: i32,
-    style: Style,
+    config: Arc<ConfigStore>,
     /// Slint 渲染请求要携带的缩放因子（来自 XIME_SCALE，默认 1.0）。
     scale: f32,
     size: (u16, u16),
@@ -130,7 +146,8 @@ struct Win {
 }
 
 impl Win {
-    fn new(style: Style) -> Result<Win, String> {
+    fn new(config: Arc<ConfigStore>) -> Result<Win, String> {
+        let style = config.style();
         let (conn, screen_num) =
             x11rb::connect(None).map_err(|e| format!("连不上 X11: {e}"))?;
         let setup = conn.setup();
@@ -228,7 +245,7 @@ impl Win {
             depth,
             screen_w,
             screen_h,
-            style,
+            config,
             scale,
             size: (1, 1),
             mapped: false,
@@ -273,14 +290,16 @@ impl Win {
         if cands.is_empty() {
             return self.hide();
         }
+        self.config.maybe_reload();
+        let style = self.config.style();
         let trace = std::env::var_os("XIME_POPUP_TRACE").is_some();
         // 屏幕装不下就少显示几条：从尾部砍，但保证选中项一定在
         let mut shown: Vec<String> = cands.iter().take(MAX_ITEMS).cloned().collect();
-        let (mut w, mut h) = self.measure(&shown, mode);
+        let (mut w, mut h) = self.measure(&shown, mode, &style);
         let max_w = self.screen_w - EDGE * 2;
         while shown.len() > 1 && w > max_w && shown.len() > sel + 1 {
             shown.pop();
-            let (nw, nh) = self.measure(&shown, mode);
+            let (nw, nh) = self.measure(&shown, mode, &style);
             w = nw;
             h = nh;
         }
@@ -297,7 +316,7 @@ impl Win {
                     ui.render_osd(
                         shown.first().map(String::as_str).unwrap_or(""),
                         self.scale,
-                        &self.style,
+                        &style,
                     )
                 } else {
                     // 上面那轮裁剪用的是 Canvas 度量（atlas 18px 定宽），Slint 走系统字体、
@@ -306,7 +325,7 @@ impl Win {
                     // 宽度再裁一次：从尾部丢候选重画，保证选中项还在。
                     let mut n = shown.len();
                     let Some((mut rw, mut rh, mut pixels)) =
-                        ui.render(&shown, false, false, self.scale, &self.style)
+                        ui.render(&shown, false, false, self.scale, &style)
                     else {
                         return self.hide();
                     };
@@ -314,7 +333,7 @@ impl Win {
                         n -= 1;
                         shown.truncate(n);
                         let Some((w2, h2, p2)) =
-                            ui.render(&shown, false, false, self.scale, &self.style)
+                            ui.render(&shown, false, false, self.scale, &style)
                         else {
                             return self.hide();
                         };
@@ -342,7 +361,7 @@ impl Win {
             // --legacy-ui、Slint 初始化失败或渲染线程退出：退回手写 Canvas
             None => {
                 let mut canvas = Canvas::new(w, h);
-                popup::paint(&mut canvas, &shown, &self.style, mode);
+                popup::paint(&mut canvas, &shown, &style, mode);
                 self.pixels = canvas.px;
             }
         }
@@ -387,12 +406,16 @@ impl Win {
         Ok(())
     }
 
-    fn measure(&self, cands: &[String], mode: Mode) -> (i32, i32) {
+    fn measure(&self, cands: &[String], mode: Mode, style: &Style) -> (i32, i32) {
         let probe = Canvas::new(1, 1);
         if mode == Mode::Osd {
-            return popup::measure_osd(&probe, cands.first().map(String::as_str).unwrap_or(""), &self.style);
+            return popup::measure_osd(
+                &probe,
+                cands.first().map(String::as_str).unwrap_or(""),
+                style,
+            );
         }
-        popup::measure(&probe, cands, &self.style)
+        popup::measure(&probe, cands, style)
     }
 
     /// 把 `pixels` 送上屏。按 `max_request_bytes` 分横条投递，避免请求超长

@@ -604,7 +604,7 @@ pub(crate) fn popup_x11_test(args: &[String], style: popup::Style) {
         Some(s) => s.split('|').map(|x| x.to_string()).collect(),
         None => vec!["你好".into(), "世界".into(), "候选窗".into()],
     };
-    let popup = match x11_popup::Popup::spawn(style) {
+    let popup = match x11_popup::Popup::spawn_with_style(style) {
         Some(p) => p,
         None => {
             eprintln!("xime: X11 自绘候选窗不可用（检查 DISPLAY 与合成器）");
@@ -639,7 +639,7 @@ pub(crate) fn popup_layer_test(args: &[String], style: popup::Style) {
         Some(s) => s.split('|').map(|x| x.to_string()).collect(),
         None => vec!["你好".into(), "世界".into(), "候选窗".into()],
     };
-    let popup = match layer_popup::Popup::spawn(style) {
+    let popup = match layer_popup::Popup::spawn_with_style(style) {
         Some(p) => p,
         None => {
             eprintln!("xime: layer-shell 候选窗不可用（检查 WAYLAND_DISPLAY 与合成器）");
