@@ -27,8 +27,9 @@ use slint::platform::software_renderer::{
 use slint::platform::{Platform, WindowAdapter};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
+use super::apps::{AppCatalog, AppEntry, MAX_PICKER_RESULTS};
 use super::form::{Action, FieldValue, FormField, FormGroup, FormModel};
-use super::model::Value;
+use super::model::{self, Value};
 use super::theme::{Rgba, Tokens};
 use super::view::{Controller, View};
 
@@ -350,6 +351,13 @@ pub(crate) enum Cmd {
     /// 用户按住标题栏。这不是「改设置」，是窗口操作，所以由窗口外壳
     /// 自己处理（`xdg_toplevel.move`），不走 `Controller`。
     Drag,
+    // 程序选择器：只改 UI 状态，不重建 groups 模型，避免搜索框丢焦点。
+    PickerToggle,
+    PickerQuery(String),
+    PickerMove(i32),
+    PickerSelect(i32),
+    PickerConfirm,
+    PickerClose,
 }
 
 pub(crate) fn wire_callbacks(ui: &SettingsWindow, tx: std::rc::Rc<std::cell::RefCell<Vec<Cmd>>>) {
@@ -393,6 +401,30 @@ pub(crate) fn wire_callbacks(ui: &SettingsWindow, tx: std::rc::Rc<std::cell::Ref
     ui.on_close_requested(move || {
         q.borrow_mut().push(Cmd::Close);
     });
+    let q = tx.clone();
+    ui.on_picker_toggle(move || {
+        q.borrow_mut().push(Cmd::PickerToggle);
+    });
+    let q = tx.clone();
+    ui.on_picker_query_changed(move |query| {
+        q.borrow_mut().push(Cmd::PickerQuery(query.to_string()));
+    });
+    let q = tx.clone();
+    ui.on_picker_move(move |delta| {
+        q.borrow_mut().push(Cmd::PickerMove(delta));
+    });
+    let q = tx.clone();
+    ui.on_picker_select(move |idx| {
+        q.borrow_mut().push(Cmd::PickerSelect(idx));
+    });
+    let q = tx.clone();
+    ui.on_picker_confirm(move || {
+        q.borrow_mut().push(Cmd::PickerConfirm);
+    });
+    let q = tx.clone();
+    ui.on_picker_close(move || {
+        q.borrow_mut().push(Cmd::PickerClose);
+    });
 }
 
 /// 执行一条命令。返回 true 表示要继续跑（false = 用户要关窗）。
@@ -413,7 +445,16 @@ pub(crate) fn exec(cmd: Cmd, ctl: &mut dyn Controller) -> bool {
         Cmd::TableAdd(id, pattern, mode) => {
             if let Some(rows) = current_rows(ctl, &id) {
                 let mut rows = rows;
-                rows.push(vec![pattern, mode]);
+                // upsert：同一程序名只保留一行，后写入的模式覆盖旧值。
+                if let Some(pos) = rows.iter().position(|r| {
+                    r.first()
+                        .map(|p| p.eq_ignore_ascii_case(&pattern))
+                        .unwrap_or(false)
+                }) {
+                    rows[pos] = vec![pattern, mode];
+                } else {
+                    rows.push(vec![pattern, mode]);
+                }
                 // 序列化格式与命令行 --set 一致：`a:en,b:zh`
                 let _ = ctl.apply(Action::Set {
                     id,
@@ -442,8 +483,226 @@ pub(crate) fn exec(cmd: Cmd, ctl: &mut dyn Controller) -> bool {
         Cmd::Close => return false,
         // 窗口外壳在 exec 之前就把 Drag 截走了，走到这里是排障路径
         Cmd::Drag => {}
+        // 选择器命令由 PickerState 处理，不会走到 exec
+        Cmd::PickerToggle
+        | Cmd::PickerQuery(_)
+        | Cmd::PickerMove(_)
+        | Cmd::PickerSelect(_)
+        | Cmd::PickerConfirm
+        | Cmd::PickerClose => {}
     }
     true
+}
+
+/// 程序选择器的运行时状态。
+///
+/// 目录只在第一次展开时扫描；之后过滤、移动高亮都是纯内存操作。
+/// 所有方法只改 `picker-*` 顶层属性，**不调用 `push_model`**，这样搜索框
+/// 的文本与焦点不会被重建掉。
+pub(crate) struct PickerState {
+    catalog: Option<AppCatalog>,
+    items: Vec<AppEntry>,
+    query: String,
+    selected: i32,
+    truncated: bool,
+}
+
+impl PickerState {
+    pub(crate) fn new() -> PickerState {
+        PickerState {
+            catalog: None,
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            truncated: false,
+        }
+    }
+
+    /// 测试入口：注入确定性目录，不依赖宿主机安装的软件。
+    #[cfg(test)]
+    pub(crate) fn with_catalog(catalog: AppCatalog) -> PickerState {
+        PickerState {
+            catalog: Some(catalog),
+            items: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            truncated: false,
+        }
+    }
+
+    fn ensure_catalog(&mut self) {
+        if self.catalog.is_none() {
+            self.catalog = Some(AppCatalog::load());
+        }
+    }
+
+    fn configured_keys(ctl: &dyn Controller) -> std::collections::HashSet<String> {
+        current_rows(ctl, model::id::APPS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|r| r.into_iter().next())
+            .map(|p| p.to_lowercase())
+            .collect()
+    }
+
+    fn refresh(&mut self, ui: &SettingsWindow, ctl: &dyn Controller) {
+        self.ensure_catalog();
+        let Some(catalog) = self.catalog.as_ref() else {
+            return;
+        };
+        let (hits, truncated) = catalog.search(&self.query, MAX_PICKER_RESULTS);
+        self.items = hits.into_iter().cloned().collect();
+        self.truncated = truncated;
+        if self.items.is_empty() {
+            self.selected = 0;
+        } else {
+            let last = self.items.len() as i32 - 1;
+            self.selected = self.selected.clamp(0, last);
+        }
+
+        let configured = Self::configured_keys(ctl);
+        let candidates: Vec<AppCandidate> = self
+            .items
+            .iter()
+            .map(|e| {
+                let detail = if e.subtitle == e.key {
+                    e.key.clone()
+                } else {
+                    format!("{} · {}", e.key, e.subtitle)
+                };
+                AppCandidate {
+                    key: e.key.clone().into(),
+                    name: e.display_name.clone().into(),
+                    detail: detail.into(),
+                    configured: configured.contains(&e.key.to_lowercase()),
+                }
+            })
+            .collect();
+        ui.set_picker_items(ModelRc::new(VecModel::from(candidates)));
+        ui.set_picker_selected(self.selected);
+        ui.set_picker_truncated(self.truncated);
+    }
+
+    fn reset(&mut self, ui: &SettingsWindow) {
+        self.query.clear();
+        self.items.clear();
+        self.selected = 0;
+        self.truncated = false;
+        ui.set_picker_query("".into());
+        ui.set_picker_open(false);
+        ui.set_picker_selected(0);
+        ui.set_picker_truncated(false);
+        ui.set_picker_items(ModelRc::new(VecModel::from(Vec::<AppCandidate>::new())));
+    }
+
+    fn add_key(&mut self, key: &str, mode: &str, ui: &SettingsWindow, ctl: &mut dyn Controller) -> bool {
+        let mode = if mode.eq_ignore_ascii_case("zh") { "zh" } else { "en" };
+        let _ = exec(
+            Cmd::TableAdd(model::id::APPS.to_string(), key.to_string(), mode.to_string()),
+            ctl,
+        );
+        self.reset(ui);
+        true
+    }
+
+    fn choose(&mut self, idx: i32, ui: &SettingsWindow, ctl: &mut dyn Controller) -> bool {
+        if idx < 0 {
+            return false;
+        }
+        let Some(entry) = self.items.get(idx as usize) else {
+            return false;
+        };
+        let key = entry.key.clone();
+        let mode = ui.get_picker_mode().to_string();
+        self.add_key(&key, &mode, ui, ctl)
+    }
+
+    /// 处理选择器命令。`None` = 不是选择器命令，交回原 `exec`。
+    /// `Some(true)` = 数据模型变了，调用方需要 `push_model`；
+    /// `Some(false)` = 只改了 UI 状态，调用方只需重画。
+    pub(crate) fn handle(
+        &mut self,
+        cmd: &Cmd,
+        ui: &SettingsWindow,
+        ctl: &mut dyn Controller,
+    ) -> Option<bool> {
+        match cmd {
+            Cmd::PickerToggle => {
+                let open = !ui.get_picker_open();
+                if open {
+                    self.query = ui.get_picker_query().to_string();
+                    self.selected = 0;
+                    self.refresh(ui, ctl);
+                }
+                ui.set_picker_open(open);
+                Some(false)
+            }
+            Cmd::PickerQuery(q) => {
+                self.query = q.clone();
+                self.selected = 0;
+                ui.set_picker_query(q.clone().into());
+                self.refresh(ui, ctl);
+                ui.set_picker_open(true);
+                Some(false)
+            }
+            Cmd::PickerMove(delta) => {
+                if ui.get_picker_open() && !self.items.is_empty() {
+                    let last = self.items.len() as i32 - 1;
+                    self.selected = (self.selected + delta).clamp(0, last);
+                    ui.set_picker_selected(self.selected);
+                }
+                Some(false)
+            }
+            Cmd::PickerSelect(idx) => Some(self.choose(*idx, ui, ctl)),
+            Cmd::PickerConfirm => {
+                if !ui.get_picker_open() {
+                    return Some(false);
+                }
+                if !self.items.is_empty() {
+                    Some(self.choose(self.selected, ui, ctl))
+                } else {
+                    let q = self.query.trim().to_string();
+                    if q.is_empty() {
+                        Some(false)
+                    } else {
+                        let mode = ui.get_picker_mode().to_string();
+                        Some(self.add_key(&q, &mode, ui, ctl))
+                    }
+                }
+            }
+            Cmd::PickerClose => {
+                ui.set_picker_open(false);
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    /// 表格增删后刷新「已配置」角标，不重建 groups 模型。
+    pub(crate) fn sync_configured(&self, ui: &SettingsWindow, ctl: &dyn Controller) {
+        if self.items.is_empty() {
+            return;
+        }
+        let configured = Self::configured_keys(ctl);
+        let candidates: Vec<AppCandidate> = self
+            .items
+            .iter()
+            .map(|e| {
+                let detail = if e.subtitle == e.key {
+                    e.key.clone()
+                } else {
+                    format!("{} · {}", e.key, e.subtitle)
+                };
+                AppCandidate {
+                    key: e.key.clone().into(),
+                    name: e.display_name.clone().into(),
+                    detail: detail.into(),
+                    configured: configured.contains(&e.key.to_lowercase()),
+                }
+            })
+            .collect();
+        ui.set_picker_items(ModelRc::new(VecModel::from(candidates)));
+    }
 }
 
 /// 取一个表格项的当前行。界面只报告「删第 i 行」，实际内容得从模型拿，
@@ -691,7 +950,7 @@ mod pointer {
     use crate::settings::model::{id, SettingsDoc};
     use crate::settings::theme::Tokens;
     use slint::platform::{PointerEventButton, WindowEvent};
-    use slint::{ComponentHandle, LogicalPosition};
+    use slint::{ComponentHandle, LogicalPosition, Model};
     use std::collections::BTreeSet;
 
     /// 真实指针事件：移动 → 按下 → 抬起，落在窗口坐标上。
@@ -812,5 +1071,136 @@ mod pointer {
 
         click(&ui, 600.0, 596.0);
         assert!(take(&q).is_empty(), "没有改动时保存按钮不该响应点击");
+    }
+
+    // -----------------------------------------------------------------------
+    // 程序选择器：确定性目录 + 命令队列
+    // -----------------------------------------------------------------------
+
+    fn picker_catalog(tag: &str) -> (AppCatalog, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "xime-picker-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("org.kde.konsole.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Konsole\nName[zh_CN]=终端\nExec=konsole\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("firefox.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox\n",
+        )
+        .unwrap();
+        let cat = AppCatalog::from_sources(None, Vec::new(), std::slice::from_ref(&dir), false);
+        (cat, dir)
+    }
+
+    fn picker_app(tag: &str) -> crate::settings::App {
+        let dir = std::env::temp_dir().join(format!(
+            "xime-picker-ctl-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        let original = "[xime]\ncols = 3\n";
+        std::fs::write(&path, original).unwrap();
+        crate::settings::App::with_doc(SettingsDoc::from_text(path, original))
+    }
+
+    fn picker_ui(ctl: &crate::settings::App) -> SettingsWindow {
+        let _w = install_platform();
+        let ui = SettingsWindow::new().unwrap();
+        push_tokens(&ui, ctl.tokens());
+        push_model(&ui, ctl.model());
+        ui
+    }
+
+    fn apps_rows(ctl: &crate::settings::App) -> Vec<Vec<String>> {
+        current_rows(ctl, id::APPS).unwrap_or_default()
+    }
+
+    #[test]
+    fn picker_search_filters_and_enter_adds_normalized_key() {
+        let (cat, dir) = picker_catalog("confirm");
+        let mut ctl = picker_app("confirm");
+        let ui = picker_ui(&ctl);
+        let mut picker = PickerState::with_catalog(cat);
+
+        assert_eq!(
+            picker.handle(&Cmd::PickerQuery("kon".into()), &ui, &mut ctl),
+            Some(false)
+        );
+        assert!(ui.get_picker_open());
+        assert_eq!(ui.get_picker_items().row_count(), 1);
+        assert_eq!(
+            ui.get_picker_items().row_data(0).unwrap().key.as_str(),
+            "konsole"
+        );
+
+        assert_eq!(
+            picker.handle(&Cmd::PickerConfirm, &ui, &mut ctl),
+            Some(true)
+        );
+        assert!(!ui.get_picker_open());
+        assert_eq!(
+            apps_rows(&ctl),
+            vec![vec!["konsole".to_string(), "en".to_string()]]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_reselecting_existing_app_updates_mode_without_duplicate() {
+        let (cat, dir) = picker_catalog("upsert");
+        let mut ctl = picker_app("upsert");
+        let ui = picker_ui(&ctl);
+        let mut picker = PickerState::with_catalog(cat);
+
+        ui.set_picker_mode("en".into());
+        let _ = picker.handle(&Cmd::PickerQuery("kon".into()), &ui, &mut ctl);
+        let _ = picker.handle(&Cmd::PickerConfirm, &ui, &mut ctl);
+        assert_eq!(apps_rows(&ctl).len(), 1);
+
+        ui.set_picker_mode("zh".into());
+        let _ = picker.handle(&Cmd::PickerQuery("kon".into()), &ui, &mut ctl);
+        picker.sync_configured(&ui, &ctl);
+        assert!(
+            ui.get_picker_items().row_data(0).unwrap().configured,
+            "已配置角标应同步"
+        );
+        let _ = picker.handle(&Cmd::PickerConfirm, &ui, &mut ctl);
+
+        let rows = apps_rows(&ctl);
+        assert_eq!(rows.len(), 1, "重复选择同一应用不应新增行");
+        assert_eq!(rows[0][1], "zh", "模式应被更新");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_manual_wildcard_fallback_still_works() {
+        let (cat, dir) = picker_catalog("wildcard");
+        let mut ctl = picker_app("wildcard");
+        let ui = picker_ui(&ctl);
+        let mut picker = PickerState::with_catalog(cat);
+
+        let _ = picker.handle(&Cmd::PickerQuery("code*".into()), &ui, &mut ctl);
+        assert_eq!(
+            ui.get_picker_items().row_count(),
+            0,
+            "通配符不应命中预置应用"
+        );
+        assert_eq!(
+            picker.handle(&Cmd::PickerConfirm, &ui, &mut ctl),
+            Some(true)
+        );
+        assert_eq!(
+            apps_rows(&ctl),
+            vec![vec!["code*".to_string(), "en".to_string()]]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -192,8 +192,14 @@ impl Controller for App {
 /// 采集诊断值。这些是运行时状态（版本、焦点应用、组件安装情况），
 /// 不算配置，所以不进 `Settings`，每次打开面板现算。
 fn collect_diag(doc: &SettingsDoc) -> Diag {
-    let focus = match crate::app_name::last() {
-        Some((name, src)) => format!("{name}（来源：{}）", src.label()),
+    // 设置页是独立进程，本进程的 app_name 内存缓存恒为空；必须问正在运行的
+    // xime（D-Bus 推送），拿不到再走本进程的 Hyprland/X11 自查询。
+    let focus = match crate::app_name::remote_pushed()
+        .ok()
+        .flatten()
+        .or_else(crate::app_name::current)
+    {
+        Some(name) => format!("{name}（D-Bus 推送/自查询）"),
         None => "还没收到（本桌面可能不需要装组件，或 xime 刚启动）".to_string(),
     };
     let memory = {

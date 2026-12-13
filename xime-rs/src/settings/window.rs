@@ -36,7 +36,8 @@ use crate::wire::{Conn, DISPLAY_ID};
 
 use super::view::Controller;
 use super::view_slint::{
-    exec, install_platform, push_model, push_tokens, wire_callbacks, Cmd, SettingsWindow,
+    exec, install_platform, push_model, push_tokens, wire_callbacks, Cmd, PickerState,
+    SettingsWindow,
 };
 
 const TITLE: &str = "xime 设置";
@@ -278,6 +279,7 @@ impl Win {
         ui: &SettingsWindow,
         window: &MinimalSoftwareWindow,
     ) -> Result<(), String> {
+        let mut picker = PickerState::new();
         loop {
             let mut dirty = false;
             while let Some(m) = self.conn.next_msg() {
@@ -293,7 +295,14 @@ impl Win {
             let pending: Vec<Cmd> = self.cmds.borrow_mut().drain(..).collect();
             if !pending.is_empty() {
                 let mut close = false;
+                let mut model_changed = false;
                 for c in pending {
+                    // 选择器命令只改 picker-* 顶层属性；返回 false 时绝不
+                    // push_model，否则搜索框的文本与焦点会被重建掉。
+                    if let Some(changed) = picker.handle(&c, ui, ctl) {
+                        model_changed |= changed;
+                        continue;
+                    }
                     // 拖动是窗口自己的事：换成 Controller 的动作反而要给它
                     // 加一个它管不着的概念。
                     if matches!(c, Cmd::Drag) {
@@ -308,9 +317,13 @@ impl Win {
                         // 有新改动进来，撤销上一次「已确认关闭」，
                         // 否则按过 Esc 之后再改，再按 Esc 就直接丢了。
                         self.close_armed = false;
+                        model_changed = true;
                     }
                 }
-                push_model(ui, ctl.model());
+                if model_changed {
+                    push_model(ui, ctl.model());
+                    picker.sync_configured(ui, ctl);
+                }
                 window.request_redraw();
                 dirty = true;
                 if close && self.try_close(ctl, ui, window) {
@@ -593,25 +606,79 @@ impl Win {
                 if state == 1 {
                     // Ctrl+S 保存。界面里没绑这个组合，所以在协议层拦。
                     if self.ctrl && key == 31 {
+                        if ui.get_picker_open() {
+                            self.cmds.borrow_mut().push(Cmd::PickerClose);
+                        }
                         let _ = ctl.save();
                         push_model(ui, ctl.model());
                         return Ok(true);
                     }
                     // Ctrl+1/2/3 切页：纯键盘操作与 ydotool 验收用。
                     if self.ctrl && matches!(key, 2 | 3 | 4) {
+                        if ui.get_picker_open() {
+                            self.cmds.borrow_mut().push(Cmd::PickerClose);
+                        }
                         let page = (key - 2) as i32;
                         if (page as usize) < ui.get_groups().row_count() {
                             ui.set_current(page);
                         }
                         return Ok(true);
                     }
-                    // Esc 关窗（有未保存改动时先提示，见 try_close）
+                    // Esc：选择器打开时只关列表，绝不关设置窗。
                     if key == 1 {
+                        if ui.get_picker_open() {
+                            self.cmds.borrow_mut().push(Cmd::PickerClose);
+                            return Ok(true);
+                        }
                         if self.try_close(ctl, ui, window) {
                             self.dead = true;
                         }
                         return Ok(true);
                     }
+
+                    // 按应用页：字符直接进选择器搜索框。不依赖 Slint 的
+                    // TextInput 焦点——本机没有可靠的指针注入，键盘是唯一
+                    // 可自动验收的通道。
+                    if ui.get_current() == 1 && !self.ctrl {
+                        let open = ui.get_picker_open();
+                        if open {
+                            match key {
+                                108 => {
+                                    self.cmds.borrow_mut().push(Cmd::PickerMove(1));
+                                    return Ok(true);
+                                }
+                                103 => {
+                                    self.cmds.borrow_mut().push(Cmd::PickerMove(-1));
+                                    return Ok(true);
+                                }
+                                28 => {
+                                    self.cmds.borrow_mut().push(Cmd::PickerConfirm);
+                                    return Ok(true);
+                                }
+                                14 => {
+                                    let mut q = ui.get_picker_query().to_string();
+                                    q.pop();
+                                    self.cmds.borrow_mut().push(Cmd::PickerQuery(q));
+                                    return Ok(true);
+                                }
+                                _ => {}
+                            }
+                        } else if key == 108 {
+                            // 关闭状态下按 ↓ 展开候选列表。
+                            self.cmds.borrow_mut().push(Cmd::PickerToggle);
+                            return Ok(true);
+                        }
+
+                        if let Some(c) = key_to_text(key, self.shift) {
+                            if !c.is_control() {
+                                let mut q = ui.get_picker_query().to_string();
+                                q.push(c);
+                                self.cmds.borrow_mut().push(Cmd::PickerQuery(q));
+                                return Ok(true);
+                            }
+                        }
+                    }
+
                     // 交给 Slint。它会把字符喂给获得焦点的 TextInput，
                     // 方向键/编辑键则交给 FocusScope 处理。
                     if let Some(text) = key_to_slint_text(key, self.shift) {

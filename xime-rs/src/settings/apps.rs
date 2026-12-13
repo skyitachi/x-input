@@ -3,9 +3,6 @@
 //! 只做三件事：扫描 XDG/Flatpak/Snap 的 `.desktop`、把它换算成 `[apps]` 规则真正
 //! 匹配的键、提供纯内存搜索。这里不依赖任何 UI 类型，也不引入新 crate。
 
-// Phase 3 接入 view_slint 之前，这些 API 只在单测里使用；接线后移除。
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

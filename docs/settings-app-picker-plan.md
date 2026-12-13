@@ -1,10 +1,17 @@
 # xime 设置页「程序选择器」功能与可执行任务计划
 
-> **状态**：设计待施工（仅规划文档，尚未修改任何 Rust 源码、Slint UI、Cargo.toml 或打包脚本）
+> **状态**：已完成（2026-12-13，`xime` v0.7.0）
 > **前置基线**：P2 已完成并发布 `xime` v0.6.0（commit `3e9cebb`，tag `p2-complete`；全前端配置热重载、侧信道收口、KDE 切换清理）
 > **目标读者**：执行者（Claude Code）
 > **日期**：2026-12-13
 > **规模总览**：4 个 Phase，共 **9 个原子任务**（每个任务一次可编译提交）
+>
+> **执行结果**：9 项全部完成。`cargo test --workspace --release` 209 项通过 / 0 warning。
+> 真机键盘通道验证：设置页按 `Ctrl+2` 进入「按应用」页 → 输入 `kon` 实时过滤出
+> Konsole/KRunner/KPatience → `↑`/`↓` 移动、`Esc` 只收起列表不关窗 → `Enter`
+> 选中写入 `konsole = en` → `Ctrl+S` 保存 → 运行中的 `xime --both` 无需重启，
+> 全局中文下 Konsole 仍按 `[apps]` 直通英文。指针点击路径因本机注入不可靠，
+> 由离屏 `PickerState` 单测覆盖核心命令逻辑。
 
 ---
 

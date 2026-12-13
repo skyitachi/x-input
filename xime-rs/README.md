@@ -998,6 +998,13 @@ xime --osd-probe /tmp/osd.bmp 中 2    # 2 倍缩放
 （配置热重载），底栏 `Ctrl+S` 保存、`Esc` 关窗；有未保存改动时先提示一次，
 再按一次才丢弃——避免手滑。
 
+**按应用页的程序选择器**：规则表下方可直接搜索本机已安装的 `.desktop` 应用
+（同时融合当前焦点应用与已记住的应用）。键盘 `↑`/`↓` 移动、`Enter` 选中并
+立即写入/更新规则，`Esc` 只收起列表、不关设置窗；也可以继续手输程序名或
+`code*` 尾通配。匹配键按 `StartupWMClass > Exec basename > desktop id` 推导，
+列表副标题会显示真正写进 `config.ini` 的键（不是「终端」这类显示名）。
+保存后 Wayland 与 DBus 两端立即热生效，无需重启输入法。
+
 ```sh
 xime --settings                          # 开窗口
 xime --settings --print                  # 无 GUI 环境：把当前设置打出来

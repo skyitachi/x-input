@@ -24,6 +24,13 @@ export struct TableRow {
     mode: string,
 }
 
+export struct AppCandidate {
+    key: string,
+    name: string,
+    detail: string,
+    configured: bool,
+}
+
 export struct FieldData {
     id: string,
     label: string,
@@ -296,6 +303,46 @@ component PushButton inherits Rectangle {
 // 表单行
 // ---------------------------------------------------------------------------
 
+/// 程序选择器的候选行。状态挂在 SettingsWindow 顶层，避免 push_model 重建
+/// FieldRow 时把搜索框焦点与候选列表一起清掉。
+component PickerItem inherits Rectangle {
+    in property <AppCandidate> candidate;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 30px;
+    border-radius: Skin.radius-control;
+    background: selected ? Skin.hover : transparent;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: candidate.name;
+            color: Skin.text;
+            font-size: Skin.body-size;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: candidate.detail;
+            color: Skin.text-dim;
+            font-size: Skin.body-size - 1px;
+            vertical-alignment: center;
+        }
+        if candidate.configured : Text {
+            text: "已配置";
+            color: Skin.accent;
+            font-size: Skin.body-size - 1px;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
 /// 一项设置。`kind` 决定右半边画什么，标题与说明共用。
 component FieldRow inherits VerticalLayout {
     in property <FieldData> f;
@@ -304,9 +351,21 @@ component FieldRow inherits VerticalLayout {
     callback table-add(string, string, string);
     callback table-remove(string, int);
 
-    // 新增规则行的局部状态。每个 FieldRow 各有一份，只有表格行会用到。
-    property <string> new-name: "";
-    property <string> new-mode: "en";
+    // 程序选择器状态。由 SettingsWindow 顶层双向绑定进来——绝不能放在
+    // FieldRow 内部：push_model 会重建整个 groups 模型，局部状态与输入焦点
+    // 都会丢。
+    in-out property <bool> picker-open;
+    in-out property <string> picker-query: "";
+    in-out property <string> picker-mode: "en";
+    in property <[AppCandidate]> picker-items;
+    in-out property <int> picker-selected;
+    in property <bool> picker-truncated;
+    callback picker-toggle();
+    callback picker-query-changed(string);
+    callback picker-move(int);
+    callback picker-select(int);
+    callback picker-confirm();
+    callback picker-close();
 
     spacing: 3px;
     padding-bottom: Skin.gap;
@@ -411,7 +470,7 @@ component FieldRow inherits VerticalLayout {
             }
         }
 
-        // 新增一行
+        // 新增一行：输入框既可搜索候选，也可直接手输（如 code*）。
         HorizontalLayout {
             height: Skin.control-h;
             spacing: 6px;
@@ -431,11 +490,11 @@ component FieldRow inherits VerticalLayout {
                 // 这时 vertical-alignment: center 是没活的——它只在比文字高
                 // 的框里才起作用。官方 LineEdit 也是 width/height: 100%。
                 Text {
-                    visible: root.new-name == "";
+                    visible: root.picker-query == "";
                     x: 9px;
                     width: parent.width - 18px;
                     height: parent.height;
-                    text: "程序名，如 konsole 或 code*";
+                    text: "搜索或输入程序名，如 konsole 或 code*";
                     color: Skin.text-dim;
                     font-size: Skin.body-size;
                     vertical-alignment: center;
@@ -445,7 +504,8 @@ component FieldRow inherits VerticalLayout {
                     x: 8px;
                     width: parent.width - 16px;
                     height: parent.height;
-                    text <=> root.new-name;
+                    text <=> root.picker-query;
+                    edited => { root.picker-query-changed(root.picker-query); }
                     color: Skin.text;
                     font-size: Skin.body-size;
                     single-line: true;
@@ -456,19 +516,76 @@ component FieldRow inherits VerticalLayout {
             }
 
             PushButton {
-                label: root.new-mode == "zh" ? "中文" : "英文";
+                label: "▾";
+                minw: 34px;
+                clicked => { root.picker-toggle(); }
+            }
+
+            PushButton {
+                label: root.picker-mode == "zh" ? "中文" : "英文";
                 minw: 60px;
-                clicked => { root.new-mode = root.new-mode == "zh" ? "en" : "zh"; }
+                clicked => { root.picker-mode = root.picker-mode == "zh" ? "en" : "zh"; }
             }
 
             PushButton {
                 label: "添加";
                 primary: true;
                 minw: 60px;
-                enabled: root.new-name != "";
+                enabled: root.picker-query != "";
                 clicked => {
-                    root.table-add(f.id, root.new-name, root.new-mode);
-                    root.new-name = "";
+                    // 手动兜底：原样写入用户输入（可能是 code* 这类通配）。
+                    root.table-add(f.id, root.picker-query, root.picker-mode);
+                    root.picker-query = "";
+                    root.picker-open = false;
+                }
+            }
+        }
+
+        // 候选列表：内联展开，不用 PopupWindow（软件渲染器下弹层不可靠）。
+        if root.picker-open : Rectangle {
+            height: 200px;
+            border-radius: Skin.radius-control;
+            background: Skin.surface;
+            border-width: 1px;
+            border-color: Skin.border;
+
+            Flickable {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                content-width: self.width;
+                content-height: list-col.preferred-height;
+
+                list-col := VerticalLayout {
+                    spacing: 0px;
+
+                    for item[idx] in root.picker-items : PickerItem {
+                        candidate: item;
+                        selected: idx == root.picker-selected;
+                        clicked => { root.picker-select(idx); }
+                    }
+
+                    if root.picker-items.length == 0 : Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 40px;
+                        text: "没有匹配的应用；可直接点「添加」使用输入的程序名";
+                        color: Skin.text-dim;
+                        font-size: Skin.body-size;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+
+                    if root.picker-truncated : Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 24px;
+                        text: "已显示前 20 项，继续输入关键字缩小范围";
+                        color: Skin.text-dim;
+                        font-size: Skin.body-size - 1px;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -508,6 +625,15 @@ export component SettingsWindow inherits Window {
     // 自己再画一条就是双标题栏。协商结果见 window.rs 的 decoration configure。
     in property <bool> custom-titlebar: true;
 
+    // 程序选择器状态。挂顶层而不是 FieldRow 内部：push_model 会重建整个
+    // groups 模型，局部状态与输入焦点都会被清掉。
+    in-out property <bool> picker-open: false;
+    in-out property <string> picker-query: "";
+    in-out property <string> picker-mode: "en";
+    in property <[AppCandidate]> picker-items;
+    in-out property <int> picker-selected: 0;
+    in property <bool> picker-truncated: false;
+
     callback set-value(string, string);
     callback set-number(string, int);
     callback table-add(string, string, string);
@@ -517,6 +643,12 @@ export component SettingsWindow inherits Window {
     callback save-requested();
     callback revert-requested();
     callback close-requested();
+    callback picker-toggle();
+    callback picker-query-changed(string);
+    callback picker-move(int);
+    callback picker-select(int);
+    callback picker-confirm();
+    callback picker-close();
 
     title: "xime 设置";
     // 不在这里写死 720x620：写死的话合成器把窗口拖大以后，界面仍然按
@@ -559,7 +691,10 @@ export component SettingsWindow inherits Window {
                 for g[i] in groups: NavButton {
                     label: g.title;
                     active: i == root.current;
-                    clicked => { root.current = i; }
+                    clicked => {
+                        if (root.picker-open) { root.picker-close(); }
+                        root.current = i;
+                    }
                 }
 
                 Rectangle { vertical-stretch: 1; background: transparent; }
@@ -622,10 +757,22 @@ export component SettingsWindow inherits Window {
 
                             for f in root.groups[root.current].fields: FieldRow {
                                 f: f;
+                                picker-open <=> root.picker-open;
+                                picker-query <=> root.picker-query;
+                                picker-mode <=> root.picker-mode;
+                                picker-items: root.picker-items;
+                                picker-selected <=> root.picker-selected;
+                                picker-truncated: root.picker-truncated;
                                 set-value(id, v) => { root.set-value(id, v); }
                                 set-number(id, n) => { root.set-number(id, n); }
                                 table-add(id, p, m) => { root.table-add(id, p, m); }
                                 table-remove(id, i2) => { root.table-remove(id, i2); }
+                                picker-toggle => { root.picker-toggle(); }
+                                picker-query-changed(q) => { root.picker-query-changed(q); }
+                                picker-move(d) => { root.picker-move(d); }
+                                picker-select(idx) => { root.picker-select(idx); }
+                                picker-confirm => { root.picker-confirm(); }
+                                picker-close => { root.picker-close(); }
                             }
 
                             for a in root.groups[root.current].actions: HorizontalLayout {
