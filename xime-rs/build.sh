@@ -3,25 +3,29 @@
 #
 # 版本号以 Cargo.toml 为准（跟代码提交走），构建只读取、不自增：
 # 二进制里的 CARGO_PKG_VERSION、deb 文件名、Arch 包 pkgver、IBus 组件版本
-# 全部取自同一处 VERSION。要升版本就改 Cargo.toml 并提交；需要顺手把 patch
-# 位 +1 时用 ./build.sh --bump（会写回 Cargo.toml，记得一并提交）。
+# 全部取自同一处 VERSION。要升版本就改 Cargo.toml 并提交；需要顺手抬一位
+# 时用 ./build.sh --bump（patch +1）/ --bump-minor（minor +1，patch 归零）
+# / --bump-major，会写回 Cargo.toml，记得一并提交。
 set -eu
 cd "$(dirname "$0")"
 
 for arg in "$@"; do
     case "$arg" in
         --bump) XIME_BUMP=1 ;;
+        --bump-minor) XIME_BUMP=1; XIME_BUMP_PART=minor ;;
+        --bump-major) XIME_BUMP=1; XIME_BUMP_PART=major ;;
         -h|--help)
-            sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
-            echo "未知参数: $arg（可用: --bump）" >&2
+            echo "未知参数: $arg（可用: --bump / --bump-minor / --bump-major）" >&2
             exit 2
             ;;
     esac
 done
 export XIME_BUMP="${XIME_BUMP:-0}"
+export XIME_BUMP_PART="${XIME_BUMP_PART:-patch}"
 
 # 候选窗改用 Slint（master 主线）后引入 fontconfig/fontique：其 build script
 # 要用宿主 pkg-config 查 freetype/fontconfig，musl 交叉编译会在 pkg-config
@@ -36,8 +40,8 @@ need python3
 
 printf '== 1/5 版本号 ==\n'
 if [ "$XIME_BUMP" = 1 ]; then
-    VER=$(sh scripts/bump-version.sh)
-    echo "  $VER（patch 自增，已写回 Cargo.toml，记得提交）"
+    VER=$(sh scripts/bump-version.sh "--$XIME_BUMP_PART")
+    echo "  $VER（$XIME_BUMP_PART 自增，已写回 Cargo.toml，记得提交）"
 else
     VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
     echo "  $VER（取自 Cargo.toml）"

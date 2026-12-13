@@ -648,7 +648,7 @@ fontconfig 等库；不再需要 musl target。重新生成数据（`scripts/gen
 
 ```sh
 ./build.sh
-#  1/5 版本号（读 Cargo.toml，不自增；要升 patch 位用 ./build.sh --bump）
+#  1/5 版本号（读 Cargo.toml，不自增；要抬位用 ./build.sh --bump / --bump-minor）
 #  2/5 数据（复用 data/*.bin，缺失时调用 ../wayland-ime/tools 生成；
 #      简繁表由 scripts/gen-zh.py 用 OpenCC 预生成，并顺带导出繁体字符集给字体烘焙）
 #  3/5 宿主编译（gnu 动态链接；Slint 候选窗需 fontconfig）
@@ -657,8 +657,11 @@ fontconfig 等库；不再需要 musl target。重新生成数据（`scripts/gen
 
 # 版本跟着代码提交走：Cargo.toml 是唯一版本源，构建只读取。
 # 二进制 CARGO_PKG_VERSION、deb/Arch 文件名、IBus 组件版本都取自它。
-# 要升版本就改 Cargo.toml 并提交；./build.sh --bump 可顺手把 patch 位 +1
-# （同样会写回 Cargo.toml，记得一并提交）。装当前版本：
+# 要升版本就改 Cargo.toml 并提交，或者让脚本改：
+#   ./build.sh --bump         patch +1（修 bug）
+#   ./build.sh --bump-minor   minor +1，patch 归零（新增功能 / 改默认行为）
+#   ./build.sh --bump-major   major +1（协议或配置格式不兼容）
+# 三个都会写回 Cargo.toml，记得一并提交。装当前版本：
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 
 # Debian/Ubuntu 系：
@@ -667,7 +670,7 @@ sudo apt install "./dist/xime_${VER}_amd64.deb"
 # Arch 系（Arch/CachyOS/Omarchy 等）：
 sudo pacman -U "dist/xime-${VER}-1-x86_64.pkg.tar.zst"
 
-# 重打同一版本无需加参数（默认就不涨号）；./build.sh --bump 才会把 patch 位 +1
+# 重打同一版本无需加参数（默认就不涨号）；只有 --bump* 才会把版本号往上抬
 
 # 两种包文件布局一致、零依赖；安装/卸载钩子等价。包里带了三样接线材料：
 #   /usr/share/applications/xime.desktop   KDE 系统设置里的「虚拟键盘」条目
