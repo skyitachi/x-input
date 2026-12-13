@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=xime Settings
+Name[zh_CN]=xime 设置
+Name[zh_TW]=xime 設定
+GenericName=Input Method Settings
+GenericName[zh_CN]=输入法设置
+GenericName[zh_TW]=輸入法設定
+Comment=Configure the candidate window and per-app default input mode
+Comment[zh_CN]=配置 xime：候选窗外观、按应用分默认输入法
+Comment[zh_TW]=設定 xime：候選窗外觀、依應用程式分預設輸入法
+# 这份是**给用户点的**入口，点开就是设置窗口。
+# xime.desktop 必须保持 NoDisplay=true——它同时承担 KDE「虚拟键盘」的发现职责
+# （X-KDE-Wayland-VirtualKeyboard），出现在应用菜单里只会让人点了以为能启动输入法。
+# 所以设置单独一份，别把两者合并。
+Exec=/usr/bin/xime --settings
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;Settings;
+Keywords=xime;ime;input;settings;输入法;设置;候选窗;快捷键;
+# 与 src/settings/window.rs 里的 APP_ID 一致：任务栏才能把窗口并到本图标下，
+# 否则点开的窗口在任务栏里是另一份没有图标的白块。
+StartupWMClass=xime-settings
+StartupNotify=true
+X-KDE-StartupNotify=true

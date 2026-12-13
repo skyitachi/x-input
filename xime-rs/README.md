@@ -956,7 +956,11 @@ xime --osd-probe /tmp/osd.bmp 中 2    # 2 倍缩放
 
 ### 设置页：`xime --settings`
 
-不用手写 `config.ini` 也能改。三页：**候选窗外观**（布局 / 列数 / 主题 /
+不用手写 `config.ini` 也能改。三种打开方式：应用菜单 / KRunner 里搜
+**「xime 设置」**点图标（`xime-settings.desktop`，安装时自动装到
+`~/.local/share/applications/`）、终端敲 `xime --settings`、或下面的命令行。
+
+三页：**候选窗外观**（布局 / 列数 / 主题 /
 绘制方式）、**按应用分默认输入法**（`[apps]` 规则表增删、已记住的切换一键清空）、
 **诊断**（版本、当前焦点应用、桌面组件装没装、配置文件路径）。改完立刻生效
 （配置热重载），底栏 `Ctrl+S` 保存、`Esc` 关窗；有未保存改动时先提示一次，

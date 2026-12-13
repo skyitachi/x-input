@@ -121,6 +121,9 @@ struct Win {
     /// 数据不会丢，也不会为了一个提示引入整套模态基础设施。
     close_armed: bool,
     dead: bool,
+    /// `XIME_SETTINGS_DIAG` 下「未处理事件」还剩多少条可打。
+    /// 启动阶段 wl_shm.format 之类的闲聊会刷十几行，用完就闭嘴。
+    diag_budget: i32,
 }
 
 impl Win {
@@ -153,6 +156,7 @@ impl Win {
             cmds: Rc::new(RefCell::new(Vec::new())),
             close_armed: false,
             dead: false,
+            diag_budget: 40,
         };
         w.scan()?;
         if w.comp == 0 {
@@ -193,6 +197,9 @@ impl Win {
         let name = m.args.u32();
         let iface = m.args.string().unwrap_or_default();
         let version = m.args.u32();
+        if diag() {
+            eprintln!("[diag] global {iface} v{version}");
+        }
         let e = |e: std::io::Error| e.to_string();
         match iface.as_str() {
             proto::IFACE_COMPOSITOR => {
@@ -392,6 +399,9 @@ impl Win {
         if m.obj == self.tl && m.opcode == 0 {
             let w = m.args.i32();
             let h = m.args.i32();
+            if diag() {
+                eprintln!("[diag] toplevel.configure {w}x{h} (当前 {}x{})", self.size.0, self.size.1);
+            }
             // 0 表示「你自己定」，沿用当前尺寸即可
             if w > 0 && h > 0 && (w, h) != self.size {
                 self.size = (w, h);
@@ -416,6 +426,12 @@ impl Win {
         // wl_seat.capabilities
         if m.obj == self.seat && m.opcode == 0 {
             let caps = m.args.u32();
+            if diag() {
+                eprintln!(
+                    "[diag] seat.capabilities caps={caps} ptr={} kbd={}",
+                    self.ptr, self.kbd
+                );
+            }
             if caps & 1 != 0 && self.ptr == 0 {
                 self.ptr = self.conn.alloc_id();
                 let p = self.ptr;
@@ -443,6 +459,10 @@ impl Win {
             return self.on_keyboard(m, ctl, ui, window);
         }
         let _ = &slint_win;
+        if diag() && self.diag_budget > 0 {
+            self.diag_budget -= 1;
+            eprintln!("[diag] 未处理事件 obj={} op={}", m.obj, m.opcode);
+        }
         Ok(false)
     }
 
@@ -462,6 +482,9 @@ impl Win {
                 let sx = fixed(m.args.i32());
                 let sy = fixed(m.args.i32());
                 self.hover = (sx, sy);
+                if diag() {
+                    eprintln!("[diag] pointer.enter {sx:.1},{sy:.1}");
+                }
                 // 用一个很小的表面 + 光标形状协议，让合成器画系统箭头：
                 // 比自己建 cursor surface 省事，也会跟着桌面的光标主题走。
                 if self.cursor_mgr != 0 && self.kbd == 0 || self.cursor_mgr != 0 {
@@ -488,6 +511,9 @@ impl Win {
                 let sx = fixed(m.args.i32());
                 let sy = fixed(m.args.i32());
                 self.hover = (sx, sy);
+                if diag() {
+                    eprintln!("[diag] pointer.motion {sx:.1},{sy:.1}");
+                }
                 win.dispatch_event(WindowEvent::PointerMoved {
                     position: LogicalPosition::new(sx, sy),
                 });
@@ -505,6 +531,12 @@ impl Win {
                     _ => PointerEventButton::Other,
                 };
                 let pos = LogicalPosition::new(self.hover.0, self.hover.1);
+                if diag() {
+                    eprintln!(
+                        "[diag] pointer.button btn=0x{btn:x} state={state} at {:.1},{:.1}",
+                        self.hover.0, self.hover.1
+                    );
+                }
                 if state == 1 {
                     self.press_serial = serial;
                     win.dispatch_event(WindowEvent::PointerPressed {
@@ -615,6 +647,9 @@ impl Win {
             w,
             h,
         });
+        if diag() {
+            eprintln!("[diag] buffer 重建 {w}x{h} scale={}", self.scale);
+        }
         Ok(())
     }
 
@@ -682,6 +717,15 @@ impl Drop for Win {
 /// 24.8 定点 → 逻辑像素。
 fn fixed(v: i32) -> f32 {
     v as f32 / 256.0
+}
+
+/// 排障打印开关：`XIME_SETTINGS_DIAG=1` 时把窗口收到的事件打到 stderr。
+///
+/// 为什么要这个：设置页是手写的 Wayland 窗口，出问题时「窗口没画面 / 点了没反应」
+/// 光看屏幕分不清是在合成器那一侧（没给 configure、没送指针）还是客户端这一侧
+/// （收了不处理、算了错坐标）。日志把两侧的边界标出来，就能一句话定位。
+fn diag() -> bool {
+    std::env::var_os("XIME_SETTINGS_DIAG").is_some()
 }
 
 /// evdev 键码 → 字符。

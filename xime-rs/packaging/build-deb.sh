@@ -45,6 +45,9 @@ install -m 644 packaging/copyright "$STAGE/usr/share/doc/xime/copyright"
 install -m 644 packaging/config.ini.example "$STAGE/usr/share/doc/xime/config.ini.example"
 # KDE「系统设置 → 键盘 → 虚拟键盘」靠这个条目发现 xime
 install -m 644 packaging/xime.desktop "$STAGE/usr/share/applications/xime.desktop"
+# 用户点的设置入口：xime.desktop 是 NoDisplay 的（上一条的发现职责），
+# 应用菜单里能看见、点开即设置窗口的是这一份
+install -m 644 packaging/xime-settings.desktop "$STAGE/usr/share/applications/xime-settings.desktop"
 # fcitx5 式的开机自启（NotShowIn 挡掉了 KDE/GNOME；xime 内置单实例锁，重复拉起无害）
 install -m 644 packaging/xime-autostart.desktop "$STAGE/etc/xdg/autostart/xime.desktop"
 # 与 fcitx5 同款生命周期管理（Omarchy 上 fcitx5 就是 systemd 用户单元）

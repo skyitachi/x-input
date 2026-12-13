@@ -106,6 +106,26 @@ for s in xime-setup xime-switch xime-both xime-reconnect-shell; do
     fi
 done
 
+# ---------------------------------------------------------------- 设置入口
+# 用户要的是「点图标开设置」：xime.desktop 必须 NoDisplay（KDE 虚拟键盘发现），
+# 应用菜单里看不见它，所以单独装一份可见的 xime-settings.desktop。
+# Exec 必须改成本次安装的绝对路径——desktop 里不做变量展开，写死 /usr/bin 会让
+# --prefix ~/.local 的安装点了跑另一份旧二进制。
+SETTINGS_DESKTOP="${HOME}/.local/share/applications/xime-settings.desktop"
+if [ -f "packaging/xime-settings.desktop" ]; then
+    if [ ! -d "$(dirname "$SETTINGS_DESKTOP")" ]; then
+        run mkdir -p "$(dirname "$SETTINGS_DESKTOP")"
+    fi
+    if [ "$dry" -eq 1 ]; then
+        printf '[dry-run] 写 %s（Exec=%s --settings）\n' "$SETTINGS_DESKTOP" "$BINDIR/xime"
+    else
+        tmp=$(mktemp)
+        sed "s|^Exec=.*|Exec=$BINDIR/xime --settings|" packaging/xime-settings.desktop > "$tmp"
+        install -m 644 "$tmp" "$SETTINGS_DESKTOP"
+        rm -f "$tmp"
+    fi
+fi
+
 if [ "$dry" -eq 1 ]; then
     say "（dry-run，未改动任何文件）"
     exit 0
