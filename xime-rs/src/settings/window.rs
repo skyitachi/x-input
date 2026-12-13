@@ -32,7 +32,6 @@ use slint::platform::{PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
 
 use crate::proto;
-use crate::shm::Shm;
 use crate::wire::{Conn, DISPLAY_ID};
 
 use super::view::Controller;
@@ -75,14 +74,6 @@ pub fn run(ctl: &mut dyn Controller) -> Result<(), String> {
     win.main_loop(ctl, &ui, &window)
 }
 
-struct Buf {
-    shm: Shm,
-    pool: u32,
-    buffer: u32,
-    w: i32,
-    h: i32,
-}
-
 struct Win {
     conn: Conn,
     reg: u32,
@@ -101,7 +92,7 @@ struct Win {
     surf: u32,
     xs: u32,
     tl: u32,
-    buf: Option<Buf>,
+    buf: Option<xime_wl::ShmBuffer>,
     /// 合成器给的 serial，等着和下一帧的 commit 一起 ack
     pending_ack: Option<u32>,
     /// 逻辑尺寸（合成器 configure 的 w/h）
@@ -630,42 +621,6 @@ impl Win {
         Ok(true)
     }
 
-    fn ensure_buf(&mut self, w: i32, h: i32) -> Result<(), String> {
-        if let Some(b) = &self.buf {
-            if b.w == w && b.h == h {
-                return Ok(());
-            }
-            // 尺寸变了就换一块：wl_buffer 的尺寸与像素数据是绑死的
-            let (pool, buffer) = (b.pool, b.buffer);
-            let _ = proto::buffer_destroy(&mut self.conn, buffer);
-            let _ = proto::pool_destroy(&mut self.conn, pool);
-            self.buf = None;
-        }
-        let e = |e: std::io::Error| e.to_string();
-        let len = (w as usize) * (h as usize) * 4;
-        let shm = Shm::new("xime-settings", len).map_err(|e| format!("建共享内存失败：{e}"))?;
-        let pool = self.conn.alloc_id();
-        proto::create_pool(&mut self.conn, self.shm_global, pool, shm.fd, len as i32).map_err(e)?;
-        let buffer = self.conn.alloc_id();
-        // format 0 = argb8888；小端下内存布局正好是 B,G,R,A，
-        // 与 Slint 的 PremultipliedRgbaColor 一致，不需要换字节。
-        proto::pool_create_buffer(&mut self.conn, pool, buffer, 0, w, h, w * 4, 0).map_err(e)?;
-        self.buf = Some(Buf {
-            shm,
-            pool,
-            buffer,
-            w,
-            h,
-        });
-        if diag() {
-            eprintln!(
-                "[diag] buffer 重建 {w}x{h} scale={} pool={} buffer={}",
-                self.scale, pool, buffer
-            );
-        }
-        Ok(())
-    }
-
     fn draw(&mut self, window: &MinimalSoftwareWindow) -> Result<(), String> {
         if self.surf == 0 {
             return Ok(());
@@ -685,7 +640,25 @@ impl Win {
         } else {
             window.set_size(PhysicalSize::new(pw as u32, ph as u32));
         }
-        self.ensure_buf(pw, ph)?;
+        let prev_buffer = self.buf.as_ref().map(|b| b.buffer);
+        let scale = self.scale;
+        {
+            let b = xime_wl::ShmBuffer::ensure(
+                &mut self.buf,
+                &mut self.conn,
+                self.shm_global,
+                "xime-settings",
+                pw,
+                ph,
+            )
+            .map_err(|e| e.to_string())?;
+            if diag() && prev_buffer != Some(b.buffer) {
+                eprintln!(
+                    "[diag] buffer 重建 {pw}x{ph} scale={} pool={} buffer={}",
+                    scale, b.pool, b.buffer
+                );
+            }
+        }
 
         let mut px = vec![PremultipliedRgbaColor::default(); (pw * ph) as usize];
         let mut rendered = false;
@@ -704,7 +677,7 @@ impl Win {
         // 看上去特别像「主题读错了」，其实只是通道顺序。
         let pixels: Vec<u32> = px.iter().map(|p| crate::ui_slint::to_argb(*p)).collect();
         let buffer = {
-            let b = self.buf.as_mut().expect("ensure_buf 之后一定有");
+            let b = self.buf.as_mut().expect("ShmBuffer::ensure 之后一定有");
             b.shm.upload(&pixels);
             b.buffer
         };

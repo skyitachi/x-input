@@ -19,7 +19,6 @@ use crate::ui_slint;
 use crate::wire::{self, Conn, Incoming, DISPLAY_ID};
 use crate::zh;
 
-const SHM_FORMAT_ARGB8888: u32 = 0;
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
@@ -55,14 +54,6 @@ impl Frontend {
             _ => None,
         }
     }
-}
-
-struct Buffer {
-    shm: Shm,
-    pool: u32,
-    buffer: u32,
-    w: i32,
-    h: i32,
 }
 
 pub(crate) struct Xime {
@@ -126,7 +117,7 @@ pub(crate) struct Xime {
     sync_cb: u32,
     /// 扫描完发现没有任何输入法席位：退出码 1，避免静默占着单实例锁
     pub(crate) no_seat: bool,
-    buf: Option<Buffer>,
+    buf: Option<xime_wl::ShmBuffer>,
     visible: bool,
     done_serial: u32,
     /// 与 DBus / IBus 共用的输入会话状态（engine / en / page / sensitive / shift_pending / per-app 覆盖）
@@ -1298,42 +1289,6 @@ impl Xime {
         Ok(())
     }
 
-    fn ensure_buffer(&mut self, w: i32, h: i32) -> std::io::Result<()> {
-        if let Some(b) = &self.buf {
-            if b.w == w && b.h == h {
-                return Ok(());
-            }
-        }
-        if let Some(b) = self.buf.take() {
-            proto::buffer_destroy(&mut self.conn, b.buffer)?;
-            proto::pool_destroy(&mut self.conn, b.pool)?;
-        }
-        let size = (w as usize) * (h as usize) * 4;
-        let shm = Shm::new("xime-popup", size)?;
-        let fd = shm.fd;
-        let pool = self.conn.alloc_id();
-        proto::create_pool(&mut self.conn, self.shm_global, pool, fd, size as i32)?;
-        let buffer = self.conn.alloc_id();
-        proto::pool_create_buffer(
-            &mut self.conn,
-            pool,
-            buffer,
-            0,
-            w,
-            h,
-            w * 4,
-            SHM_FORMAT_ARGB8888,
-        )?;
-        self.buf = Some(Buffer {
-            shm,
-            pool,
-            buffer,
-            w,
-            h,
-        });
-        Ok(())
-    }
-
     fn popup_update(&mut self, cands: &[String], mode: popup::Mode) -> std::io::Result<()> {
         if self.popup_surf == 0 {
             return Ok(());
@@ -1388,8 +1343,15 @@ impl Xime {
             }
         };
 
-        self.ensure_buffer(w, h)?;
-        if let Some(b) = &mut self.buf {
+        {
+            let b = xime_wl::ShmBuffer::ensure(
+                &mut self.buf,
+                &mut self.conn,
+                self.shm_global,
+                "xime-popup",
+                w,
+                h,
+            )?;
             b.shm.upload(&pixels);
         }
         if let Some(b) = &self.buf {

@@ -26,7 +26,6 @@ use std::time::Duration;
 use crate::popup::{self, Mode, Style};
 use crate::proto;
 use crate::render::Canvas;
-use crate::shm::Shm;
 use crate::ui_slint::SlintUi;
 use crate::wire::{Conn, Incoming, DISPLAY_ID};
 
@@ -46,8 +45,6 @@ const MIN_CURSOR_H: i32 = 16;
 const MAX_ITEMS: usize = 9;
 /// 与屏幕边缘至少留这么多
 const EDGE: i32 = 8;
-/// wl_shm 的 argb8888
-const SHM_FORMAT_ARGB8888: u32 = 0;
 /// 命名空间：`hyprctl layers` / `swaymsg -t get_tree` 里能一眼认出是谁
 const NAMESPACE: &str = "xime-popup";
 
@@ -172,14 +169,6 @@ struct Frame {
     pixels: Vec<u32>,
 }
 
-struct Buf {
-    shm: Shm,
-    pool: u32,
-    buffer: u32,
-    w: i32,
-    h: i32,
-}
-
 struct Win {
     conn: Conn,
     reg: u32,
@@ -204,7 +193,7 @@ struct Win {
     last_size: (i32, i32),
     /// 等 configure 期间暂存的这一帧
     pending: Option<Frame>,
-    buf: Option<Buf>,
+    buf: Option<xime_wl::ShmBuffer>,
     mapped: bool,
     /// Slint 离屏渲染器；`XIME_POPUP_RENDER=canvas` 时置 None 走位图图集
     ui: Option<SlintUi>,
@@ -444,7 +433,7 @@ impl Win {
                     self.configured = false;
                     self.last_size = (0, 0);
                     self.pending = None;
-                    self.buf = None;
+                    let _ = xime_wl::ShmBuffer::destroy(&mut self.buf, &mut self.conn);
                 }
                 _ => {}
             }
@@ -536,8 +525,16 @@ impl Win {
         if let Some(serial) = self.need_ack.take() {
             proto::layer_ack(&mut self.conn, self.ls, serial).map_err(|e| e.to_string())?;
         }
-        self.ensure_buffer(f.pw, f.ph)?;
-        if let Some(b) = &mut self.buf {
+        {
+            let b = xime_wl::ShmBuffer::ensure(
+                &mut self.buf,
+                &mut self.conn,
+                self.shm_global,
+                "xime-layer-popup",
+                f.pw,
+                f.ph,
+            )
+            .map_err(|e| e.to_string())?;
             b.shm.upload(&f.pixels);
         }
         proto::layer_set_size(&mut self.conn, self.ls, f.lw as u32, f.lh as u32)
@@ -671,7 +668,7 @@ impl Win {
             self.ls = 0;
             self.surf = 0;
             self.mapped = false;
-            self.buf = None;
+            let _ = xime_wl::ShmBuffer::destroy(&mut self.buf, &mut self.conn);
         }
         let out_id = self.outputs[out_idx].id;
         let surf = self.conn.alloc_id();
@@ -714,35 +711,4 @@ impl Win {
         Ok(())
     }
 
-    fn ensure_buffer(&mut self, w: i32, h: i32) -> Result<(), String> {
-        if let Some(b) = &self.buf {
-            if b.w == w && b.h == h {
-                return Ok(());
-            }
-        }
-        if let Some(b) = self.buf.take() {
-            let _ = proto::buffer_destroy(&mut self.conn, b.buffer);
-            let _ = proto::pool_destroy(&mut self.conn, b.pool);
-        }
-        let size = (w as usize) * (h as usize) * 4;
-        let shm = Shm::new("xime-layer-popup", size).map_err(|e| e.to_string())?;
-        let fd = shm.fd;
-        let pool = self.conn.alloc_id();
-        proto::create_pool(&mut self.conn, self.shm_global, pool, fd, size as i32)
-            .map_err(|e| e.to_string())?;
-        let buffer = self.conn.alloc_id();
-        proto::pool_create_buffer(
-            &mut self.conn,
-            pool,
-            buffer,
-            0,
-            w,
-            h,
-            w * 4,
-            SHM_FORMAT_ARGB8888,
-        )
-        .map_err(|e| e.to_string())?;
-        self.buf = Some(Buf { shm, pool, buffer, w, h });
-        Ok(())
-    }
 }
