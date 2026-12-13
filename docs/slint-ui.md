@@ -173,3 +173,55 @@ DBus 前端的自绘候选窗有两条后端，渲染链相同：`src/layer_popu
 只作为显式 opt-out，回退到构建期烘焙的 8bpp 字形图集（`render::Canvas`，固定 18px）；
 Slint 平台初始化失败时也会自动回退。因此两条路都不再需要开关就能获得与 Wayland
 一致的形态、配色、序号和 HiDPI 缩放。
+
+## 10. 备选评估：gpui（2026-12，0.3.0）
+
+结论先给：**Wayland 主路径接不了，X11 回退路径技术上可行但不值得**。下面是源码级依据
+（crates.io 上的 `gpui` 0.3.0 / `gpui_platform_linux` 0.3.0，Apache-2.0，2026-12-09 发布）。
+
+### 10.1 它确实比预期强的地方
+
+- 有 layer-shell：`WindowKind::LayerShell(LayerShellOptions)`，带 `namespace / layer /
+  anchor / margin / exclusive_zone / keyboard_interactivity`，还专门导出
+  `LayerShellNotSupportedError`（`gpui/src/platform/layer_shell.rs`）。
+- 有 override-redirect：X11 后端 `override_redirect((kind == WindowKind::PopUp) as u32)`
+  （`gpui_platform_linux/src/linux/x11/window.rs:518`），即 X11 候选窗能客户端定位。
+- 尺寸可变：layer 窗口的 `resize()` 走 `set_size` + `commit` 再等 configure，和 xime
+  现在的约束一致。
+
+### 10.2 三个劝退点
+
+**① 位置不能动，而候选窗每个键都要跟着光标走。**
+`LayerShellOptions.margin` 只在创建路径里 `set_margin` 一次（`linux/wayland/window.rs:192`），
+运行期没有改 margin 的 API。而 xime 是「一次建面、每帧 `layer_set_margin`」
+（`crates/xime-wl/src/proto.rs` request 3，`src/layer_popup.rs:560`）。换成 gpui 就得
+每次光标移动销毁并重建 layer surface —— 每次重建都要 configure 往返，正是本项目
+记过的坑（尺寸变都要 set_size → configure → ack → 挂缓冲）。代价是每键一次窗口重建。
+
+**② 会抢 `WAYLAND_SOCKET`。**
+gpui 后端 `take_wayland_socket_from_environment()` 会把 `WAYLAND_SOCKET` 里的 fd 取走
+并 `remove_var`（`linux/wayland/client.rs:212`）。这个 fd 在 KDE 下就是合成器传来的
+**输入法席位**，xime 必须独占（所以 `Conn::connect_client()` 刻意忽略它另开连接）。
+同进程嵌入要么抢走席位，要么依赖「先取 fd 再 remove_var」的时序 hack。
+
+**③ 只有 GPU 渲染，没有软件光栅。**
+生产路径是 `gpui_renderer_wgpu`（wgpu 31），headless 平台的 `draw()` 是空实现
+（`linux/headless/window.rs:193 fn draw(&self, _scene: &Scene) {}`），拿不到可复用的
+CPU 位图。Slint 的 `renderer-software` 恰好提供这一层，候选条 200×30 用它足够；
+换 gpui 等于为了几十个像素引入 Vulkan/GL 上下文，无 GPU 的虚拟机（llvmpipe 或直接
+初始化失败）首帧还要多几十毫秒。
+
+### 10.3 另外两笔账
+
+- 依赖：xime 现在 `Cargo.lock` 481 个包、release 二进制约 10 MB。gpui 这条链要加
+  wgpu（naga/ash/gpu-allocator）、accesskit、`oo7`（Secret Service）、notify-rust、
+  calloop、zed-xim 等，与「单包、无 keyring/portal 依赖」的定位冲突。
+- 范式：gpui 是「App 独占主线程 + Entity/Element 树」，xime 是阻塞 poll 的协议循环；
+  `ui_slint.rs` 1025 行要重写成 element 树，还得跨线程把每次按键的变化推给 UI 线程。
+
+### 10.4 如果非要做，成本最低的两个入口
+
+| 入口 | 工作量 | 局限 |
+|---|---|---|
+| 只换 `x11_popup.rs` 的绘制（`WindowKind::PopUp`） | 中：一个后端、无 layer-shell 约束 | 只覆盖 X11 会话回退路径 |
+| 给上游补 `Window::set_layer_margin()` 再回来用 | 小（上游）+ 等版本 | 依赖 gpui 0.3.x 的演进节奏；仍需解决 ②③ |
