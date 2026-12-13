@@ -206,7 +206,9 @@ impl SettingsDoc {
         }
 
         let mut text = self.original.clone();
-        let base = Settings::default();
+        // 与打开面板时的基线比较，而不是与内置默认值比较：否则「删空 [apps]」
+        // 或「把布局改回默认横排」这类操作会被误判为无变化，不写回 config.ini。
+        let base = self.baseline.clone();
 
         // 主题要写回「名字」而不是解析后的结构（写 `light` 而不是一整张颜色表）
         if self.settings.layout != base.layout {
@@ -286,7 +288,11 @@ fn decode_rows(s: &str) -> Vec<Vec<String>> {
 /// 规则：程序名非空、不含空白（空格会跟 ini 的 `=` 分隔打架）；
 /// 中英列只认 zh/en 及其同义词，与 `config::apply` 的解析保持一致。
 fn parse_app_table(rows: &[Vec<String>]) -> Result<Vec<AppRule>, String> {
-    let mut out = Vec::new();
+    use std::collections::BTreeMap;
+
+    // BTreeMap 天然按 pattern 排序，且后写入覆盖先写入：同一程序反复添加
+    // 只保留最后一条规则，不会在 config.ini 里写出两行冲突配置。
+    let mut out: BTreeMap<String, bool> = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
         let pattern = row.first().map(|s| s.trim()).unwrap_or("");
         let mode = row.get(1).map(|s| s.trim()).unwrap_or("");
@@ -306,15 +312,12 @@ fn parse_app_table(rows: &[Vec<String>]) -> Result<Vec<AppRule>, String> {
             "en" | "english" | "英" | "英文" => false,
             other => return Err(format!("第 {} 行：中英只能是 zh 或 en，收到 {other}", i + 1)),
         };
-        out.push(AppRule {
-            pattern: pattern.to_ascii_lowercase(),
-            chinese,
-        });
+        out.insert(pattern.to_ascii_lowercase(), chinese);
     }
-    // 与 config::apply 一致：按 pattern 排序，输出稳定。匹配本身靠具体度，
-    // 不靠顺序（见 AppRule::specificity）。
-    out.sort_by(|a, b| a.pattern.cmp(&b.pattern));
-    Ok(out)
+    Ok(out
+        .into_iter()
+        .map(|(pattern, chinese)| AppRule { pattern, chinese })
+        .collect())
 }
 
 /// 生成 `[apps]` 段的正文（不含段头）。
@@ -511,5 +514,42 @@ mod tests {
         assert_eq!(apps.len(), 2);
         assert_eq!(apps[0].pattern, "kate", "应当按程序名排序");
         assert!(apps[1].chinese);
+    }
+
+    #[test]
+    fn parse_app_table_deduplicates_pattern_keeping_latest_mode() {
+        let rows = vec![
+            vec!["Konsole".into(), "en".into()],
+            vec!["konsole".into(), "zh".into()],
+        ];
+        let apps = parse_app_table(&rows).unwrap();
+        assert_eq!(apps.len(), 1, "同一程序名不应产生重复规则");
+        assert_eq!(apps[0].pattern, "konsole");
+        assert!(apps[0].chinese, "后写入的模式应覆盖先写入的");
+    }
+
+    #[test]
+    fn save_writes_back_removed_apps_against_baseline() {
+        let dir = std::env::temp_dir().join(format!(
+            "xime-save-baseline-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        let original = "[apps]\nkonsole = en\n";
+        std::fs::write(&path, original).unwrap();
+
+        let mut doc = SettingsDoc::from_text(path.clone(), original);
+        doc.set(id::APPS, Value::Table(Vec::new())).unwrap();
+        assert!(doc.is_dirty());
+        doc.save().unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !written.contains("konsole"),
+            "删空 [apps] 必须写回 config.ini，实际内容：\n{written}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
