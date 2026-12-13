@@ -47,3 +47,87 @@ pub fn write(chinese: bool) {
         let _ = fs::rename(&tmp, &p);
     }
 }
+
+/// 状态文件指纹：mtime（秒 + 纳秒）、大小、inode；不存在时用固定哨兵。
+///
+/// `Global::sync_shared_changed()` 每键只做一次 `stat`，指纹没变就不再
+/// `open + read` 文件。
+pub fn stamp() -> u64 {
+    match path() {
+        Some(p) => stamp_path(&p),
+        None => 0,
+    }
+}
+
+fn stamp_path(p: &std::path::Path) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(FNV_PRIME);
+    };
+    match fs::metadata(p) {
+        Ok(md) => {
+            mix(1);
+            let (secs, nanos) = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos() as u64))
+                .unwrap_or((0, 0));
+            mix(secs);
+            mix(nanos);
+            mix(md.len());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                mix(md.ino());
+            }
+        }
+        Err(_) => {
+            mix(0x9e37_79b9_7f4a_7c15);
+            mix(0);
+        }
+    }
+    h
+}
+
+/// 删除共享状态文件。会话退出或显式重置时用。
+pub fn clear() {
+    if let Some(p) = path() {
+        let _ = fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn im_state_stamp_changes_on_write_and_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "xime-im-state-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("xime-im-state");
+
+        let missing = stamp_path(&p);
+        fs::write(&p, "zh").unwrap();
+        let zh = stamp_path(&p);
+        assert_ne!(missing, zh, "文件出现必须改变指纹");
+
+        // 与 write() 一样走 tmp -> rename，内容等长（en/zh）。
+        let tmp = dir.join("xime-im-state.tmp");
+        fs::write(&tmp, "en").unwrap();
+        fs::rename(&tmp, &p).unwrap();
+        let en = stamp_path(&p);
+        assert_ne!(zh, en, "同秒等长改写必须改变指纹");
+
+        fs::remove_file(&p).unwrap();
+        assert_eq!(stamp_path(&p), missing, "删除后应回到缺失哨兵");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

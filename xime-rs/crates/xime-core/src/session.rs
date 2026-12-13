@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::en;
 use crate::engine::Engine;
@@ -127,6 +128,10 @@ pub struct GlobalInner {
     /// 最近聚焦的输入上下文是否带 per-app 覆盖（`None`=跟随全局）。
     /// 状态栏 / 候选窗模式显示读它，保证「焦点在哪个应用就显示哪个模式」。
     pub active_override: Option<bool>,
+    /// 上次读 `xime-im-state` 时看到的指纹。
+    pub im_state_stamp: u64,
+    /// 上次检查 `xime-im-state` 的时间（500ms 热路径节流）。
+    pub im_state_checked: Option<Instant>,
 }
 
 /// 英文态的前缀补全是否开启（`XIME_EN_COMPLETION=1` 时恢复旧行为）。
@@ -171,6 +176,8 @@ impl Global {
                 osd_gen: 0,
                 last_rect: None,
                 active_override: None,
+                im_state_stamp: crate::im_state::stamp(),
+                im_state_checked: None,
             }),
         })
     }
@@ -356,6 +363,10 @@ impl Global {
         };
         // 锁内只做纯内存计算：写文件放在锁外，避免阻塞另一前端按键。
         crate::im_state::write(zh);
+        // 自己刚写完，刷新指纹，避免下一次 sync_shared_changed 误判为外部变更。
+        if let Ok(mut g) = self.inner.lock() {
+            g.im_state_stamp = crate::im_state::stamp();
+        }
         if verbose {
             eprintln!("{tag}: 切到 {name}（{}）", if zh { "中文" } else { "英文" });
         }
@@ -381,6 +392,9 @@ impl Global {
         };
         // 同步给其它前端，避免各自漂移。写文件放在锁外。
         crate::im_state::write(now);
+        if let Ok(mut g) = self.inner.lock() {
+            g.im_state_stamp = crate::im_state::stamp();
+        }
         if verbose {
             eprintln!("{tag}: 切换为{}", if now { "中文" } else { "英文" });
         }
@@ -408,6 +422,34 @@ impl Global {
     ///
     /// `--both` 同进程下 Wayland 前端需要这个返回值来决定是否清空组字状态。
     pub fn sync_shared_changed(&self) -> Option<bool> {
+        // 500ms 节流：按键热路径不再每次都 open+read，最多两秒一次也不影响手感。
+        {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
+            let now = Instant::now();
+            if let Some(last) = g.im_state_checked {
+                if now.duration_since(last).as_millis() < 500 {
+                    return None;
+                }
+            }
+            g.im_state_checked = Some(now);
+        }
+
+        // stat 在锁外；指纹没变就不读文件。
+        let stamp = crate::im_state::stamp();
+        {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
+            if g.im_state_stamp == stamp {
+                return None;
+            }
+            g.im_state_stamp = stamp;
+        }
+
         let zh = crate::im_state::read()?;
         let (verbose, tag) = {
             let mut g = match self.inner.lock() {
