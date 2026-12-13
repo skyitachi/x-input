@@ -39,11 +39,18 @@ else
 fi
 OUT="$OUTDIR/xime-$VERSION-1-$ARCH.pkg.tar.$EXT"
 
-mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/doc/xime" \
+mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/xime" "$STAGE/usr/share/doc/xime" \
          "$STAGE/usr/share/applications" "$STAGE/etc/xdg/autostart" \
          "$STAGE/usr/lib/systemd/user" "$STAGE/usr/share/ibus/component" "$OUTDIR"
 
 install -m 755 "$BIN" "$STAGE/usr/bin/xime"
+# 运行时只读 mmap 数据（与二进制解耦，多进程共享页缓存）
+for f in dict.bin val_map.bin ngram.bin en.bin zh.bin atlas.bin \
+         emoji.bin emoji-keys.bin emoji-vs16.bin emoji-vec.bin; do
+    if [ -f "data/$f" ]; then
+        install -m 644 "data/$f" "$STAGE/usr/share/xime/$f"
+    fi
+done
 install -m 755 packaging/xime-both "$STAGE/usr/bin/xime-both"
 install -m 755 packaging/xime-setup "$STAGE/usr/bin/xime-setup"
 install -m 755 packaging/xime-switch "$STAGE/usr/bin/xime-switch"

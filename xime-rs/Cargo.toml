@@ -2,7 +2,13 @@
 name = "xime"
 version = "0.4.0"
 edition = "2021"
-description = "Wayland 原生中文输入法（纯 Rust，静态链接）"
+description = "Wayland 原生中文输入法（纯 Rust）"
+
+[features]
+default = []
+# 将 46MB data/*.bin 直接 include_bytes! 内嵌进可执行文件（单文件便携构建用）。
+# 默认关闭：运行时从数据目录只读 mmap，二进制从 ~55MB 降回 ~9MB，多进程共享 OS 页缓存。
+embed-data = []
 
 [dependencies]
 libc = "0.2"

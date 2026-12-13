@@ -6,8 +6,6 @@
 
 use std::sync::OnceLock;
 
-static RAW: &[u8] = include_bytes!("../data/atlas.bin");
-
 const MAGIC: &[u8; 8] = b"XIMEAT01";
 const HDR: usize = 32;
 const GLYPH_SIZE: usize = 8;
@@ -33,19 +31,20 @@ pub struct Atlas {
 
 impl Atlas {
     fn parse() -> Atlas {
-        assert!(RAW.len() > HDR, "图集文件被截断");
-        assert_eq!(&RAW[0..8], MAGIC, "图集文件标记不匹配，请重新执行 make font");
+        let raw = crate::data::atlas();
+        assert!(raw.len() > HDR, "图集文件被截断");
+        assert_eq!(&raw[0..8], MAGIC, "图集文件标记不匹配，请重新执行 make font");
 
-        let cell_w = rd32(RAW, 8) as i32;
-        let cell_h = rd32(RAW, 12) as i32;
-        let cols = rd32(RAW, 16) as i32;
-        let baseline = rd32(RAW, 20) as i32;
-        let font_px = rd32(RAW, 24) as i32;
-        let n = rd32(RAW, 28) as usize;
+        let cell_w = rd32(raw, 8) as i32;
+        let cell_h = rd32(raw, 12) as i32;
+        let cols = rd32(raw, 16) as i32;
+        let baseline = rd32(raw, 20) as i32;
+        let font_px = rd32(raw, 24) as i32;
+        let n = rd32(raw, 28) as usize;
 
         let goff = HDR;
-        let glyphs = &RAW[goff..goff + n * GLYPH_SIZE];
-        let pixels = &RAW[goff + n * GLYPH_SIZE..];
+        let glyphs = &raw[goff..goff + n * GLYPH_SIZE];
+        let pixels = &raw[goff + n * GLYPH_SIZE..];
 
         Atlas {
             cell_w,

@@ -338,12 +338,15 @@ KDE 与 GNOME 为什么非得装东西：两家都不允许普通进程知道焦
 
 ```
 src/
-├── main.rs     事件循环、按键路由、提交/回注、候选窗生命周期
+├── main.rs     命令行入口路由
+├── cli.rs      命令行参数解析、诊断检查（--check/--probe）、离屏渲染探针与微基准
+├── wayland.rs  Wayland 原生前端（v1/v2 协议、键盘抓取与回注、候选窗生命周期）
+├── data.rs     只读数据加载层：默认外部 mmap（/usr/share/xime 等），可选 embed-data 内嵌
 ├── wire.rs     Wayland wire 协议：连接、编解码、fd 传递（SCM_RIGHTS）
 ├── proto.rs    协议请求构造（每个函数对应 XML 里一个 request，opcode 标注来源）
 ├── keymap.rs   XKB keymap 文本解析 → keycode/keysym 表（替代 libxkbcommon）
-├── dict.rs     词库：include_bytes! 零拷贝 + 二分查找 + O(1) 长度过滤
-├── engine.rs   N-best 解码器
+├── dict.rs     词库：只读 mmap 零拷贝 + 二分查找 + O(1) 长度过滤
+├── engine.rs   N-best 解码器（进程级共享 Decoder 缓存 + 轻量级每上下文 Engine 会话态）
 ├── ngram.rs    三元语言模型：KN 回退链 + 上下文预热（Ctx）
 ├── fuzzy.rs    模糊音与拼写错：音节表 + 音节级替换 + 编辑距离 1
 ├── render.rs   软光栅：圆角矩形 + 字形 alpha 叠加 + 彩色 emoji 合成 + BMP 输出
@@ -353,11 +356,12 @@ src/
 ├── popup.rs    候选条布局与配色
 ├── en.rs       英文前缀补全：字母序二分 + 词频排序
 ├── zh.rs       简繁转换：单字映射 + 词级例外 + 词条可见性
-├── session.rs  三个前端共用的按键状态机（中英状态、组字串、翻页、共享状态文件）
+├── session.rs  三个前端（Wayland / DBus / IBus）共用的输入会话状态机
 ├── fcitx_dbus.rs  DBus 前端：冒充 fcitx5 守护进程（`--dbus`）
 ├── ibus.rs     IBus 前端：Factory/Engine 对象 + IBUS_ADDRESS 解析（`--ibus`）
 ├── layer_popup.rs  DBus 前端的自绘候选窗：layer-shell overlay（独立 Wayland 连接）
 ├── x11_popup.rs    DBus 前端的自绘候选窗：X11 override-redirect（X11 会话 / 回退）
+├── settings/   独立设置界面（schema → model → form → view trait → Slint）
 └── shm.rs      memfd + mmap 提供 wl_shm 像素内存
 data/
 ├── dict.bin    35.2 万词条（10.5MB）
@@ -375,8 +379,9 @@ data/
 └── hant-chars.txt  繁体字符集（供 mkfont 烘焙字形）
 ```
 
-数据在**构建期**烘焙成二进制，运行时用 `include_bytes!` 映射进只读段：
-不解析、不分配、不依赖 fontconfig/freetype，也不携带 TTF 文件。
+数据在**构建期**烘焙成二进制（约 46MB），默认安装到 `/usr/share/xime/`（或 `~/.local/share/xime/`），
+运行时通过 `src/data.rs` 只读 `mmap` 零拷贝加载、多进程共享内核页缓存（开发期自动回退到源码 `data/` 目录，
+也支持 `XIME_DATA_DIR` 覆盖）。如需单文件便携构建，可编译时启用 `--features embed-data` 切回 `include_bytes!`。
 
 ### 3.1 彩色 emoji
 

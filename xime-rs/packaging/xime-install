@@ -21,6 +21,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 PREFIX=${PREFIX:-${HOME}/.local}
 BINDIR="$PREFIX/bin"
+DATADIR="$PREFIX/share/xime"
 BUILT="target/release/xime"
 DESKTOP="${XIME_DESKTOP:-${HOME}/.local/share/applications/xime.desktop}"
 
@@ -56,10 +57,12 @@ while [ $# -gt 0 ]; do
             [ $# -gt 0 ] || { say "--prefix 需要参数" >&2; exit 2; }
             PREFIX=$1
             BINDIR="$PREFIX/bin"
+            DATADIR="$PREFIX/share/xime"
             ;;
         --prefix=*)
             PREFIX=${1#--prefix=}
             BINDIR="$PREFIX/bin"
+            DATADIR="$PREFIX/share/xime"
             ;;
         --fix-desktop) fix_desktop=1 ;;
         --dry-run) dry=1 ;;
@@ -97,6 +100,17 @@ fi
 
 say "安装到 $BINDIR ..."
 run install -m 755 "$BUILT" "$BINDIR/xime"
+
+# 同步安装只读数据文件到 $PREFIX/share/xime（与 <exe>/../share/xime 查找规则对齐）
+if [ ! -d "$DATADIR" ]; then
+    run mkdir -p "$DATADIR"
+fi
+for f in dict.bin val_map.bin ngram.bin en.bin zh.bin atlas.bin \
+         emoji.bin emoji-keys.bin emoji-vs16.bin emoji-vec.bin; do
+    if [ -f "data/$f" ]; then
+        run install -m 644 "data/$f" "$DATADIR/$f"
+    fi
+done
 
 # 脚本与二进制必须同源：xime-switch 认路径、xime-setup 写 .desktop 的 Exec、
 # xime-both 负责双进程拉起，版本错开会出现「切换成功但 Exec 指向别处」这类难查的错位。

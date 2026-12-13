@@ -31,18 +31,41 @@ pub(crate) const ST_CTRL: u32 = 1 << 2;
 #[allow(dead_code)]
 pub(crate) const ST_ALT: u32 = 1 << 3;
 
-/// X11 keysym
+/// X11 keysym（与 keymap 复用同一套常量，避免重复定义）
 pub(crate) const KS_SPACE: u32 = 0x20;
-pub(crate) const KS_BACKSPACE: u32 = 0xFF08;
-pub(crate) const KS_RETURN: u32 = 0xFF0D;
-pub(crate) const KS_ESCAPE: u32 = 0xFF1B;
-pub(crate) const KS_SHIFT_L: u32 = 0xFFE1;
-pub(crate) const KS_SHIFT_R: u32 = 0xFFE2;
-/// 翻页键：`-` / `=` 与 PageUp / PageDown（fcitx5 拼音的默认绑定）
-pub(crate) const KS_MINUS: u32 = 0x2D;
-pub(crate) const KS_EQUAL: u32 = 0x3D;
-pub(crate) const KS_PAGE_UP: u32 = 0xFF55;
-pub(crate) const KS_PAGE_DOWN: u32 = 0xFF56;
+pub(crate) use crate::keymap::{
+    KS_BACKSPACE, KS_DOWN, KS_EQUAL, KS_ESCAPE, KS_MINUS, KS_PAGE_DOWN, KS_PAGE_UP, KS_RETURN,
+    KS_SHIFT_L, KS_SHIFT_R, KS_UP,
+};
+
+/// 候选按页切片的 `[start, end)`。`page` 越界时收在 `total`（空切片）。
+pub(crate) fn page_range(total: usize, page: usize, page_size: usize) -> (usize, usize) {
+    let start = (page * page_size).min(total);
+    let end = (start + page_size).min(total);
+    (start, end)
+}
+
+/// keysym → 中文标点。三个前端共用同一张表，避免一个全角一个半角。
+pub(crate) fn punct_of(sym: u32) -> Option<&'static str> {
+    Some(match sym {
+        0x2c => "，",
+        0x2e => "。",
+        0x3f => "？",
+        0x21 => "！",
+        0x3a => "：",
+        0x3b => "；",
+        0x28 => "（",
+        0x29 => "）",
+        0x5b => "【",
+        0x5d => "】",
+        0x3c => "《",
+        0x3e => "》",
+        0x2f => "、",
+        0x22 => "“”",
+        0x27 => "’",
+        _ => return None,
+    })
+}
 
 /// 候选窗排版：2 = 水平排列（Phase 0.5 实测微信能正确渲染）
 pub(crate) const LAYOUT_HORIZONTAL: i32 = 2;
@@ -480,6 +503,23 @@ pub(crate) struct CtxInner {
 }
 
 impl CtxInner {
+    pub(crate) fn new(variant: Variant) -> CtxInner {
+        let mut engine = Engine::new();
+        engine.set_variant(variant);
+        CtxInner {
+            engine,
+            en: en::EnEngine::new(),
+            page: 0,
+            focused: false,
+            sensitive: false,
+            shift_pending: false,
+            last_consumed: false,
+            cursor: None,
+            chinese_override: None,
+            program: None,
+        }
+    }
+
     /// 两个引擎互斥，切换中英 / 放弃组字时一起清，避免残留串串味
     pub(crate) fn reset_all(&mut self) {
         self.engine.reset();
@@ -492,16 +532,44 @@ impl CtxInner {
 // 按键处理
 // ---------------------------------------------------------------------------
 
-/// 中文模式的按键处理：组字、候选、翻页
+/// 中文模式的按键处理：组字、候选、翻页（DBus / IBus 使用默认每页 9 条、回车上屏首选）
 pub(crate) fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
+    key_zh_with(st, keyval, PAGE_SIZE, false)
+}
+
+/// 中文模式的可参数化按键处理，供三前端共用：
+/// - `page_size`：每页候选数（DBus/IBus 固定 9；Wayland 按候选窗形态 6 或 9）
+/// - `enter_raw`：回车是否上屏原始拼音（Wayland 沿用回车提交原拼音的习惯；DBus/IBus 回车提交首选）
+pub(crate) fn key_zh_with(
+    st: &mut CtxInner,
+    keyval: u32,
+    page_size: usize,
+    enter_raw: bool,
+) -> Outcome {
     let composing = st.engine.active();
 
     if composing {
         match keyval {
-            // 空格 / 回车：提交当前页首候选
-            KS_SPACE | KS_RETURN => {
-                let text = pick(st.page * PAGE_SIZE, &st.engine.cands)
+            // 空格：提交当前页首候选
+            KS_SPACE => {
+                let text = pick(st.page * page_size, &st.engine.cands)
                     .unwrap_or_else(|| st.engine.input.clone());
+                st.engine.reset();
+                st.page = 0;
+                return Outcome {
+                    consumed: true,
+                    commit: Some(text),
+                    ui: Some(Snapshot::empty()),
+                };
+            }
+            // 回车：按前端约定提交原始拼音或当前页首候选
+            KS_RETURN => {
+                let text = if enter_raw {
+                    st.engine.input.clone()
+                } else {
+                    pick(st.page * page_size, &st.engine.cands)
+                        .unwrap_or_else(|| st.engine.input.clone())
+                };
                 st.engine.reset();
                 st.page = 0;
                 return Outcome {
@@ -526,39 +594,42 @@ pub(crate) fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
                 return Outcome {
                     consumed: true,
                     commit: None,
-                    ui: Some(snapshot(st)),
+                    ui: Some(snapshot_with(st, page_size)),
                 };
             }
             // 翻页：到边界就吞键不动作（与 fcitx5 一致，不会把 - 漏给应用）
-            KS_MINUS | KS_PAGE_UP => {
+            KS_MINUS | KS_PAGE_UP | KS_UP => {
                 st.page = st.page.saturating_sub(1);
                 return Outcome {
                     consumed: true,
                     commit: None,
-                    ui: Some(snapshot(st)),
+                    ui: Some(snapshot_with(st, page_size)),
                 };
             }
-            KS_EQUAL | KS_PAGE_DOWN => {
-                if (st.page + 1) * PAGE_SIZE < st.engine.cands.len() {
+            KS_EQUAL | KS_PAGE_DOWN | KS_DOWN => {
+                if (st.page + 1) * page_size < st.engine.cands.len() {
                     st.page += 1;
                 }
                 return Outcome {
                     consumed: true,
                     commit: None,
-                    ui: Some(snapshot(st)),
+                    ui: Some(snapshot_with(st, page_size)),
                 };
             }
             // 数字 1-9 选词：序号按当前页算，不是全局序号
             0x31..=0x39 => {
-                let idx = st.page * PAGE_SIZE + (keyval - 0x31) as usize;
-                if let Some(w) = pick(idx, &st.engine.cands) {
-                    st.engine.reset();
-                    st.page = 0;
-                    return Outcome {
-                        consumed: true,
-                        commit: Some(w),
-                        ui: Some(Snapshot::empty()),
-                    };
+                let in_page = (keyval - 0x31) as usize;
+                let idx = st.page * page_size + in_page;
+                if in_page < page_size {
+                    if let Some(w) = pick(idx, &st.engine.cands) {
+                        st.engine.reset();
+                        st.page = 0;
+                        return Outcome {
+                            consumed: true,
+                            commit: Some(w),
+                            ui: Some(Snapshot::empty()),
+                        };
+                    }
                 }
                 // 超出候选范围：不吞键
                 return Outcome::ignore();
@@ -574,16 +645,16 @@ pub(crate) fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
         return Outcome {
             consumed: true,
             commit: None,
-            ui: Some(snapshot(st)),
+            ui: Some(snapshot_with(st, page_size)),
         };
     }
 
-    // 中文标点：与 Wayland 前端共用同一张映射表，组字中先把候选上屏。
+    // 中文标点：三个前端共用同一张映射表，组字中先把候选上屏。
     // 注意 `-` / `=` / PageUp / PageDown 在上面已作为翻页键处理掉了，
     // 这里不会被误判成标点。
-    if let Some(p) = crate::punct_of(keyval) {
+    if let Some(p) = punct_of(keyval) {
         let cand = if composing {
-            pick(st.page * PAGE_SIZE, &st.engine.cands)
+            pick(st.page * page_size, &st.engine.cands)
                 .unwrap_or_else(|| st.engine.input.clone())
         } else {
             String::new()
@@ -603,6 +674,10 @@ pub(crate) fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
 
 /// 英文模式的按键处理：前缀补全 + 候选窗，与中文共用同一套 UI 流程
 pub(crate) fn key_en(st: &mut CtxInner, keyval: u32, state: u32) -> Outcome {
+    key_en_with(st, keyval, state, PAGE_SIZE)
+}
+
+pub(crate) fn key_en_with(st: &mut CtxInner, keyval: u32, state: u32, cap: usize) -> Outcome {
     if st.en.active() {
         match keyval {
             // 空格确认补全，但空格本身不吞——「hel␣」应得到「hello␣」
@@ -637,23 +712,25 @@ pub(crate) fn key_en(st: &mut CtxInner, keyval: u32, state: u32) -> Outcome {
                 };
             }
             KS_BACKSPACE => {
-                st.en.backspace(PAGE_SIZE);
+                st.en.backspace(cap);
                 return Outcome {
                     consumed: true,
                     commit: None,
-                    ui: Some(snapshot(st)),
+                    ui: Some(snapshot_with(st, cap)),
                 };
             }
             0x31..=0x39 => {
                 let idx = (keyval - 0x31) as usize;
-                if let Some(w) = pick(idx, &st.en.cands) {
-                    st.en.reset();
-                    st.page = 0;
-                    return Outcome {
-                        consumed: true,
-                        commit: Some(w),
-                        ui: Some(Snapshot::empty()),
-                    };
+                if idx < cap {
+                    if let Some(w) = pick(idx, &st.en.cands) {
+                        st.en.reset();
+                        st.page = 0;
+                        return Outcome {
+                            consumed: true,
+                            commit: Some(w),
+                            ui: Some(Snapshot::empty()),
+                        };
+                    }
                 }
                 return Outcome::ignore();
             }
@@ -663,16 +740,39 @@ pub(crate) fn key_en(st: &mut CtxInner, keyval: u32, state: u32) -> Outcome {
 
     if let Some(c) = char::from_u32(keyval).filter(|c| c.is_ascii_alphabetic()) {
         st.en.set_caps((state & ST_CAPSLOCK) != 0);
-        st.en.push_char(c, PAGE_SIZE);
+        st.en.push_char(c, cap);
         st.page = 0;
         return Outcome {
             consumed: true,
             commit: None,
-            ui: Some(snapshot(st)),
+            ui: Some(snapshot_with(st, cap)),
         };
     }
 
     Outcome::ignore()
+}
+
+/// 提交当前组字的首选候选（中英切换、自检等场景）；经 `pick` 记录上屏历史。
+pub(crate) fn commit_current(st: &mut CtxInner, chinese: bool, page_size: usize) -> Option<String> {
+    let text = if !chinese {
+        if let Some(s) = st.en.cands.first().cloned() {
+            Some(s)
+        } else if st.en.active() {
+            Some(st.en.raw())
+        } else {
+            None
+        }
+    } else if let Some(s) = pick(st.page * page_size, &st.engine.cands) {
+        Some(s)
+    } else if st.engine.active() {
+        Some(st.engine.input.clone())
+    } else {
+        None
+    };
+    if text.is_some() {
+        st.reset_all();
+    }
+    text
 }
 
 pub(crate) fn pick(idx: usize, cands: &[String]) -> Option<String> {
@@ -686,10 +786,13 @@ pub(crate) fn pick(idx: usize, cands: &[String]) -> Option<String> {
 
 /// 取一次 UI 快照。中文按页切片，英文本来就只够一页。
 pub(crate) fn snapshot(st: &CtxInner) -> Snapshot {
+    snapshot_with(st, PAGE_SIZE)
+}
+
+pub(crate) fn snapshot_with(st: &CtxInner, page_size: usize) -> Snapshot {
     if st.engine.active() {
         let total = st.engine.cands.len();
-        let start = (st.page * PAGE_SIZE).min(total);
-        let end = (start + PAGE_SIZE).min(total);
+        let (start, end) = page_range(total, st.page, page_size);
         return Snapshot {
             preedit: st.engine.input.clone(),
             cands: st.engine.cands[start..end].to_vec(),
@@ -729,8 +832,12 @@ pub(crate) fn ascii_letter(keyval: u32) -> Option<char> {
 /// 组字中先按标点的同一约定上屏首候选：大写字母夹在 preedit 中间时，
 /// 落点和顺序取决于客户端，不可控。
 fn commit_upper(st: &mut CtxInner, c: char) -> Outcome {
+    commit_upper_with(st, c, PAGE_SIZE)
+}
+
+pub(crate) fn commit_upper_with(st: &mut CtxInner, c: char, page_size: usize) -> Outcome {
     let head = if st.engine.active() {
-        pick(st.page * PAGE_SIZE, &st.engine.cands).unwrap_or_else(|| st.engine.input.clone())
+        pick(st.page * page_size, &st.engine.cands).unwrap_or_else(|| st.engine.input.clone())
     } else {
         String::new()
     };
@@ -1111,5 +1218,56 @@ mod tests {
         let now2 = toggle_mode(&g, &mut st2);
         assert!(!now2, "全局从中文翻到英文");
         assert!(!g.chinese(), "全局状态应被翻转");
+    }
+
+    /// Wayland 路径共用的 `key_zh_with`：支持每页 6 条、回车上屏原拼音、翻页与页内序号选词。
+    #[test]
+    fn key_zh_with_respects_page_size_and_enter_raw() {
+        crate::dict::init();
+        let mut st = ctx();
+        for ch in "yi".chars() {
+            let out = key_zh_with(&mut st, ch as u32, 6, true);
+            assert!(out.consumed);
+        }
+        assert!(st.engine.cands.len() > 6, "单音节 yi 候选应超过 6 条");
+        let seventh = st.engine.cands[6].clone();
+
+        // 第 0 页下按 7（超过 page_size=6）：不消费
+        let out = key_zh_with(&mut st, b'7' as u32, 6, true);
+        assert!(!out.consumed);
+
+        // 翻到第 1 页再按 1：应选中全局第 7 条（下标 6）
+        let out = key_zh_with(&mut st, KS_EQUAL, 6, true);
+        assert!(out.consumed);
+        assert_eq!(st.page, 1);
+        let out = key_zh_with(&mut st, b'1' as u32, 6, true);
+        assert!(out.consumed);
+        assert_eq!(out.commit.as_deref(), Some(seventh.as_str()));
+
+        // enter_raw=true：回车提交原始拼音
+        for ch in "nihao".chars() {
+            key_zh_with(&mut st, ch as u32, 6, true);
+        }
+        let out = key_zh_with(&mut st, KS_RETURN, 6, true);
+        assert!(out.consumed);
+        assert_eq!(out.commit.as_deref(), Some("nihao"));
+    }
+
+    /// 英文补全 `key_en_with`：保留输入大小写，空格上屏但不吞空格键。
+    #[test]
+    fn key_en_with_preserves_case_and_forwards_space() {
+        let mut st = ctx();
+        for ch in ['H', 'e', 'l'] {
+            let out = key_en_with(&mut st, ch as u32, 0, 6);
+            assert!(out.consumed);
+        }
+        assert_eq!(st.en.preedit(), "Hel");
+        let out = key_en_with(&mut st, KS_SPACE, 0, 6);
+        assert!(!out.consumed, "英文空格确认补全后空格本身应透传");
+        assert!(
+            out.commit.as_deref().unwrap_or("").starts_with("Hel"),
+            "应保留首字母大写: {:?}",
+            out.commit
+        );
     }
 }

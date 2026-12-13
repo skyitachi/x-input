@@ -9,10 +9,6 @@
 use crate::zh::{self, Variant};
 use std::sync::OnceLock;
 
-static RAW: &[u8] = include_bytes!("../data/dict.bin");
-/// 词条 id -> 词形 id（val_id）映射，供 ngram 语言模型按「词形」查概率。
-static VAL_RAW: &[u8] = include_bytes!("../data/val_map.bin");
-
 const MAGIC: &[u8; 8] = b"XIMEIM01";
 const VAL_MAGIC: &[u8; 8] = b"XIMEVM01";
 const HDR: usize = 32;
@@ -47,25 +43,26 @@ pub struct Tables {
 
 impl Tables {
     fn parse() -> Tables {
-        assert!(RAW.len() > HDR, "词库文件被截断");
-        assert_eq!(&RAW[0..8], MAGIC, "词库文件标记不匹配，请重新执行 make dict");
+        let raw = crate::data::dict();
+        assert!(raw.len() > HDR, "词库文件被截断");
+        assert_eq!(&raw[0..8], MAGIC, "词库文件标记不匹配，请重新执行 make dict");
 
-        let wc = rd32(RAW, 8) as usize;
-        let bl = rd32(RAW, 12) as usize;
-        let ic = rd32(RAW, 16) as usize;
-        let ibl = rd32(RAW, 20) as usize;
-        let sl = rd32(RAW, 24) as usize;
+        let wc = rd32(raw, 8) as usize;
+        let bl = rd32(raw, 12) as usize;
+        let ic = rd32(raw, 16) as usize;
+        let ibl = rd32(raw, 20) as usize;
+        let sl = rd32(raw, 24) as usize;
 
         let mut off = HDR;
-        let words = &RAW[off..off + wc * WORD_SIZE];
+        let words = &raw[off..off + wc * WORD_SIZE];
         off += wc * WORD_SIZE;
-        let blob = &RAW[off..off + bl];
+        let blob = &raw[off..off + bl];
         off += bl;
-        let ini = &RAW[off..off + ic * INI_SIZE];
+        let ini = &raw[off..off + ic * INI_SIZE];
         off += ic * INI_SIZE;
-        let ini_blob = &RAW[off..off + ibl];
+        let ini_blob = &raw[off..off + ibl];
         off += ibl;
-        let syl = &RAW[off..off + sl];
+        let syl = &raw[off..off + sl];
 
         Tables {
             words,
@@ -151,16 +148,17 @@ impl Tables {
 /// 解析 val_map.bin：词条 id -> val_id。文件缺失/不完整时返回空 slice，
 /// 此时 val_id() 对任意 word_id 返回哨兵 u32::MAX（无转移，退化回 unigram）。
 fn parse_val_map() -> &'static [u32] {
-    if VAL_RAW.len() < 32 || &VAL_RAW[0..8] != VAL_MAGIC {
+    let val_raw = crate::data::val_map();
+    if val_raw.len() < 32 || &val_raw[0..8] != VAL_MAGIC {
         return &[];
     }
-    let n = rd32(VAL_RAW, 8) as usize;
-    if 32 + n * 4 > VAL_RAW.len() {
+    let n = rd32(val_raw, 8) as usize;
+    if 32 + n * 4 > val_raw.len() {
         return &[];
     }
     let mut v = Vec::with_capacity(n);
     for i in 0..n {
-        v.push(rd32(VAL_RAW, 32 + i * 4));
+        v.push(rd32(val_raw, 32 + i * 4));
     }
     Box::leak(v.into_boxed_slice())
 }

@@ -23,7 +23,7 @@
 
 | 路径 | 说明 |
 |---|---|
-| [`xime-rs/`](xime-rs/README.md) | **Rust 版（主攻）**。纯 Rust 手写 wire 协议 + 手解析 XKB keymap + musl 静态链接，产物 `ldd` 显示 `statically linked`，deb 无硬 `Depends`（Recommends fcitx5 客户端模块供 XWayland）。当前分支 `feat/slint-ui` 候选窗改用 Slint 软件渲染（见 [`docs/slint-ui.md`](docs/slint-ui.md)） |
+| [`xime-rs/`](xime-rs/README.md) | **Rust 版（主攻）**。纯 Rust 手写 Wayland wire 协议 + XKB keymap 解析 + Slint 软件渲染候选窗与设置页 + fcitx5 DBus / IBus 前端；数据文件存放于 `/usr/share/xime/` 运行时只读 `mmap`（可选 `--features embed-data` 单文件内嵌）。动态链接 fontconfig/freetype（deb 声明少量基础 Depends + Recommends fcitx5 客户端模块供 XWayland） |
 | [`wayland-ime/`](wayland-ime/README.md) | **C 版（冻结对照）**。同一方案的首版实现，依赖 libwayland-client / libxkbcommon / libm / libc 四个动态库，代码更短、便于审计。**自 2026-11 起冻结：不再添加新功能**，只修 bug 与跟随数据格式对齐 |
 | [`docs/`](docs/) | 跨实现文档：全链路原理、应用×合成器兼容矩阵、Slint 迁移、fcitx5 已知问题、联想输入方案 |
 | [`fcitx5-preedit-fix/`](fcitx5-preedit-fix/README.md) | fcitx5 空预编辑丢更新的补丁（与 xime 无关，修的是 fcitx5 自身 bug） |
@@ -34,11 +34,11 @@
 
 | | C 版（`wayland-ime/`） | Rust 版（`xime-rs/`） |
 |---|---|---|
-| 运行时依赖 | libwayland-client0、libxkbcommon0 等 4 个 `.so` | **无**（静态链接，deb 无硬 Depends） |
-| 构建期依赖 | gcc、wayland-scanner、libwayland-dev、libxkbcommon-dev | cargo + musl target + 系统 CJK 字体 |
-| 二进制体积 | 2.7MB（装 6.7MB） | 3.1MB（装 7.6MB，Slint 分支 15.9MB） |
-| 37 字整句解码 | 9.32ms（14.3 万词库，纯词频） | 17.0ms（33.3 万词库 + 三阶语言模型） |
-| 代码量 | 约 2200 行 C | 约 4600 行 Rust |
+| 运行时依赖 | libwayland-client0、libxkbcommon0 等 4 个 `.so` | 协议层零依赖；Slint 候选窗动态链接 `fontconfig` / `freetype` / `glibc` |
+| 构建期依赖 | gcc、wayland-scanner、libwayland-dev、libxkbcommon-dev | cargo + python3 + fontconfig 开发库 |
+| 二进制与数据 | 2.7MB（装 6.7MB） | 二进制约 9MB + `/usr/share/xime/*.bin` 46MB 只读 `mmap`（`--features embed-data` 可单文件内嵌） |
+| 37 字整句解码 | 9.32ms（14.3 万词库，纯词频） | ~11.5ms（35.2 万词库 + 三阶语言模型） |
+| 代码量 | 约 2200 行 C | 约 2.1 万行 Rust（含多前端、Slint 候选窗与设置页） |
 | 后续新功能 | **已冻结，不再添加** | 全部新功能在此推进（新词库、模糊音容错、候选窗形态） |
 
 要**绝对最小的依赖面**（不可变镜像、老旧发行版、容器内）选 Rust 版；要**审计尽可能简单**
@@ -94,6 +94,7 @@ XWayland / X11 程序 ❌；部分终端（alacritty 等自处理按键的）❌
 | [`docs/slint-ui.md`](docs/slint-ui.md) | `feat/slint-ui` 分支：候选窗从手写软光栅迁移到 Slint 的约束、尺寸/缩放、验证 |
 | [`docs/fcitx5-known-issues.md`](docs/fcitx5-known-issues.md) | fcitx5 自身的问题清单（与 xime 无关），含空预编辑丢更新的根因与补丁 |
 | [`docs/xime-association.md`](docs/xime-association.md) | 上屏后联想：搜狗的四层流水线与熵触发、`ngram.bin` 前向索引的复用、缺的 `val_str`/`assoc` 两张表 |
+| [`docs/p1-architecture-plan.md`](docs/p1-architecture-plan.md) | P1 架构重构计划：Cargo Workspace 拆分（`xime-wl`/`xime-core`）、共享 Slint 渲染线程、`xime --both` 单进程多前端与脚本瘦身 |
 | [`xime-rs/README.md`](xime-rs/README.md) | Rust 版完整说明：零依赖的来龙去脉、三种候选窗形态、主题、英文补全、简繁 |
 | [`wayland-ime/README.md`](wayland-ime/README.md) | C 版完整说明（已冻结）：词库来源、代价模型、协议时序、构建验证 |
 

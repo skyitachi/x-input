@@ -15,8 +15,6 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-static RAW: &[u8] = include_bytes!("../data/zh.bin");
-
 const MAGIC: &[u8; 8] = b"XIMEZH01";
 const HDR: usize = 32;
 const PAIR: usize = 8;
@@ -79,26 +77,27 @@ fn cstr_at(b: &'static [u8], off: usize) -> &'static str {
 
 impl Zh {
     fn parse() -> Zh {
-        assert!(RAW.len() > HDR, "简繁数据被截断");
-        assert_eq!(&RAW[0..8], MAGIC, "简繁数据标记不匹配，请重新执行 scripts/gen-zh.py");
+        let raw = crate::data::zh();
+        assert!(raw.len() > HDR, "简繁数据被截断");
+        assert_eq!(&raw[0..8], MAGIC, "简繁数据标记不匹配，请重新执行 scripts/gen-zh.py");
 
-        let n_cmap = rd32(RAW, 8) as usize;
-        let n_ph = rd32(RAW, 12) as usize;
-        let bl = rd32(RAW, 16) as usize;
-        let n_words = rd32(RAW, 20) as usize;
-        let nbm = rd32(RAW, 24) as usize;
-        let nbm2 = rd32(RAW, 28) as usize;
+        let n_cmap = rd32(raw, 8) as usize;
+        let n_ph = rd32(raw, 12) as usize;
+        let bl = rd32(raw, 16) as usize;
+        let n_words = rd32(raw, 20) as usize;
+        let nbm = rd32(raw, 24) as usize;
+        let nbm2 = rd32(raw, 28) as usize;
 
         let mut off = HDR;
-        let cmap = &RAW[off..off + n_cmap * PAIR];
+        let cmap = &raw[off..off + n_cmap * PAIR];
         off += n_cmap * PAIR;
-        let phrase = &RAW[off..off + n_ph * PAIR];
+        let phrase = &raw[off..off + n_ph * PAIR];
         off += n_ph * PAIR;
-        let trad = &RAW[off..off + nbm];
+        let trad = &raw[off..off + nbm];
         off += nbm;
-        let mongrel = &RAW[off..off + nbm2];
+        let mongrel = &raw[off..off + nbm2];
         off += nbm2;
-        let blob = &RAW[off..off + bl];
+        let blob = &raw[off..off + bl];
 
         // 首字位图与最长词长：都在加载时算一遍，省得运行期反复扫表
         let mut starts = vec![0u64; 0x10000 / 64].into_boxed_slice();
