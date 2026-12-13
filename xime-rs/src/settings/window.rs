@@ -28,8 +28,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor};
-use slint::platform::{PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
+use slint::platform::{Key, PointerEventButton, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize};
 
 use crate::proto;
 use crate::wire::{Conn, DISPLAY_ID};
@@ -597,6 +597,14 @@ impl Win {
                         push_model(ui, ctl.model());
                         return Ok(true);
                     }
+                    // Ctrl+1/2/3 切页：纯键盘操作与 ydotool 验收用。
+                    if self.ctrl && matches!(key, 2 | 3 | 4) {
+                        let page = (key - 2) as i32;
+                        if (page as usize) < ui.get_groups().row_count() {
+                            ui.set_current(page);
+                        }
+                        return Ok(true);
+                    }
                     // Esc 关窗（有未保存改动时先提示，见 try_close）
                     if key == 1 {
                         if self.try_close(ctl, ui, window) {
@@ -604,16 +612,13 @@ impl Win {
                         }
                         return Ok(true);
                     }
-                    // 交给 Slint。它会把字符喂给获得焦点的 TextInput。
-                    if let Some(text) = key_to_text(key, self.shift) {
-                        win.dispatch_event(WindowEvent::KeyPressed {
-                            text: text.to_string().into(),
-                        });
+                    // 交给 Slint。它会把字符喂给获得焦点的 TextInput，
+                    // 方向键/编辑键则交给 FocusScope 处理。
+                    if let Some(text) = key_to_slint_text(key, self.shift) {
+                        win.dispatch_event(WindowEvent::KeyPressed { text });
                     }
-                } else if let Some(text) = key_to_text(key, self.shift) {
-                    win.dispatch_event(WindowEvent::KeyReleased {
-                        text: text.to_string().into(),
-                    });
+                } else if let Some(text) = key_to_slint_text(key, self.shift) {
+                    win.dispatch_event(WindowEvent::KeyReleased { text });
                 }
             }
             _ => {}
@@ -714,6 +719,25 @@ fn diag() -> bool {
     std::env::var_os("XIME_SETTINGS_DIAG").is_some()
 }
 
+/// evdev 键码 → Slint 事件文本：普通字符走 `key_to_text`，编辑键/方向键
+/// 走 Slint 的 `Key` 特殊码点（`Key::UpArrow.into()`）。
+fn key_to_slint_text(key: u32, shift: bool) -> Option<slint::SharedString> {
+    let special = match key {
+        103 => Some(Key::UpArrow),
+        108 => Some(Key::DownArrow),
+        105 => Some(Key::LeftArrow),
+        106 => Some(Key::RightArrow),
+        102 => Some(Key::Home),
+        107 => Some(Key::End),
+        111 => Some(Key::Delete),
+        _ => None,
+    };
+    if let Some(k) = special {
+        return Some(k.into());
+    }
+    key_to_text(key, shift).map(|c| c.to_string().into())
+}
+
 /// evdev 键码 → 字符。
 ///
 /// 只覆盖设置页要用的那部分：字母、数字、几个符号（`*` 尤其重要，
@@ -798,6 +822,18 @@ mod tests {
     fn fixed_point_converts() {
         assert_eq!(fixed(256), 1.0);
         assert_eq!(fixed(384), 1.5);
+    }
+
+    #[test]
+    fn arrow_and_edit_keys_map_to_slint_special_keys() {
+        let up: slint::SharedString = Key::UpArrow.into();
+        let down: slint::SharedString = Key::DownArrow.into();
+        let delete: slint::SharedString = Key::Delete.into();
+        assert_eq!(key_to_slint_text(103, false), Some(up));
+        assert_eq!(key_to_slint_text(108, false), Some(down));
+        assert_eq!(key_to_slint_text(111, false), Some(delete));
+        assert_eq!(key_to_slint_text(30, false), Some("a".into()));
+        assert_eq!(key_to_slint_text(30, true), Some("A".into()));
     }
 
     #[test]
