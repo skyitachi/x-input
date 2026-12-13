@@ -8,7 +8,6 @@ use crate::app_mode;
 use crate::cli::parse_style;
 use crate::config;
 use crate::dict;
-use crate::im_state;
 use crate::keymap::{self, Keymap};
 use crate::popup;
 use crate::proto;
@@ -17,7 +16,6 @@ use crate::session::{self, page_range, CtxInner};
 use crate::shm::Shm;
 use crate::ui_slint;
 use crate::wire::{self, Conn, Incoming, DISPLAY_ID};
-use crate::zh;
 
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 const KEY_RELEASED: u32 = 0;
@@ -129,7 +127,8 @@ pub(crate) struct Xime {
     mods_locked: u32,
     group: u32,
     consumed: Vec<bool>,
-    chinese: bool,
+    /// 与 DBus / IBus 前端共享的中英态、简繁态与活跃应用覆盖。
+    global: std::sync::Arc<session::Global>,
     /// `[apps]` 规则，启动时从配置读入
     apps: Vec<config::AppRule>,
     /// 英文模式下完全透传按键，不做补全
@@ -141,8 +140,6 @@ pub(crate) struct Xime {
     inline_cands: bool,
     verbose: bool,
     style: popup::Style,
-    /// 输出形态（简体 / 繁体），运行时可切
-    variant: zh::Variant,
     running: bool,
     /// 启动时的命令行参数：配置热重载后要用它重新叠加 CLI 覆盖
     args: Vec<String>,
@@ -161,8 +158,7 @@ impl Xime {
         inline_cands: bool,
         verbose: bool,
         style: popup::Style,
-        variant: zh::Variant,
-        start_english: bool,
+        global: std::sync::Arc<session::Global>,
         en_passthrough: bool,
         args: Vec<String>,
         use_slint: bool,
@@ -176,6 +172,7 @@ impl Xime {
             }
         };
         dict::init();
+        let variant = global.variant();
 
         // 初始缩放：XIME_SCALE 环境变量优先（便于覆盖/测试）。
         let env_scale = std::env::var("XIME_SCALE")
@@ -251,11 +248,6 @@ impl Xime {
             mods_locked: 0,
             group: 0,
             consumed: vec![false; CONSUMED_MAX],
-            chinese: if start_english {
-                false
-            } else {
-                im_state::read().unwrap_or(true)
-            },
             apps: config::Settings::load().apps,
             en_passthrough,
             terminal_purpose: false,
@@ -263,7 +255,7 @@ impl Xime {
             inline_cands,
             verbose,
             style,
-            variant,
+            global,
             running: true,
             args,
             cfg_stamp: config::stamp(),
@@ -612,6 +604,7 @@ impl Xime {
             self.im_active = false;
             self.sess.sensitive = false;
             self.terminal_purpose = false;
+            self.global.set_active_override(None);
             self.sess.reset_all();
             self.sess.shift_pending = false;
             self.consumed.fill(false);
@@ -706,6 +699,7 @@ impl Xime {
             1 => {
                 let ctx = m.args.u32();
                 self.log(&format!("deactivate（v1, ctx={ctx:#x}）"));
+                self.global.set_active_override(None);
                 self.sess.reset_all();
                 self.popup_hide()?;
                 if ctx != 0 {
@@ -834,6 +828,8 @@ impl Xime {
         self.last_key_time = time;
         let idx = key as usize;
         self.sync_shared_im();
+        // 简繁态可能被同进程 DBus 前端改过；set_variant 内部会判等，空转很便宜。
+        self.sess.engine.set_variant(self.global.variant());
 
         if state == KEY_RELEASED {
             if idx < CONSUMED_MAX && self.consumed[idx] {
@@ -876,12 +872,12 @@ impl Xime {
 
         // Ctrl+Shift+F：简体 / 繁体切换（与 fcitx5 同组按键）
         if self.eff_chinese() && is_variant_toggle(sym, self.mods_depressed) {
-            self.variant = self.variant.toggled();
-            self.sess.engine.set_variant(self.variant);
+            let v = self.global.toggle_variant();
+            self.sess.engine.set_variant(v);
             self.sess.page = 0;
             self.refresh()?;
             self.consume_key(idx);
-            self.log(&format!("输出形态切换为{}", self.variant.label()));
+            self.log(&format!("输出形态切换为{}", v.label()));
             return Ok(());
         }
 
@@ -956,11 +952,9 @@ impl Xime {
         if self.args.iter().any(|a| a == "--test-no-shared-im") {
             return;
         }
-        let Some(zh) = im_state::read() else { return };
-        if zh == self.chinese {
+        let Some(zh) = self.global.sync_shared_changed() else {
             return;
-        }
-        self.chinese = zh;
+        };
         self.sess.reset_all();
         let _ = self.popup_hide();
         self.log(if zh {
@@ -973,7 +967,9 @@ impl Xime {
     }
 
     fn eff_chinese(&self) -> bool {
-        self.sess.chinese_override.unwrap_or(self.chinese)
+        self.sess
+            .chinese_override
+            .unwrap_or_else(|| self.global.chinese())
     }
 
     fn apply_app_mode(&mut self) {
@@ -994,6 +990,8 @@ impl Xime {
         }
         self.sess.program = program;
         self.sess.chinese_override = override_;
+        // 同进程的 DBus 前端读同一份活跃覆盖，状态栏/OSD 才不会显示成另一个模式。
+        self.global.set_active_override(override_);
     }
 
     fn toggle_language(&mut self) -> std::io::Result<()> {
@@ -1005,10 +1003,11 @@ impl Xime {
                 if let Some(p) = &self.sess.program {
                     app_mode::set(p, now);
                 }
+                self.global.set_active_override(Some(now));
             }
             None => {
-                self.chinese = !self.chinese;
-                im_state::write(self.chinese);
+                self.global.toggle();
+                self.global.set_active_override(None);
             }
         }
         self.sess.reset_all();
@@ -1685,7 +1684,7 @@ xkb_symbols "pc+us" {
             buf: None,
             visible: false,
             done_serial: 0,
-            sess: CtxInner::new(zh::Variant::Hans),
+            sess: CtxInner::new(crate::zh::Variant::Hans),
             km: None,
             keymap_raw: Vec::new(),
             mods_depressed: 0,
@@ -1693,14 +1692,18 @@ xkb_symbols "pc+us" {
             mods_locked: 0,
             group: 0,
             consumed: vec![false; CONSUMED_MAX],
-            chinese: true,
+            global: session::Global::with_initial(
+                true,
+                crate::zh::Variant::Hans,
+                false,
+                "test",
+            ),
             en_passthrough: true,
             terminal_purpose: false,
             selftest_done: true,
             inline_cands: true,
             verbose: false,
             style,
-            variant: zh::Variant::Hans,
             running: true,
             args: vec!["--test-no-shared-im".into()],
             cfg_stamp: 0,
@@ -1988,7 +1991,7 @@ xkb_symbols "pc+us" {
         let (mut x, mut srv) = make_test_xime();
         let mut vk = 0u32;
         let mut grab = 0u32;
-        x.chinese = true;
+        x.global.inner.lock().unwrap().chinese = true;
 
         srv.send(x.im, 0, &wire::Msg::new()).unwrap();
         srv.send(x.im, 5, &wire::Msg::new()).unwrap();
@@ -2024,7 +2027,7 @@ xkb_symbols "pc+us" {
         let (mut x, mut srv) = make_test_xime();
         let mut vk = 0u32;
         let mut grab = 0u32;
-        x.chinese = true;
+        x.global.inner.lock().unwrap().chinese = true;
 
         srv.send(x.im, 0, &wire::Msg::new()).unwrap();
         srv.send(x.im, 5, &wire::Msg::new()).unwrap();
@@ -2059,7 +2062,7 @@ xkb_symbols "pc+us" {
         let (mut x, mut srv) = make_test_xime();
         let mut vk = 0u32;
         let mut grab = 0u32;
-        x.chinese = false;
+        x.global.inner.lock().unwrap().chinese = false;
         x.en_passthrough = true;
 
         srv.send(x.im, 0, &wire::Msg::new()).unwrap();

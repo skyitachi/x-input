@@ -54,6 +54,7 @@ pub fn try_lock_guard() -> Option<LockGuard> {
     }
 }
 
+#[cfg(test)]
 fn guard_at(path: &str) -> Option<LockGuard> {
     match acquire_at(path) {
         Lock::Acquired(fd) => Some(LockGuard(Some(fd))),

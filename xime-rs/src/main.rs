@@ -12,8 +12,8 @@ mod x11_popup;
 
 // 核心引擎已迁入 xime-core；桥接回 crate 根，保持主包内既有 `crate::*` 引用零改动。
 pub(crate) use xime_core::{
-    app_mode, config, data, dict, emoji, emoji_vec, en, engine, font, history, im_state, keymap,
-    popup, render, session, zh,
+    app_mode, config, data, dict, emoji, emoji_vec, en, engine, font, history, keymap, popup, render,
+    session, zh,
 };
 
 // 底层 Wayland 模块已迁入 xime-wl；这里桥接回 crate 根，保持主包内既有
@@ -295,12 +295,16 @@ fn main() {
 
     app_name::start_service(verbose);
 
+    let global = if english {
+        session::Global::with_initial(false, variant, verbose, "xime")
+    } else {
+        session::Global::new(variant, verbose, "xime")
+    };
     let mut x = match Xime::new(
         inline_cands,
         verbose,
         style,
-        variant,
-        english,
+        global,
         en_passthrough,
         args.clone(),
         use_slint,
