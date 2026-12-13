@@ -15,8 +15,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use crate::popup::{colors, Colors, Layout};
+use crate::popup::{colors, Colors, Layout, Style};
 
 /// 版面度量。默认值等于以前写死在 `popup.rs` 里的那组常量，
 /// 所以「不配任何东西」时渲染结果与旧版本逐字节相同。
@@ -614,21 +617,283 @@ pub fn watched_paths() -> Vec<PathBuf> {
     v
 }
 
-/// 配置文件指纹（mtime 秒 + 文件大小）。不变就说明没改过。
-pub fn stamp() -> u64 {
-    let mut h: u64 = 0;
-    for p in watched_paths() {
-        if let Ok(md) = std::fs::metadata(&p) {
-            let t = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            h = h.wrapping_mul(1_000_003).wrapping_add(t).wrapping_add(md.len());
+/// 配置文件指纹：mtime（秒 + 纳秒）、文件大小、inode；缺失文件用固定哨兵。
+///
+/// 旧实现只混入 mtime 秒 + len：同秒内的**等长改写**（`konsole = zh` →
+/// `konsole = en`、`cols = 3` → `cols = 4`）会得到相同指纹，热重载静默漏检。
+/// `settings/model.rs` 保存配置时是「临时文件 + rename」原子替换，inode 必变，
+/// 再把纳秒时间戳纳入即可彻底消灭盲区。
+pub fn stamp_paths(paths: &[PathBuf]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(FNV_PRIME);
+    };
+
+    mix(paths.len() as u64);
+    for p in paths {
+        match std::fs::metadata(p) {
+            Ok(md) => {
+                mix(1);
+                let (secs, nanos) = md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos() as u64))
+                    .unwrap_or((0, 0));
+                mix(secs);
+                mix(nanos);
+                mix(md.len());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    mix(md.ino());
+                }
+            }
+            Err(_) => {
+                // 缺失必须与「存在但为空」区分开，否则删掉配置不会触发重载。
+                mix(0x9e37_79b9_7f4a_7c15);
+                mix(0);
+            }
         }
     }
     h
+}
+
+/// 配置文件指纹。不变就说明没改过。
+pub fn stamp() -> u64 {
+    stamp_paths(&watched_paths())
+}
+
+// ---------------------------------------------------------------- 共享运行时配置
+
+/// 命令行的样式覆盖。优先级高于磁盘配置，且**必须跨越热重载继续生效**。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliOverrides {
+    pub layout: Option<Layout>,
+    pub cols: Option<usize>,
+    pub theme: Option<Theme>,
+}
+
+/// 一次配置重载后的只读快照。
+#[derive(Clone, Debug)]
+pub struct ConfigSnapshot {
+    pub settings: Settings,
+    /// 已叠加 CLI 覆盖的最终样式，渲染路径直接 clone 使用。
+    pub style: Style,
+    pub generation: u64,
+    pub apps_generation: u64,
+}
+
+struct ReloadGate {
+    checked_at: Option<Instant>,
+    stamp: u64,
+}
+
+type Loader = Box<dyn Fn() -> Settings + Send + Sync>;
+type Stamper = Box<dyn Fn() -> u64 + Send + Sync>;
+
+/// 进程级共享配置存储。
+///
+/// - 读路径：`generation()` / `apps_generation()` 是无锁 `AtomicU64`；`style()` /
+///   `app_default()` 只拿极短的读锁做纯内存操作。
+/// - 重载路径：`maybe_reload()` 先做 400ms 节流，再在**锁外** `stat` 与读盘，
+///   最后只拿写锁替换内存快照。
+/// - Wayland、DBus、popup 线程共用同一个 `Arc<ConfigStore>`，因此一次保存全前端可见。
+pub struct ConfigStore {
+    gate: Mutex<ReloadGate>,
+    reload_io: Mutex<()>,
+    generation: AtomicU64,
+    apps_generation: AtomicU64,
+    inner: RwLock<ConfigSnapshot>,
+    overrides: CliOverrides,
+    loader: Loader,
+    stamper: Stamper,
+}
+
+impl ConfigStore {
+    /// 真实启动入口：从磁盘加载初始配置并记录指纹。
+    pub fn load(overrides: CliOverrides) -> Arc<ConfigStore> {
+        let settings = Settings::load();
+        Self::build(settings, overrides, Box::new(Settings::load), Box::new(stamp))
+    }
+
+    /// 测试入口：不读宿主配置文件。`replace_for_test()` 可继续驱动内存变更。
+    pub fn from_settings(settings: Settings, overrides: CliOverrides) -> Arc<ConfigStore> {
+        let snapshot = settings.clone();
+        Self::build(
+            settings,
+            overrides,
+            Box::new(move || snapshot.clone()),
+            Box::new(|| 0),
+        )
+    }
+
+    /// 测试入口：自定义读盘/指纹闭包，用于模拟等长改写、节流与失败恢复。
+    pub fn with_loader(
+        loader: Loader,
+        stamper: Stamper,
+        overrides: CliOverrides,
+    ) -> Arc<ConfigStore> {
+        let settings = loader();
+        Self::build(settings, overrides, loader, stamper)
+    }
+
+    fn build(
+        settings: Settings,
+        overrides: CliOverrides,
+        loader: Loader,
+        stamper: Stamper,
+    ) -> Arc<ConfigStore> {
+        let style = style_from(&settings, &overrides);
+        let stamp = stamper();
+        Arc::new(ConfigStore {
+            gate: Mutex::new(ReloadGate { checked_at: None, stamp }),
+            reload_io: Mutex::new(()),
+            generation: AtomicU64::new(1),
+            apps_generation: AtomicU64::new(1),
+            inner: RwLock::new(ConfigSnapshot {
+                settings,
+                style,
+                generation: 1,
+                apps_generation: 1,
+            }),
+            overrides,
+            loader,
+            stamper,
+        })
+    }
+
+    fn read_snapshot(&self) -> std::sync::RwLockReadGuard<'_, ConfigSnapshot> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_snapshot(&self) -> std::sync::RwLockWriteGuard<'_, ConfigSnapshot> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 节流检查 + 指纹变化才重载。返回是否真的更新了内存快照。
+    pub fn maybe_reload(&self) -> bool {
+        let prev_stamp = {
+            let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if let Some(last) = gate.checked_at {
+                if now.duration_since(last) < Duration::from_millis(400) {
+                    return false;
+                }
+            }
+            gate.checked_at = Some(now);
+            gate.stamp
+        };
+
+        let new_stamp = (self.stamper)();
+        if new_stamp == prev_stamp {
+            return false;
+        }
+        self.reload_inner(Some(new_stamp))
+    }
+
+    /// 跳过节流与指纹短路，立即从磁盘重载（供 `Controller1::ReloadConfig`）。
+    pub fn force_reload(&self) -> bool {
+        let stamp = (self.stamper)();
+        self.reload_inner(Some(stamp))
+    }
+
+    /// 测试入口：直接替换内存配置，模拟一次成功的重载。
+    pub fn replace_for_test(&self, settings: Settings) -> bool {
+        self.apply(settings, None)
+    }
+
+    fn reload_inner(&self, stamp: Option<u64>) -> bool {
+        // 串行化磁盘读：多线程同时发现变化时只读一次。
+        let _io = self.reload_io.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = (self.loader)();
+        self.apply(settings, stamp)
+    }
+
+    fn apply(&self, new_settings: Settings, stamp: Option<u64>) -> bool {
+        let new_style = style_from(&new_settings, &self.overrides);
+        let (changed, backend_changed, generation) = {
+            let mut snap = self.write_snapshot();
+            let apps_changed = snap.settings.apps != new_settings.apps;
+            let backend_changed = snap.settings.popup_backend != new_settings.popup_backend;
+            let changed = snap.settings != new_settings || snap.style != new_style;
+            if changed {
+                let generation = snap.generation + 1;
+                let apps_generation = snap.apps_generation + u64::from(apps_changed);
+                *snap = ConfigSnapshot {
+                    settings: new_settings,
+                    style: new_style,
+                    generation,
+                    apps_generation,
+                };
+                self.generation.store(generation, Ordering::Release);
+                if apps_changed {
+                    self.apps_generation.store(apps_generation, Ordering::Release);
+                }
+                (true, backend_changed, generation)
+            } else {
+                (false, false, snap.generation)
+            }
+        };
+
+        // 指纹更新放在写锁外；force/replace 路径也刷新一次，避免下一次
+        // maybe_reload 立刻重复读盘。
+        let stamp = stamp.unwrap_or_else(|| (self.stamper)());
+        if let Ok(mut gate) = self.gate.lock() {
+            gate.stamp = stamp;
+        }
+
+        if changed {
+            eprintln!("xime: 配置已重载（generation {generation}）");
+            if backend_changed {
+                eprintln!("xime: popup_backend 已变更，需重启输入法后生效");
+            }
+        }
+        changed
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn apps_generation(&self) -> u64 {
+        self.apps_generation.load(Ordering::Acquire)
+    }
+
+    pub fn style(&self) -> Style {
+        self.read_snapshot().style.clone()
+    }
+
+    pub fn settings_snapshot(&self) -> Settings {
+        self.read_snapshot().settings.clone()
+    }
+
+    pub fn popup_backend(&self) -> PopupBackend {
+        self.read_snapshot().settings.popup_backend
+    }
+
+    /// 按 `[apps]` 规则查某程序的默认中英状态。读锁内只做纯内存匹配。
+    pub fn app_default(&self, program: &str) -> Option<bool> {
+        let snap = self.read_snapshot();
+        match_app(&snap.settings.apps, program)
+    }
+}
+
+/// 把磁盘设置与命令行覆盖合成为最终候选窗样式。
+pub fn style_from(settings: &Settings, overrides: &CliOverrides) -> Style {
+    let theme = overrides
+        .theme
+        .clone()
+        .unwrap_or_else(|| settings.theme.clone());
+    Style {
+        layout: overrides.layout.unwrap_or(settings.layout),
+        cols: overrides.cols.unwrap_or(settings.cols),
+        dark: theme.dark,
+        theme,
+    }
 }
 
 #[cfg(test)]
@@ -759,5 +1024,140 @@ mod tests {
              crate::popup::ITEM_GAP, crate::popup::ROW_GAP, crate::popup::RADIUS)
         );
         assert_eq!(Theme::default().colors, colors(false));
+    }
+
+    fn stamp_tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "xime-stamp-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn stamp_changes_on_same_length_atomic_rename() {
+        let d = stamp_tmp_dir("rename");
+        let p = d.join("config.ini");
+        std::fs::write(&p, "konsole = zh\n").unwrap();
+        let before = stamp_paths(std::slice::from_ref(&p));
+
+        // 与 settings/model.rs 的保存方式一致：先写临时文件，再原子 rename。
+        // 内容长度相同、同一秒内完成，只有 inode / 纳秒时间戳能区分。
+        let tmp = d.join("config.ini.tmp");
+        std::fs::write(&tmp, "konsole = en\n").unwrap();
+        std::fs::rename(&tmp, &p).unwrap();
+
+        let after = stamp_paths(std::slice::from_ref(&p));
+        assert_ne!(before, after, "同秒等长改写（tmp→rename）必须改变指纹");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stamp_distinguishes_missing_and_empty_file() {
+        let d = stamp_tmp_dir("missing");
+        let missing = d.join("config.ini");
+        let empty = d.join("empty.ini");
+        std::fs::write(&empty, "").unwrap();
+        assert_ne!(
+            stamp_paths(std::slice::from_ref(&missing)),
+            stamp_paths(std::slice::from_ref(&empty)),
+            "文件不存在与存在但为空应得到不同指纹"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn config_store_preserves_cli_overrides_across_reload() {
+        let base = Settings::default();
+        let overrides = CliOverrides {
+            layout: Some(Layout::Vertical),
+            cols: Some(5),
+            theme: Some(Theme::dark()),
+        };
+        let store = ConfigStore::from_settings(base.clone(), overrides);
+        let style = store.style();
+        assert_eq!(style.layout, Layout::Vertical);
+        assert_eq!(style.cols, 5);
+        assert!(style.dark);
+
+        let mut next = base;
+        next.layout = Layout::Grid;
+        next.cols = 9;
+        next.theme = Theme::light();
+        assert!(store.replace_for_test(next));
+
+        let style = store.style();
+        assert_eq!(style.layout, Layout::Vertical, "CLI --popup 应压过磁盘配置");
+        assert_eq!(style.cols, 5, "CLI --popup-cols 应压过磁盘配置");
+        assert!(style.dark, "CLI --theme 应压过磁盘配置");
+    }
+
+    #[test]
+    fn config_store_bumps_apps_gen_only_when_apps_change() {
+        let store = ConfigStore::from_settings(Settings::default(), CliOverrides::default());
+        let g0 = store.generation();
+        let a0 = store.apps_generation();
+
+        let mut style_only = store.settings_snapshot();
+        style_only.layout = Layout::Grid;
+        style_only.cols = 4;
+        assert!(store.replace_for_test(style_only));
+        assert!(store.generation() > g0);
+        assert_eq!(store.apps_generation(), a0, "仅外观变化不应递增 apps_gen");
+
+        let mut apps_only = store.settings_snapshot();
+        apps_only.apps.push(AppRule {
+            pattern: "konsole".into(),
+            chinese: false,
+        });
+        assert!(store.replace_for_test(apps_only));
+        assert!(
+            store.apps_generation() > a0,
+            "[apps] 变化必须递增 apps_gen"
+        );
+
+        let g2 = store.generation();
+        let a2 = store.apps_generation();
+        assert!(
+            !store.replace_for_test(store.settings_snapshot()),
+            "相同配置不应再递增 generation"
+        );
+        assert_eq!(store.generation(), g2);
+        assert_eq!(store.apps_generation(), a2);
+    }
+
+    #[test]
+    fn config_store_throttles_maybe_reload_and_allows_force_reload() {
+        let current = Arc::new(Mutex::new(Settings::default()));
+        let stamp = Arc::new(AtomicU64::new(1));
+        let loader = {
+            let current = current.clone();
+            Box::new(move || current.lock().unwrap().clone())
+        };
+        let stamper = {
+            let stamp = stamp.clone();
+            Box::new(move || stamp.load(Ordering::SeqCst))
+        };
+        let store = ConfigStore::with_loader(loader, stamper, CliOverrides::default());
+
+        assert!(!store.maybe_reload(), "指纹未变不应重载");
+
+        current.lock().unwrap().cols = 7;
+        stamp.store(2, Ordering::SeqCst);
+        assert!(!store.maybe_reload(), "400ms 节流窗口内应直接返回");
+
+        assert!(store.force_reload(), "force_reload 应绕过节流");
+        assert_eq!(store.style().cols, 7);
+
+        std::thread::sleep(Duration::from_millis(450));
+        current.lock().unwrap().cols = 8;
+        stamp.store(3, Ordering::SeqCst);
+        assert!(
+            store.maybe_reload(),
+            "节流窗口过后应检测到新指纹并重载"
+        );
+        assert_eq!(store.style().cols, 8);
     }
 }
