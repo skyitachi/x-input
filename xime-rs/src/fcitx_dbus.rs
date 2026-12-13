@@ -822,6 +822,42 @@ fn install_popup(
 
 pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
     let global = Global::new(variant, verbose, "xime-dbus");
+    run_with_global(global, variant, true, None)
+}
+
+/// 同进程运行的 DBus 前端句柄（`xime --both`）。
+pub(crate) struct DbusHandle {
+    /// 是否成功拿到 `org.fcitx.Fcitx5`（false = 被真 fcitx5 占了，线程已退出）。
+    pub(crate) owned: bool,
+    pub(crate) join: std::thread::JoinHandle<Result<(), String>>,
+}
+
+/// 在后台线程启动 DBus 前端，与 Wayland 前端共享同一份 `Global`。
+///
+/// 握手最多等 3 秒拿「是否拿到服务名」。拿不到时线程自行退出、返回
+/// `owned = false`，**不会**调用 `std::process::exit` 连坐 Wayland 前端。
+pub(crate) fn spawn_in_process(global: Arc<Global>, variant: Variant) -> Option<DbusHandle> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let join = std::thread::Builder::new()
+        .name("xime-dbus".into())
+        .spawn(move || run_with_global(global, variant, false, Some(ready_tx)))
+        .ok()?;
+    let owned = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap_or(false);
+    Some(DbusHandle { owned, join })
+}
+
+/// DBus 前端的共享实现。
+///
+/// `exit_on_name_loss`：独立 `--dbus` 模式为 true（保持原来的 `exit(3)` 语义）；
+/// `--both` 同进程模式为 false，丢失服务名时只结束本线程。
+pub(crate) fn run_with_global(
+    global: Arc<Global>,
+    variant: Variant,
+    exit_on_name_loss: bool,
+    mut ready_tx: Option<std::sync::mpsc::Sender<bool>>,
+) -> Result<(), String> {
     let cfg = crate::config::Settings::load();
     let style = crate::popup::Style {
         layout: cfg.layout,
@@ -829,7 +865,6 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
         dark: cfg.theme.dark,
         theme: cfg.theme,
     };
-    install_popup(&global, cfg.popup_backend, style);
 
     let im = InputMethod {
         global: global.clone(),
@@ -840,7 +875,7 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
     let svc = service_main_name();
 
     zbus::block_on(async move {
-        let conn = zbus::connection::Builder::session()
+        let conn = match zbus::connection::Builder::session()
             .name(svc.as_str())
             .serve_at(IM_PATH, im)
             .serve_at(CONTROLLER_PATH, Controller {
@@ -848,7 +883,27 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
             })
             .build()
             .await
-            .map_err(|e| format!("连上总线并申请 {svc} 失败（可能有 fcitx5 在跑）: {e}"))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("连上总线并申请 {svc} 失败（可能有 fcitx5 在跑）: {e}");
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(false);
+                }
+                if exit_on_name_loss {
+                    return Err(msg);
+                }
+                eprintln!("xime-dbus: {msg}；同进程 DBus 前端跳过，Wayland 前端继续运行");
+                return Ok(());
+            }
+        };
+
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(true);
+        }
+
+        // 候选窗只在成功拿到服务名之后再起：抢名失败时不留悬空的 popup 线程。
+        install_popup(&global, cfg.popup_backend, style);
 
         // 老名字尽力而为，失败不影响主名
         if let Err(e) = conn.request_name(SERVICE_LEGACY).await {
@@ -880,8 +935,15 @@ pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
             // 结果是服务名空着、应用去激活系统 fcitx5（2026-12-12 实际踩到）。
             // 直接退出，把位置让给能重新接管服务名的新实例。
             if args.name().as_str() == svc {
-                eprintln!("xime-dbus: 丢失服务名 {svc}，退出以便重新接管");
-                std::process::exit(3);
+                if exit_on_name_loss {
+                    eprintln!("xime-dbus: 丢失服务名 {svc}，退出以便重新接管");
+                    std::process::exit(3);
+                }
+                // --both：绝不能 exit，否则同进程的 Wayland 前端会被一起杀掉。
+                eprintln!(
+                    "xime-dbus: 丢失服务名 {svc}，停止 DBus 线程（Wayland 前端继续运行）"
+                );
+                break;
             }
             let owner = args.name().as_str().to_string();
             for p in global.take_contexts(&owner) {

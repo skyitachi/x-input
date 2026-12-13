@@ -22,6 +22,143 @@ pub(crate) use xime_wl::{proto, shm, wire};
 
 use wayland::Xime;
 
+/// 纯函数：当前会话是否应该跳过 Wayland 前端。
+///
+/// 没有 Wayland 席位（无 `WAYLAND_DISPLAY` / `WAYLAND_SOCKET`），或桌面是
+/// GNOME/Unity（Mutter 不实现 `zwp_input_method_v2`）时，`--both` 退化为纯 DBus。
+fn should_skip_wayland_env(
+    wayland_display: Option<&str>,
+    wayland_socket: Option<&str>,
+    desktop: Option<&str>,
+) -> bool {
+    let present = |v: Option<&str>| v.is_some_and(|s| !s.trim().is_empty());
+    if !present(wayland_display) && !present(wayland_socket) {
+        return true;
+    }
+    let desktop = desktop.unwrap_or("").to_ascii_lowercase();
+    desktop.contains("gnome") || desktop.contains("unity")
+}
+
+fn should_skip_wayland() -> bool {
+    let display = std::env::var("WAYLAND_DISPLAY").ok();
+    let socket = std::env::var("WAYLAND_SOCKET").ok();
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    should_skip_wayland_env(display.as_deref(), socket.as_deref(), desktop.as_deref())
+}
+
+/// Wayland 前端退出后的收尾：若同进程 DBus 前端还活着，继续守候它；
+/// 否则按 `wayland_failed` 决定退出码。
+fn wait_for_dbus(handle: Option<fcitx_dbus::DbusHandle>, wayland_failed: bool) {
+    if let Some(h) = handle {
+        if h.owned && !h.join.is_finished() {
+            eprintln!("xime: Wayland 前端已退出，已释放单实例锁，继续守候同进程 DBus 前端");
+            match h.join.join() {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => {
+                    eprintln!("xime: DBus 前端退出: {e}");
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    eprintln!("xime: DBus 线程异常退出");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let _ = h.join.join();
+    }
+    if wayland_failed {
+        std::process::exit(1);
+    }
+}
+
+/// `xime --both`：单进程同时运行 Wayland 与 fcitx5 DBus 前端。
+#[allow(clippy::too_many_arguments)]
+fn run_both(
+    inline_cands: bool,
+    verbose: bool,
+    style: popup::Style,
+    variant: zh::Variant,
+    english: bool,
+    en_passthrough: bool,
+    args: Vec<String>,
+    use_slint: bool,
+    fe: wayland::Frontend,
+) {
+    let global = if english {
+        session::Global::with_initial(false, variant, verbose, "xime")
+    } else {
+        session::Global::new(variant, verbose, "xime")
+    };
+    app_name::start_service(verbose);
+
+    // 分支 A：没有 Wayland 席位 / GNOME。不拿 xime.lock，直接当纯 DBus 守护。
+    if should_skip_wayland() {
+        eprintln!("xime: 没有可用的 Wayland 席位，--both 退化为纯 DBus 前端");
+        if let Err(e) = fcitx_dbus::run_with_global(global, variant, true, None) {
+            eprintln!("xime: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // 分支 B：尝试拿 Wayland 席位锁。
+    let lock = match single_instance::try_lock_guard() {
+        Some(g) => g,
+        None => {
+            // 已有 Wayland 实例：尝试只补 DBus 半边。服务名若也被占，线程会自行退出。
+            match fcitx_dbus::spawn_in_process(global, variant) {
+                Some(h) if h.owned => {
+                    eprintln!("xime: Wayland 前端已由另一实例持有，本进程只接管 DBus");
+                    match h.join.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => eprintln!("xime: DBus 前端退出: {e}"),
+                        Err(_) => eprintln!("xime: DBus 线程异常退出"),
+                    }
+                }
+                Some(h) => {
+                    let _ = h.join.join();
+                    eprintln!("xime: 已有实例在运行，退出（运行中切换输入法用 xime-switch）");
+                }
+                None => eprintln!("xime: 已有实例在运行，退出"),
+            }
+            return;
+        }
+    };
+
+    // DBus 先起：它只抢服务名，不会碰 Wayland 连接；失败也不影响主线程。
+    let dbus = fcitx_dbus::spawn_in_process(global.clone(), variant);
+
+    let mut x = match Xime::new(
+        inline_cands,
+        verbose,
+        style,
+        global.clone(),
+        en_passthrough,
+        args,
+        use_slint,
+        fe,
+    ) {
+        Some(x) => x,
+        None => {
+            drop(lock);
+            wait_for_dbus(dbus, true);
+            return;
+        }
+    };
+
+    let result = x.run();
+    let no_seat = x.no_seat;
+    if let Err(e) = &result {
+        eprintln!("xime: {e}");
+    }
+    if no_seat {
+        eprintln!("xime: 没有拿到输入法席位");
+    }
+    // 先放锁：Wayland 前端退出后，KWin 可能立刻拉起新实例。
+    drop(lock);
+    wait_for_dbus(dbus, result.is_err() || no_seat);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let style = cli::parse_style(&args);
@@ -283,8 +420,23 @@ fn main() {
     let en_passthrough = args.iter().any(|a| a == "--en-passthrough") || !en_completion;
     let use_slint = !args.iter().any(|a| a == "--legacy-ui");
 
-    // 守卫活到 main 结束；Wayland 前端退出后若退化为纯 DBus，会在 T4.4 的
-    // `--both` 分支里显式 drop 它，把席位让给随后由 KWin 拉起的实例。
+    if args.iter().any(|a| a == "--both") {
+        run_both(
+            inline_cands,
+            verbose,
+            style,
+            variant,
+            english,
+            en_passthrough,
+            args.clone(),
+            use_slint,
+            cli::parse_frontend(&args),
+        );
+        return;
+    }
+
+    // 守卫活到 main 结束；Wayland 前端退出后若退化为纯 DBus，会在 `--both`
+    // 分支里显式 drop 它，把席位让给随后由 KWin 拉起的实例。
     let _lock = match single_instance::try_lock_guard() {
         Some(g) => g,
         None => {
@@ -319,5 +471,25 @@ fn main() {
     }
     if x.no_seat {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::should_skip_wayland_env;
+
+    #[test]
+    fn should_skip_wayland_detects_x11_and_gnome() {
+        // 无 Wayland 席位：X11 / 纯 DBus
+        assert!(should_skip_wayland_env(None, None, None));
+        assert!(should_skip_wayland_env(Some("   "), None, Some("KDE")));
+        // GNOME / Unity：Mutter 不实现 zwp_input_method_v2
+        assert!(should_skip_wayland_env(Some("wayland-0"), None, Some("GNOME")));
+        assert!(should_skip_wayland_env(None, Some("5"), Some("ubuntu:GNOME")));
+        assert!(should_skip_wayland_env(Some("wayland-1"), None, Some("Unity")));
+        // 正常 Wayland 桌面
+        assert!(!should_skip_wayland_env(Some("wayland-0"), None, Some("KDE")));
+        assert!(!should_skip_wayland_env(None, Some("5"), Some("Hyprland")));
+        assert!(!should_skip_wayland_env(Some("wayland-0"), None, None));
     }
 }

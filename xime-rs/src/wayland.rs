@@ -1552,6 +1552,31 @@ fn is_variant_toggle(sym: u32, mods: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingSink {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl session::PopupSink for RecordingSink {
+        fn show(
+            &self,
+            _rect: (i32, i32, i32, i32),
+            _cands: &[String],
+            _sel: usize,
+            _mode: popup::Mode,
+        ) {
+            self.calls.lock().unwrap().push("show");
+        }
+
+        fn hide(&self) {
+            self.calls.lock().unwrap().push("hide");
+        }
+
+        fn backend(&self) -> &'static str {
+            "recording"
+        }
+    }
 
     #[test]
     fn simplified_traditional_toggle_key() {
@@ -2114,5 +2139,39 @@ xkb_symbols "pc+us" {
             .filter(|r| matches!(r, WireReq::VkKeymap(_)))
             .count();
         assert_eq!(km_uploads, 1, "同一份 keymap 只应上传给虚拟键盘一次");
+    }
+
+    #[test]
+    fn shared_global_syncs_chinese_and_variant_between_wayland_and_dbus() {
+        let shared = session::Global::with_initial(true, crate::zh::Variant::Hans, false, "test");
+        let wayland = shared.clone();
+        let dbus = shared.clone();
+
+        assert!(wayland.chinese());
+        dbus.inner.lock().unwrap().chinese = false;
+        assert!(!wayland.chinese(), "DBus 侧改中英态，Wayland 侧应立刻看到");
+
+        let v = wayland.toggle_variant();
+        assert_eq!(dbus.variant(), v, "Wayland 侧切简繁，DBus 侧应立刻看到");
+
+        dbus.inner.lock().unwrap().chinese = true;
+        assert!(wayland.chinese(), "反向同步同样成立");
+    }
+
+    #[test]
+    fn wayland_toggle_does_not_trigger_dbus_popup_osd() {
+        let (mut x, _srv) = make_test_xime();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        x.global
+            .set_popup(Some(Arc::new(RecordingSink { calls: calls.clone() })));
+        // 走 per-app 覆盖分支，避免 toggle() 改写宿主 $XDG_RUNTIME_DIR/xime-im-state。
+        x.sess.chinese_override = Some(true);
+
+        x.toggle_language().unwrap();
+
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "Wayland 只画自己的 OSD，不应调用 DBus 的 PopupSink"
+        );
     }
 }

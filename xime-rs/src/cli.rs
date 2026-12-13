@@ -50,9 +50,11 @@ pub(crate) fn usage() {
     );
     println!("  --en-completion     英文模式启用前缀补全 + 候选窗（旧行为，按需开启）");
     println!("  --check             诊断：检查协议可用性与接线状态");
-    println!("  --dbus              以 fcitx5 DBus 前端运行（接管 org.fcitx.Fcitx5）");
+    println!("  --dbus              仅以 fcitx5 DBus 前端运行（接管 org.fcitx.Fcitx5）");
     println!("                      用于微信/WPS/Electron/GNOME/X11 等自带 fcitx5-qt 的程序；");
-    println!("                      与 fcitx5 及本程序的 Wayland 前端互斥，二者只能留一个");
+    println!("                      与 fcitx5 互斥；单独运行时不含 Wayland 前端");
+    println!("  --both              单进程同时运行 Wayland + fcitx5 DBus 两个前端");
+    println!("                      （xime-both 默认走这条；无 Wayland 席位时自动退化为纯 DBus）");
     println!("  --ibus              以 IBus 引擎运行（接管 org.freedesktop.IBus.Xime）");
     println!("                      用于 GNOME：Mutter 不实现 zwp_input_method_v2，而 GTK4 /");
     println!("                      Firefox / Chromium 只认 IBus；需要 ibus-daemon 在跑");
@@ -77,7 +79,7 @@ pub(crate) fn usage() {
     println!("  konsole = en        # 终端默认英文（支持尾通配 code* = en）");
     println!("  workbuddy = zh      # 聊天/文档默认中文");
     println!("  （多条命中取最具体的：精确名 > 长前缀 > 短前缀）");
-    println!("  （当前仅 fcitx5 DBus 前端能拿到程序名；Wayland/IBus 链路拿不到，跟随全局）");
+    println!("  （Wayland 经桌面焦点组件、DBus 前端经 fcitx5 program 字段获取；IBus 链路通常拿不到）");
 }
 
 /// 取 `--flag value` 的值
