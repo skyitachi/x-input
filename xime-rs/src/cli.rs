@@ -128,13 +128,6 @@ pub(crate) fn parse_cli_overrides(args: &[String]) -> config::CliOverrides {
     overrides
 }
 
-/// 从命令行组装候选窗样式
-///
-/// 顺序：全局配置（系统 → 用户 → XIME_THEME）先落地，命令行只覆盖显式指定的项。
-pub(crate) fn parse_style(args: &[String]) -> popup::Style {
-    config::ConfigStore::load(parse_cli_overrides(args)).style()
-}
-
 /// 从命令行解析输出形态（简体 / 繁体）
 pub(crate) fn parse_variant(args: &[String]) -> zh::Variant {
     match flag_value(args, "--zh") {

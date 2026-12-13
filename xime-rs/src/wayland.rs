@@ -5,7 +5,6 @@
 //! `crate::session`，与 DBus / IBus 前端共享同一份交互逻辑。
 
 use crate::app_mode;
-use crate::cli::parse_style;
 use crate::config;
 use crate::dict;
 use crate::keymap::{self, Keymap};
@@ -129,8 +128,10 @@ pub(crate) struct Xime {
     consumed: Vec<bool>,
     /// 与 DBus / IBus 前端共享的中英态、简繁态与活跃应用覆盖。
     global: std::sync::Arc<session::Global>,
-    /// `[apps]` 规则，启动时从配置读入
-    apps: Vec<config::AppRule>,
+    /// 进程级共享配置：Wayland / DBus / popup 线程共用同一份。
+    config: std::sync::Arc<config::ConfigStore>,
+    /// 上一次同步的配置 generation，用于无锁快路径判断。
+    cfg_gen: u64,
     /// 英文模式下完全透传按键，不做补全
     en_passthrough: bool,
     /// 当前焦点是终端（content_purpose=terminal）：英文模式退化为纯透传，中文模式照常组字
@@ -143,9 +144,6 @@ pub(crate) struct Xime {
     running: bool,
     /// 启动时的命令行参数：配置热重载后要用它重新叠加 CLI 覆盖
     args: Vec<String>,
-    /// 配置文件指纹与上次检查时间（热重载用）
-    cfg_stamp: u64,
-    cfg_checked: Option<std::time::Instant>,
     /// Slint 候选窗渲染器。Some = 用 Slint，None = 手写 Canvas（--legacy-ui）。
     slint_ui: Option<ui_slint::SharedSlint>,
     /// 中英切换提示的到期时刻
@@ -157,7 +155,7 @@ impl Xime {
     pub(crate) fn new(
         inline_cands: bool,
         verbose: bool,
-        style: popup::Style,
+        config: std::sync::Arc<config::ConfigStore>,
         global: std::sync::Arc<session::Global>,
         en_passthrough: bool,
         args: Vec<String>,
@@ -173,6 +171,8 @@ impl Xime {
         };
         dict::init();
         let variant = global.variant();
+        let style = config.style();
+        let cfg_gen = config.generation();
 
         // 初始缩放：XIME_SCALE 环境变量优先（便于覆盖/测试）。
         let env_scale = std::env::var("XIME_SCALE")
@@ -248,7 +248,8 @@ impl Xime {
             mods_locked: 0,
             group: 0,
             consumed: vec![false; CONSUMED_MAX],
-            apps: config::Settings::load().apps,
+            config,
+            cfg_gen,
             en_passthrough,
             terminal_purpose: false,
             selftest_done: false,
@@ -258,8 +259,6 @@ impl Xime {
             global,
             running: true,
             args,
-            cfg_stamp: config::stamp(),
-            cfg_checked: None,
             slint_ui,
             osd_deadline: None,
         })
@@ -972,11 +971,16 @@ impl Xime {
             .unwrap_or_else(|| self.global.chinese())
     }
 
+    /// 按「用户记忆 > [apps] 规则」求某程序的默认中英状态。
+    fn app_override(&self, program: Option<&str>) -> Option<bool> {
+        program.and_then(|p| app_mode::get(p).or_else(|| self.config.app_default(p)))
+    }
+
     fn apply_app_mode(&mut self) {
+        // 切窗口时也检查配置：用户刚改完 [apps] 后切换到另一个应用应立即生效。
+        self.sync_config();
         let program = crate::app_name::current();
-        let override_ = program
-            .as_deref()
-            .and_then(|p| app_mode::get(p).or_else(|| config::match_app(&self.apps, p)));
+        let override_ = self.app_override(program.as_deref());
         if let Some(p) = &program {
             self.log(&format!(
                 "焦点应用 {p}（{}）→ {}",
@@ -1142,20 +1146,14 @@ impl Xime {
         Ok(())
     }
 
-    fn maybe_reload_config(&mut self) {
-        let now = std::time::Instant::now();
-        if let Some(t) = self.cfg_checked {
-            if now.duration_since(t).as_millis() < 400 {
-                return;
-            }
-        }
-        self.cfg_checked = Some(now);
-        let stamp = config::stamp();
-        if stamp == self.cfg_stamp {
+    fn sync_config(&mut self) {
+        self.config.maybe_reload();
+        let gen = self.config.generation();
+        if gen == self.cfg_gen {
             return;
         }
-        self.cfg_stamp = stamp;
-        self.style = parse_style(&self.args);
+        self.cfg_gen = gen;
+        self.style = self.config.style();
         if let Some(ui) = self.slint_ui.as_ref() {
             ui.reload(&self.style);
         }
@@ -1170,7 +1168,7 @@ impl Xime {
         if !self.ready() {
             return Ok(());
         }
-        self.maybe_reload_config();
+        self.sync_config();
         if !self.eff_chinese() {
             return self.refresh_en();
         }
@@ -1660,11 +1658,16 @@ xkb_symbols "pc+us" {
         let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
         assert_eq!(r, 0);
         dict::init();
+        let config_store = config::ConfigStore::from_settings(
+            config::Settings::default(),
+            config::CliOverrides::default(),
+        );
+        let cfg_gen = config_store.generation();
         let style = popup::Style {
             layout: popup::Layout::Horizontal,
             cols: 6,
             dark: false,
-            theme: config::Settings::load().theme,
+            theme: config::Theme::default(),
         };
         let mut x = Xime {
             conn: Conn::from_fd(sv[0]),
@@ -1684,7 +1687,8 @@ xkb_symbols "pc+us" {
             scale_locked: true,
             im: 8,
             grab: 0,
-            apps: Vec::new(),
+            config: config_store,
+            cfg_gen,
             im_active: false,
             im_pending_active: false,
             im_pending_activate: false,
@@ -1731,8 +1735,6 @@ xkb_symbols "pc+us" {
             style,
             running: true,
             args: vec!["--test-no-shared-im".into()],
-            cfg_stamp: 0,
-            cfg_checked: None,
             slint_ui: None,
             osd_deadline: None,
         };
@@ -2139,6 +2141,30 @@ xkb_symbols "pc+us" {
             .filter(|r| matches!(r, WireReq::VkKeymap(_)))
             .count();
         assert_eq!(km_uploads, 1, "同一份 keymap 只应上传给虚拟键盘一次");
+    }
+
+    #[test]
+    fn wayland_sync_config_reflects_reloaded_apps_and_style() {
+        let (mut x, _srv) = make_test_xime();
+
+        let mut settings = x.config.settings_snapshot();
+        settings.layout = popup::Layout::Vertical;
+        settings.cols = 4;
+        settings.apps = vec![config::AppRule {
+            pattern: "xime-test-nonexistent-app".into(),
+            chinese: false,
+        }];
+        assert!(x.config.replace_for_test(settings));
+
+        x.sync_config();
+
+        assert_eq!(x.style.layout, popup::Layout::Vertical);
+        assert_eq!(x.style.cols, 4);
+        assert_eq!(
+            x.app_override(Some("xime-test-nonexistent-app")),
+            Some(false),
+            "[apps] 规则热重载后应立即影响应用默认态"
+        );
     }
 
     #[test]

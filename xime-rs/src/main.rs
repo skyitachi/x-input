@@ -76,7 +76,7 @@ fn wait_for_dbus(handle: Option<fcitx_dbus::DbusHandle>, wayland_failed: bool) {
 fn run_both(
     inline_cands: bool,
     verbose: bool,
-    style: popup::Style,
+    config: std::sync::Arc<config::ConfigStore>,
     variant: zh::Variant,
     english: bool,
     en_passthrough: bool,
@@ -131,7 +131,7 @@ fn run_both(
     let mut x = match Xime::new(
         inline_cands,
         verbose,
-        style,
+        config,
         global.clone(),
         en_passthrough,
         args,
@@ -426,7 +426,7 @@ fn main() {
         run_both(
             inline_cands,
             verbose,
-            style,
+            config_store.clone(),
             variant,
             english,
             en_passthrough,
@@ -457,7 +457,7 @@ fn main() {
     let mut x = match Xime::new(
         inline_cands,
         verbose,
-        style,
+        config_store.clone(),
         global,
         en_passthrough,
         args.clone(),
