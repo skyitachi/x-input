@@ -26,6 +26,7 @@
 //! 只给自家模块、deepin 控制中心同理），真实惯例本来就是独立窗口。
 //! 所以「原生」的落点是控件的度量与配色，不是宿主集成——见 `theme.rs`。
 
+pub(crate) mod apps;
 pub mod form;
 pub mod model;
 pub mod schema;
