@@ -142,8 +142,8 @@ pub(crate) struct Xime {
     verbose: bool,
     style: popup::Style,
     running: bool,
-    /// 启动时的命令行参数：配置热重载后要用它重新叠加 CLI 覆盖
-    args: Vec<String>,
+    /// 仅测试用：跳过从宿主 `xime-im-state` 同步，避免并行单测被本机状态影响。
+    test_no_shared_im: bool,
     /// Slint 候选窗渲染器。Some = 用 Slint，None = 手写 Canvas（--legacy-ui）。
     slint_ui: Option<ui_slint::SharedSlint>,
     /// 中英切换提示的到期时刻
@@ -173,6 +173,7 @@ impl Xime {
         let variant = global.variant();
         let style = config.style();
         let cfg_gen = config.generation();
+        let test_no_shared_im = args.iter().any(|a| a == "--test-no-shared-im");
 
         // 初始缩放：XIME_SCALE 环境变量优先（便于覆盖/测试）。
         let env_scale = std::env::var("XIME_SCALE")
@@ -258,7 +259,7 @@ impl Xime {
             style,
             global,
             running: true,
-            args,
+            test_no_shared_im,
             slint_ui,
             osd_deadline: None,
         })
@@ -947,8 +948,7 @@ impl Xime {
     }
 
     fn sync_shared_im(&mut self) {
-        #[cfg(test)]
-        if self.args.iter().any(|a| a == "--test-no-shared-im") {
+        if self.test_no_shared_im {
             return;
         }
         let Some(zh) = self.global.sync_shared_changed() else {
@@ -1734,7 +1734,7 @@ xkb_symbols "pc+us" {
             verbose: false,
             style,
             running: true,
-            args: vec!["--test-no-shared-im".into()],
+            test_no_shared_im: true,
             slint_ui: None,
             osd_deadline: None,
         };
