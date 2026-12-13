@@ -150,7 +150,7 @@ pub(crate) struct Xime {
     cfg_stamp: u64,
     cfg_checked: Option<std::time::Instant>,
     /// Slint 候选窗渲染器。Some = 用 Slint，None = 手写 Canvas（--legacy-ui）。
-    slint_ui: Option<ui_slint::SlintUi>,
+    slint_ui: Option<ui_slint::SharedSlint>,
     /// 中英切换提示的到期时刻
     osd_deadline: Option<std::time::Instant>,
 }
@@ -185,7 +185,7 @@ impl Xime {
         let init_scale = env_scale.unwrap_or(1.0);
 
         let slint_ui = if use_slint {
-            match ui_slint::SlintUi::new(init_scale, &style) {
+            match ui_slint::SharedSlint::get(init_scale, &style) {
                 Some(ui) => {
                     eprintln!(
                         "xime: 候选窗使用 Slint 软件渲染，初始 scale={init_scale}，形态={}",
@@ -289,9 +289,6 @@ impl Xime {
             return;
         }
         self.scale = scale;
-        if let Some(ui) = self.slint_ui.as_mut() {
-            ui.set_scale(scale);
-        }
         self.log(&format!("缩放 {scale:.3} ← {source}"));
         if self.visible {
             let cands = if self.eff_chinese() {
@@ -1160,7 +1157,7 @@ impl Xime {
         }
         self.cfg_stamp = stamp;
         self.style = parse_style(&self.args);
-        if let Some(ui) = self.slint_ui.as_mut() {
+        if let Some(ui) = self.slint_ui.as_ref() {
             ui.reload(&self.style);
         }
         self.log(&format!(
@@ -1306,20 +1303,30 @@ impl Xime {
             return self.popup_hide();
         }
 
-        let (w, h, pixels): (i32, i32, Vec<u32>) = match self.slint_ui.as_mut() {
+        // 克隆的是轻量句柄（Sender），避免 `ui` 的借用挡住下面 `popup_hide(&mut self)`。
+        let slint_ui = self.slint_ui.clone();
+        let (w, h, pixels): (i32, i32, Vec<u32>) = match slint_ui.as_ref() {
             Some(ui) if mode == popup::Mode::Osd => {
-                let (w, h) = ui.render_osd(&shown[0]);
+                let Some((w, h, pixels)) =
+                    ui.render_osd(&shown[0], self.scale, &self.style)
+                else {
+                    return Ok(());
+                };
                 if w <= 0 || h <= 0 {
                     return Ok(());
                 }
-                (w, h, ui.out().to_vec())
+                (w, h, pixels)
             }
             Some(ui) => {
-                let (w, h) = ui.render(&shown, has_prev, has_next);
+                let Some((w, h, pixels)) =
+                    ui.render(&shown, has_prev, has_next, self.scale, &self.style)
+                else {
+                    return self.popup_hide();
+                };
                 if w <= 0 || h <= 0 {
                     return self.popup_hide();
                 }
-                (w, h, ui.out().to_vec())
+                (w, h, pixels)
             }
             None if mode == popup::Mode::Osd => {
                 let probe = Canvas::new(1, 1);
