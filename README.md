@@ -19,6 +19,10 @@ Hyprland 等 Wayland 桌面上打中文。
 任何字体。拼音（`xiaolian`）与英文单词（中文模式下敲 `fire`）都能命中，插在词候选之后的
 第一页位置。
 
+配置改动（`[apps]` 规则、候选窗布局/主题/列数）保存后**无需重启输入法**：
+Wayland 与 XWayland/DBus 两侧共享同一份运行时配置，已打开的窗口也会在下次
+按键/聚焦时生效；`xime --settings` 保存后通过 D-Bus 立即触发重载。
+
 详细机制见 [`docs/xime-key-flow.md`](docs/xime-key-flow.md)。
 
 ## 目录结构

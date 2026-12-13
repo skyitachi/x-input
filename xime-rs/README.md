@@ -298,6 +298,10 @@ workbuddy     = zh
 **记忆 > `[apps]` 规则 > 全局**。多条规则同时命中取最具体的那条（精确名 >
 长前缀 > 短前缀，与书写顺序无关——`[apps]` 的键按散列表存，顺序本来就不稳定）。
 
+改完 `[apps]` 保存后**不用重启输入法**：Wayland 与 DBus 前端共享同一份
+`ConfigStore`，新建窗口与已打开的窗口都会按 `apps_generation` 快路径在下次
+按键/聚焦时切到新规则；`xime --settings` 保存后更是通过 `ReloadConfig` 立即生效。
+
 ```sh
 xime --app-modes            # 看规则与已记住的状态
 xime --app-name             # 排查：当前应用名、来源、最终会用的模式
@@ -791,6 +795,10 @@ xime-setup --bind        # 给切换绑个快捷键（默认 CTRL + ALT + SPACE�
   KWin 重载（`kwriteconfig6 --notify`），候选窗当场换人，不用注销。
   KWin 6.6 对单次变更常常不重载，`xime-switch` 会自动走「先切对端再切回目标」的
   两段式兜底确保生效；切完还会轮询进程，确认目标输入法真的起来了。
+  切到 `fcitx5` 时会先停掉 `xime.service` 与 `xime-both` 看门狗、删除用户级
+  `org.fcitx.Fcitx5.service`，再用「空串卸载 → fcitx5」两段式切换，避免 D-Bus
+  激活在空窗期把 `xime-both --dbus-only` 拉回来抢服务名；`xime-both` 看门狗
+  也会在发现 `kwinrc` 不再指向 xime 后 5 秒内自退。
   两边的 desktop 条目都**不带** `--dbus`——xime 已有 `zwp_input_method_v1` 前端，
   KDE 下由 `--frontend auto` 自动选中（见 `docs/kde-input-method-v1.md`）。
 
@@ -1069,8 +1077,12 @@ hl_pad_y = 1
 border_width = 1
 ```
 
-**不用重启**：主循环每 400ms 检查一次配置文件指纹（mtime + 大小），变了就重算
-`Style`，接着的 `refresh` 会用新度量重新 `measure`，尺寸变了自动重建 shm 缓冲。
+**不用重启**：Wayland、DBus 与两个自绘候选窗线程共享同一个 `ConfigStore`。
+每 400ms 检查一次配置指纹（mtime 纳秒 + inode + 大小，同秒等长改写也能识别），
+变了就重算 `Style`；后续渲染直接用新度量，尺寸变了自动重建 shm 缓冲。
+`xime --settings` 保存时还会通过 D-Bus `ReloadConfig` 主动通知运行中的实例，
+保存即刻生效；改 `[apps]` 规则同样无需重启，**已打开的窗口**也会在下次按键/聚焦时
+感知变化。唯一例外是 `popup_backend` 切换，仍需重启输入法。
 
 #### 复用 fcitx5 主题
 

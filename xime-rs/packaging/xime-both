@@ -199,6 +199,14 @@ kwin_seat_watchdog() {
     _last=0
     while :; do
         sleep 5
+        # 用户已用 xime-switch 切到 fcitx5：kwinrc 不再指向 xime，立即退场。
+        # 否则 xime.lock 一释放，这里会每 30 秒翻一次 VirtualKeyboard，
+        # 把正在运行的 fcitx5 反复顶掉。
+        if ! kde_im_entry_is_xime; then
+            say "kwinrc InputMethod 已不再指向 xime，看门狗退出"
+            pidfile_clear
+            exit 0
+        fi
         if wayland_front_alive; then
             _last=0
             continue

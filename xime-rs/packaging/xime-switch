@@ -343,6 +343,22 @@ EOF
     printf '%s' "$d"
 }
 
+# 切回 xime 时恢复 systemd 用户单元（KDE 下它只负责席位看门狗）。
+ensure_xime_unit() {
+    if systemd_ready && unit_installed "$XIME_UNIT"; then
+        systemctl --user enable --quiet "$XIME_UNIT" 2>/dev/null || true
+        systemctl --user start --quiet "$XIME_UNIT" 2>/dev/null || true
+    fi
+}
+
+# 报告 org.fcitx.Fcitx5 当前持有者，切换后用来确认没有被残留 xime 抢走。
+say_dbus_owner() {
+    command -v busctl >/dev/null 2>&1 || return 0
+    _o=$(busctl --user list 2>/dev/null |
+        awk '$1 == "org.fcitx.Fcitx5" { print $3; exit }')
+    say "  服务名 org.fcitx.Fcitx5 持有者: ${_o:-无人}"
+}
+
 kde_switch() {
     target=$1
     f=${KWINRC:-${HOME}/.config/kwinrc}
@@ -361,22 +377,34 @@ kde_switch() {
         _alive=0
         if pgrep -x "$target" >/dev/null 2>&1; then _alive=1; fi
         if [ "$_alive" = 1 ]; then
+            [ "$target" = xime ] && ensure_xime_unit
             say "KDE: 当前已是 $im，无需切换"
             return 0
         fi
         say "KDE: 配置已是 $im 但进程未运行，强制重载让 KWin 重新拉起"
     fi
 
-    # KWin 6.6 对单次 InputMethod 变更经常不重载；两段式（先切到对端再切回目标）
-    # 实测能强制它卸载旧输入法、加载新的，切换当场生效。
-    if [ "$target" = xime ]; then
-        other=$(fcitx_desktop)
+    # KWin 6.6 对单次 InputMethod 变更经常不重载；两段式（先卸载/切到对端，
+    # 再切回目标）实测能强制它卸载旧输入法、加载新的。
+    if [ "$target" = fcitx5 ]; then
+        # 关键：先彻底清掉 xime 侧，再动 KWin。否则 xime-both 看门狗或用户级
+        # D-Bus 服务文件会在切换空窗期把 xime-both --dbus-only 激活回来抢服务名。
+        stop_xime
+        # 第一段用空串卸载当前虚拟键盘（比写 xime.desktop 安全：不会重新拉起 xime）
+        kde_write_im ""
+        sleep 1
+        rm -f "$DBUS_SERVICE" 2>/dev/null || true
+        kde_write_im "$im"
+        sleep 2
+        # 双保险：第二段期间若仍有 D-Bus 激活/残留进程，再清一次
+        rm -f "$DBUS_SERVICE" 2>/dev/null || true
+        pkill -x xime 2>/dev/null || true
     else
-        other=$(kde_xime_desktop)
+        other=$(fcitx_desktop)
+        kde_write_im "$other"
+        sleep 2
+        kde_write_im "$im"
     fi
-    kde_write_im "$other"
-    sleep 2
-    kde_write_im "$im"
     say "KDE: InputMethod → $im"
 
     # 等 KWin 重载拉起目标输入法（最多 ~10 秒），让切换结果当场可见
@@ -391,10 +419,12 @@ kde_switch() {
         sleep 0.5
     done
     if [ "$target" = xime ]; then
+        ensure_xime_unit
         running xime && say "  xime 已由 KWin 拉起 ✅" || say "  ⚠ xime 未启动，可能需要注销重登"
     else
         running fcitx5 && say "  fcitx5 已由 KWin 拉起 ✅" || say "  ⚠ fcitx5 未启动"
     fi
+    say_dbus_owner
 }
 
 usage() {
