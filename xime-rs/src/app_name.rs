@@ -25,6 +25,7 @@
 //!    宁可返回 `None` 跟随全局，也不给错答案。
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// 推送服务的总线名 / 对象路径 / 接口名。KWin 脚本与 GNOME 扩展按这三个值回调。
@@ -70,7 +71,16 @@ struct Cache {
     /// 屏幕坐标。没有这份偏移，候选窗就会画到窗口装饰上方去——窗口越大偏得越明显，
     /// 在左上角的小窗里反而不容易看出来。
     win_pos: Option<(i32, i32)>,
+    /// 上一次已经发布到 `xime-focus-window` 的值（包括 `None`）。
+    /// 用来消除 KWin 每 2 秒保活推送时的无谓读盘比对。
+    last_published: Option<Option<(i32, i32)>>,
 }
+
+/// 本进程是否成功持有 `org.xime.Focus`。
+///
+/// 持有时内存 `win_pos` 是权威真相，`window_offset()` 绝不能再回读
+/// `xime-focus-window`——那可能是上一次已死进程留下的陈旧坐标。
+static SERVICE_OWNED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> &'static Mutex<Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -100,13 +110,18 @@ fn offset_file() -> Option<std::path::PathBuf> {
 /// 把偏移写进共享文件（`None` = 清除）。旧值相同时不重写，避免每两秒一次保活推送
 /// 都在盘上留一笔。
 fn publish_offset(pos: Option<(i32, i32)>) {
+    // 先短锁做内存去重，磁盘 I/O 全部放在锁外。
+    {
+        let mut g = lock();
+        if g.last_published == Some(pos) {
+            return;
+        }
+        g.last_published = Some(pos);
+    }
     let Some(path) = offset_file() else { return };
     match pos {
         Some((x, y)) => {
-            let text = format!("{x} {y}");
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-                let _ = std::fs::write(&path, text);
-            }
+            let _ = std::fs::write(&path, format!("{x} {y}"));
         }
         None => {
             let _ = std::fs::remove_file(&path);
@@ -226,8 +241,23 @@ async fn serve() -> Result<(), zbus::Error> {
         .serve_at(OBJ_PATH, FocusService)
         .build()
         .await?;
+
+    // 抢到服务名后先清掉上一次死进程留下的陈旧偏移，再标记本进程持有。
+    publish_offset(None);
+    SERVICE_OWNED.store(true, Ordering::Release);
+    let _guard = ServiceOwnedGuard;
     futures_lite::future::pending::<()>().await;
     Ok(())
+}
+
+/// `serve()` 退出时复位所有权并清掉共享文件。
+struct ServiceOwnedGuard;
+
+impl Drop for ServiceOwnedGuard {
+    fn drop(&mut self) {
+        SERVICE_OWNED.store(false, Ordering::Release);
+        publish_offset(None);
+    }
 }
 
 /// 当前焦点应用名，已归一化。`None` = 这条链路上拿不到，调用方回退全局。
@@ -262,10 +292,23 @@ pub fn last() -> Option<(String, Source)> {
 /// D-Bus 前端也能拿到 KWin 推来的几何。完全没有就返回零点，行为与修复前一致——
 /// 宁可位置不准，也不要位置乱跳。
 pub fn window_offset() -> (i32, i32) {
-    match lock().win_pos {
-        Some(p) => p,
-        None => read_published_offset().unwrap_or((0, 0)),
+    let mem_pos = lock().win_pos;
+    let owned = SERVICE_OWNED.load(Ordering::Acquire);
+    window_offset_with(mem_pos, owned, read_published_offset)
+}
+
+/// 纯分支逻辑，供单测覆盖「自持时不读陈旧文件」而不碰进程级全局状态。
+fn window_offset_with<F>(mem_pos: Option<(i32, i32)>, service_owned: bool, read_file: F) -> (i32, i32)
+where
+    F: FnOnce() -> Option<(i32, i32)>,
+{
+    if let Some(p) = mem_pos {
+        return p;
     }
+    if service_owned {
+        return (0, 0);
+    }
+    read_file().unwrap_or((0, 0))
 }
 
 /// 本进程能直接查到的来源（不含跨进程的推送缓存），供 `--app-name` 逐条展示。
@@ -468,5 +511,27 @@ mod tests {
 
         FocusService.clear_active_app();
         assert_eq!(last(), None, "清空后不应残留上一个应用名");
+    }
+
+    #[test]
+    fn window_offset_ignores_stale_file_when_service_owned() {
+        // 本进程持有 org.xime.Focus 时，内存才是权威真相；磁盘上的旧坐标必须忽略。
+        assert_eq!(
+            window_offset_with(None, true, || Some((99, 99))),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn window_offset_reads_file_fallback_when_service_not_owned() {
+        assert_eq!(
+            window_offset_with(None, false, || Some((42, 7))),
+            (42, 7),
+            "非自持进程才允许读跨进程共享文件"
+        );
+        assert_eq!(
+            window_offset_with(Some((1, 2)), true, || panic!("内存有值时不应读文件")),
+            (1, 2)
+        );
     }
 }
