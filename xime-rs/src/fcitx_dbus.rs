@@ -62,6 +62,8 @@ struct InputContext {
     config: Arc<crate::config::ConfigStore>,
     /// 已应用到的 `[apps]` generation。无锁快路径用：99.99% 的按键直接返回。
     apps_gen: AtomicU64,
+    /// 已应用到的 `app-modes.tsv` 指纹（清空记忆也能立即回到 `[apps]`）。
+    apps_memory_stamp: AtomicU64,
     inner: Mutex<CtxInner>,
 }
 
@@ -71,6 +73,7 @@ impl InputContext {
         global: Arc<Global>,
         config: Arc<crate::config::ConfigStore>,
         apps_gen: u64,
+        apps_memory_stamp: u64,
         variant: Variant,
         program: Option<String>,
         chinese_override: Option<bool>,
@@ -82,6 +85,7 @@ impl InputContext {
             global,
             config,
             apps_gen: AtomicU64::new(apps_gen),
+            apps_memory_stamp: AtomicU64::new(apps_memory_stamp),
             inner: Mutex::new(CtxInner {
                 engine,
                 en: en::EnEngine::new(),
@@ -113,7 +117,10 @@ impl InputContext {
     fn refresh_app_rule_if_needed(&self) {
         self.config.maybe_reload();
         let latest = self.config.apps_generation();
-        if self.apps_gen.load(Ordering::Acquire) == latest {
+        let latest_memory = crate::app_mode::stamp();
+        if self.apps_gen.load(Ordering::Acquire) == latest
+            && self.apps_memory_stamp.load(Ordering::Acquire) == latest_memory
+        {
             return;
         }
 
@@ -129,6 +136,7 @@ impl InputContext {
         if let Ok(mut st) = self.inner.lock() {
             st.chinese_override = new_override;
             self.apps_gen.store(latest, Ordering::Release);
+            self.apps_memory_stamp.store(latest_memory, Ordering::Release);
         }
         if focused {
             self.global.set_active_override(new_override);
@@ -647,6 +655,7 @@ impl InputMethod {    async fn create_input_context(
             self.global.clone(),
             self.config.clone(),
             self.config.apps_generation(),
+            crate::app_mode::stamp(),
             self.variant,
             program.clone(),
             chinese_override,
@@ -1051,6 +1060,7 @@ mod tests {
             Global::with_initial(true, Variant::Hans, false, "test"),
             store.clone(),
             store.apps_generation(),
+            crate::app_mode::stamp(),
             Variant::Hans,
             Some(program.to_string()),
             None,

@@ -29,6 +29,51 @@ pub fn path() -> Option<PathBuf> {
     base_dir().map(|d| d.join("app-modes.tsv"))
 }
 
+/// 记忆表的指纹：mtime 纳秒 + inode + 大小；不存在时用固定哨兵。
+///
+/// 已打开的 DBus `InputContext` 用它判断 `xime --clear-app-modes` 是否发生，
+/// 从而在下次按键/聚焦时回退到 `[apps]` 规则。
+pub fn stamp() -> u64 {
+    match path() {
+        Some(p) => stamp_path(&p),
+        None => 0,
+    }
+}
+
+fn stamp_path(p: &std::path::Path) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(FNV_PRIME);
+    };
+    match std::fs::metadata(p) {
+        Ok(md) => {
+            mix(1);
+            let (secs, nanos) = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos() as u64))
+                .unwrap_or((0, 0));
+            mix(secs);
+            mix(nanos);
+            mix(md.len());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                mix(md.ino());
+            }
+        }
+        Err(_) => {
+            mix(0x9e37_79b9_7f4a_7c15);
+            mix(0);
+        }
+    }
+    h
+}
+
 /// 把应用名规整成 `[apps]` 规则的匹配键，也让日志统一好读。
 ///
 /// 四种来源给的形态不一样：KWin 的 `resourceClass` 是 `konsole`；GNOME 的
