@@ -88,21 +88,15 @@ pub(crate) fn flag_value(args: &[String], name: &str) -> Option<String> {
     args.get(i + 1).cloned()
 }
 
-/// 从命令行组装候选窗样式
+/// 从命令行解析候选窗样式覆盖项。
 ///
-/// 顺序：全局配置（系统 → 用户 → XIME_THEME）先落地，命令行只覆盖显式指定的项。
-pub(crate) fn parse_style(args: &[String]) -> popup::Style {
-    let cfg = config::Settings::load();
-
-    let mut style = popup::Style {
-        layout: cfg.layout,
-        cols: cfg.cols,
-        dark: cfg.theme.dark,
-        theme: cfg.theme,
-    };
+/// 只负责「用户显式写了什么」；与磁盘配置的合并交给
+/// [`config::style_from`]，这样热重载时 CLI 覆盖不会被丢掉。
+pub(crate) fn parse_cli_overrides(args: &[String]) -> config::CliOverrides {
+    let mut overrides = config::CliOverrides::default();
     if let Some(v) = flag_value(args, "--popup") {
         match popup::Layout::parse(&v) {
-            Some(l) => style.layout = l,
+            Some(l) => overrides.layout = Some(l),
             None => {
                 eprintln!("xime: 未知候选窗形态 {v}（可选 horizontal/vertical/grid）");
                 std::process::exit(2);
@@ -111,7 +105,7 @@ pub(crate) fn parse_style(args: &[String]) -> popup::Style {
     }
     if let Some(v) = flag_value(args, "--popup-cols") {
         match v.parse::<usize>() {
-            Ok(n) if (1..=9).contains(&n) => style.cols = n,
+            Ok(n) if (1..=9).contains(&n) => overrides.cols = Some(n),
             _ => {
                 eprintln!("xime: --popup-cols 需要 1..9 的整数");
                 std::process::exit(2);
@@ -120,10 +114,7 @@ pub(crate) fn parse_style(args: &[String]) -> popup::Style {
     }
     if let Some(v) = flag_value(args, "--theme") {
         match config::resolve_theme(&v) {
-            Some(t) => {
-                style.dark = t.dark;
-                style.theme = t;
-            }
+            Some(t) => overrides.theme = Some(t),
             // 兼容旧写法：--theme light / dark 已在 resolve_theme 里处理，
             // 走到这里说明名字既不是内置也不是文件，也不是已知 fcitx 主题
             None => {
@@ -134,7 +125,14 @@ pub(crate) fn parse_style(args: &[String]) -> popup::Style {
             }
         }
     }
-    style
+    overrides
+}
+
+/// 从命令行组装候选窗样式
+///
+/// 顺序：全局配置（系统 → 用户 → XIME_THEME）先落地，命令行只覆盖显式指定的项。
+pub(crate) fn parse_style(args: &[String]) -> popup::Style {
+    config::ConfigStore::load(parse_cli_overrides(args)).style()
 }
 
 /// 从命令行解析输出形态（简体 / 繁体）
@@ -902,5 +900,25 @@ pub(crate) fn probe() {
     if !done {
         eprintln!("未收到 sync 完成事件");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_overrides_reads_style_flags() {
+        let args: Vec<String> = ["--popup", "vertical", "--popup-cols", "4", "--theme", "dark"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let o = parse_cli_overrides(&args);
+        assert_eq!(o.layout, Some(popup::Layout::Vertical));
+        assert_eq!(o.cols, Some(4));
+        assert_eq!(o.theme.as_ref().map(|t| t.dark), Some(true));
+
+        let empty = parse_cli_overrides(&[]);
+        assert_eq!(empty, config::CliOverrides::default());
     }
 }

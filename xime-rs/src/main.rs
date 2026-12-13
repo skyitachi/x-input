@@ -161,7 +161,9 @@ fn run_both(
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let style = cli::parse_style(&args);
+    // 进程级唯一配置真相源；Phase 2 会把它传给 Wayland / DBus / popup 线程。
+    let config_store = config::ConfigStore::load(cli::parse_cli_overrides(&args));
+    let style = config_store.style();
     let variant = cli::parse_variant(&args);
     let english = args.iter().any(|a| a == "--en");
 
