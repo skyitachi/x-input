@@ -143,10 +143,23 @@ fn en_completion_enabled() -> bool {
 
 impl Global {
     pub fn new(variant: Variant, verbose: bool, tag: &'static str) -> Arc<Global> {
+        // 多前端共享中英状态（见 im_state 模块）：文件里有就以文件为准
+        Self::with_initial(crate::im_state::read().unwrap_or(true), variant, verbose, tag)
+    }
+
+    /// 不读 `im_state` 的构造入口：`--en` 启动与单测用。
+    ///
+    /// 单测若走 `new()` 会读到宿主真实的 `$XDG_RUNTIME_DIR/xime-im-state`，
+    /// 「本机切过英文」会让测试莫名失败，因此需要这个隔离入口。
+    pub fn with_initial(
+        chinese: bool,
+        variant: Variant,
+        verbose: bool,
+        tag: &'static str,
+    ) -> Arc<Global> {
         Arc::new(Global {
             inner: Mutex::new(GlobalInner {
-                // 多前端共享中英状态（见 im_state 模块）：文件里有就以文件为准
-                chinese: crate::im_state::read().unwrap_or(true),
+                chinese,
                 en_completion: en_completion_enabled(),
                 variant,
                 verbose,
@@ -330,17 +343,20 @@ impl Global {
             IM_EN => false,
             _ => return false,
         };
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
+        let (verbose, tag) = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            g.chinese = zh;
+            // 显式设全局态时清掉活跃覆盖，否则状态栏/外部工具点了会「看起来没反应」
+            // （显示仍走 per-app 覆盖值）。下次 focus_in 会重新登记覆盖。
+            g.active_override = None;
+            (g.verbose, g.tag)
         };
-        g.chinese = zh;
-        // 显式设全局态时清掉活跃覆盖，否则状态栏/外部工具点了会「看起来没反应」
-        // （显示仍走 per-app 覆盖值）。下次 focus_in 会重新登记覆盖。
-        g.active_override = None;
+        // 锁内只做纯内存计算：写文件放在锁外，避免阻塞另一前端按键。
         crate::im_state::write(zh);
-        if g.verbose {
-            let tag = g.tag;
+        if verbose {
             eprintln!("{tag}: 切到 {name}（{}）", if zh { "中文" } else { "英文" });
         }
         true
@@ -355,16 +371,17 @@ impl Global {
     }
 
     pub fn toggle(&self) -> bool {
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return true,
+        let (now, verbose, tag) = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return true,
+            };
+            g.chinese = !g.chinese;
+            (g.chinese, g.verbose, g.tag)
         };
-        g.chinese = !g.chinese;
-        let now = g.chinese;
-        // 同步给其它前端，避免各自漂移
+        // 同步给其它前端，避免各自漂移。写文件放在锁外。
         crate::im_state::write(now);
-        if g.verbose {
-            let tag = g.tag;
+        if verbose {
             eprintln!("{tag}: 切换为{}", if now { "中文" } else { "英文" });
         }
         now
@@ -384,21 +401,29 @@ impl Global {
     /// 几个进程分别服务不同应用：在终端（Wayland）里按 Shift 切英文，Qt / GNOME
     /// 这边必须跟着变，否则用户会遇到「同一个键在两边表现不同」且毫无提示。
     pub fn sync_shared(&self) {
-        let Some(zh) = crate::im_state::read() else {
-            return;
+        let _ = self.sync_shared_changed();
+    }
+
+    /// 与 `sync_shared` 相同，但把「是否真的发生了变化」返回给调用方。
+    ///
+    /// `--both` 同进程下 Wayland 前端需要这个返回值来决定是否清空组字状态。
+    pub fn sync_shared_changed(&self) -> Option<bool> {
+        let zh = crate::im_state::read()?;
+        let (verbose, tag) = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return None,
+            };
+            if g.chinese == zh {
+                return None;
+            }
+            g.chinese = zh;
+            (g.verbose, g.tag)
         };
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if g.chinese == zh {
-            return;
-        }
-        g.chinese = zh;
-        if g.verbose {
-            let tag = g.tag;
+        if verbose {
             eprintln!("{tag}: 同步为{}（另一前端切换）", if zh { "中文" } else { "英文" });
         }
+        Some(zh)
     }
 
     /// 记录某个客户端（owner 唯一名）名下新注册的 input context 路径。

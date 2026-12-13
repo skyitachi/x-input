@@ -283,10 +283,15 @@ fn main() {
     let en_passthrough = args.iter().any(|a| a == "--en-passthrough") || !en_completion;
     let use_slint = !args.iter().any(|a| a == "--legacy-ui");
 
-    if !single_instance::try_lock() {
-        eprintln!("xime: 已有实例在运行，退出（运行中切换输入法用 xime-switch）");
-        std::process::exit(0);
-    }
+    // 守卫活到 main 结束；Wayland 前端退出后若退化为纯 DBus，会在 T4.4 的
+    // `--both` 分支里显式 drop 它，把席位让给随后由 KWin 拉起的实例。
+    let _lock = match single_instance::try_lock_guard() {
+        Some(g) => g,
+        None => {
+            eprintln!("xime: 已有实例在运行，退出（运行中切换输入法用 xime-switch）");
+            std::process::exit(0);
+        }
+    };
 
     app_name::start_service(verbose);
 
