@@ -176,8 +176,10 @@ Slint 平台初始化失败时也会自动回退。因此两条路都不再需�
 
 ## 10. 备选评估：gpui（2026-12，0.3.0）
 
-结论先给：**Wayland 主路径接不了，X11 回退路径技术上可行但不值得**。下面是源码级依据
-（crates.io 上的 `gpui` 0.3.0 / `gpui_platform_linux` 0.3.0，Apache-2.0，2026-12-09 发布）。
+结论先给：**候选窗这条链接不了——Wayland 与 X11 两条后端都是「开窗能定位、运行期不能移动」**，
+而候选窗每键都要跟着光标走。gpui 只适合不做位置跟随的窗口（设置面板、调试器）。
+下面是源码级依据（crates.io 上的 `gpui` 0.3.0 / `gpui_platform_linux` 0.3.0，Apache-2.0，
+2026-12-09 发布）。
 
 ### 10.1 它确实比预期强的地方
 
@@ -185,22 +187,33 @@ Slint 平台初始化失败时也会自动回退。因此两条路都不再需�
   anchor / margin / exclusive_zone / keyboard_interactivity`，还专门导出
   `LayerShellNotSupportedError`（`gpui/src/platform/layer_shell.rs`）。
 - 有 override-redirect：X11 后端 `override_redirect((kind == WindowKind::PopUp) as u32)`
-  （`gpui_platform_linux/src/linux/x11/window.rs:518`），即 X11 候选窗能客户端定位。
+  （`gpui_platform_linux/src/linux/x11/window.rs:518`），即 X11 窗口能在**创建时**按给定
+  绝对坐标摆位、且不进 WM 管理。
 - 尺寸可变：layer 窗口的 `resize()` 走 `set_size` + `commit` 再等 configure，和 xime
-  现在的约束一致。
+  现在的约束一致。位置可变——没有（见 10.2 ①）。
 
 ### 10.2 三个劝退点
 
-**① 位置不能动，而候选窗每个键都要跟着光标走。**
-`LayerShellOptions.margin` 只在创建路径里 `set_margin` 一次（`linux/wayland/window.rs:192`），
-运行期没有改 margin 的 API。而 xime 是「一次建面、每帧 `layer_set_margin`」
-（`crates/xime-wl/src/proto.rs` request 3，`src/layer_popup.rs:560`）。换成 gpui 就得
-每次光标移动销毁并重建 layer surface —— 每次重建都要 configure 往返，正是本项目
-记过的坑（尺寸变都要 set_size → configure → ack → 挂缓冲）。代价是每键一次窗口重建。
+**① 位置不能动，而候选窗每个键都要跟着光标走——两条后端都动不了。**
+Wayland 侧：`LayerShellOptions.margin` 只在创建路径里 `set_margin` 一次
+（`linux/wayland/window.rs:192`），运行期没有改 margin 的 API。
+X11 侧更彻底：**公开 API 里根本没有「移动窗口」这个方法**——
+`PlatformWindow` 只有 `bounds()` 取值（`platform.rs:690`）与 `resize(size)`
+（`platform.rs:1315`），`Window` 侧同样只有 `bounds()` / `resize()`
+（`window.rs:3541` / `3582`）；而 x11 的 `resize` 只发 width/height
+（`linux/x11/window.rs:1482`，`ConfigureWindowAux::new().width().height()`）。
+创建路径里那次 `configure_window(x, y)`（`x11/window.rs:591`）不是能力，只是绕开
+「X + GNOME + Ubuntu 22 在默认位置渲染偏移」的补丁，位置至今只能在开窗那一刻定死。
+
+xime 现在是「建一次面、每帧 `layer_set_margin`」（`crates/xime-wl/src/proto.rs`
+request 3，`src/layer_popup.rs:560`）。换成 gpui 就得每次光标移动销毁并重建窗口：
+Wayland 每次重建要 configure 往返（正是本项目记过的坑：尺寸一变就要
+set_size → configure → ack → 挂缓冲），X11 每次重建要重开 GL 表面并换窗口 id。
 
 **② 会抢 `WAYLAND_SOCKET`。**
 gpui 后端 `take_wayland_socket_from_environment()` 会把 `WAYLAND_SOCKET` 里的 fd 取走
-并 `remove_var`（`linux/wayland/client.rs:212`）。这个 fd 在 KDE 下就是合成器传来的
+并 `remove_var`（`linux/wayland/client.rs:213`，`remove_var` 在 219 行，注释写明
+「`LinuxPlatform::new` 在任何线程起来之前调用」）。这个 fd 在 KDE 下就是合成器传来的
 **输入法席位**，xime 必须独占（所以 `Conn::connect_client()` 刻意忽略它另开连接）。
 同进程嵌入要么抢走席位，要么依赖「先取 fd 再 remove_var」的时序 hack。
 
@@ -219,9 +232,105 @@ CPU 位图。Slint 的 `renderer-software` 恰好提供这一层，候选条 200
 - 范式：gpui 是「App 独占主线程 + Entity/Element 树」，xime 是阻塞 poll 的协议循环；
   `ui_slint.rs` 1025 行要重写成 element 树，还得跨线程把每次按键的变化推给 UI 线程。
 
-### 10.4 如果非要做，成本最低的两个入口
+### 10.4 如果非要做，还剩哪两条路
 
-| 入口 | 工作量 | 局限 |
+原先想推「只换 `x11_popup.rs` 的绘制」当最省事的入口，查到 ① 之后这条不成立：
+X11 的 `WindowKind::PopUp` 能给 override-redirect，但**同样没有运行期移动 API**，
+候选窗跟着光标走这件事在 X11 侧一样做不到。于是只剩两条：
+
+| 入口 | 工作量 | 能解决 / 不能解决 |
 |---|---|---|
-| 只换 `x11_popup.rs` 的绘制（`WindowKind::PopUp`） | 中：一个后端、无 layer-shell 约束 | 只覆盖 X11 会话回退路径 |
-| 给上游补 `Window::set_layer_margin()` 再回来用 | 小（上游）+ 等版本 | 依赖 gpui 0.3.x 的演进节奏；仍需解决 ②③ |
+| 给上游补一个 `Window::set_bounds()`（顺带供 layer 的 margin 用） | 小（改动在 gpui 侧）+ 等版本 | 解决 ①；②（抢 `WAYLAND_SOCKET`）与 ③（只有 wgpu）仍在 |
+| 不接热路径，只在独立进程里做**固定位置**窗口（设置面板、候选窗调试器） | 小 | 不需要每键移动，②③ 的影响都降到可接受 |
+
+### 10.5 PoC 方案（待执行，尚未落地代码）
+
+上一节的结论全部来自读源码。有三件事**只有真跑一次才能定**，所以列一份最小探针方案，
+留待需要时照做。它不接进 `xime-rs`，只回答「值不值得继续」。
+
+| 要验的事 | 为什么读代码定不了 |
+|---|---|
+| `WindowKind::PopUp` 在真实 X11/KWin 或 XWayland 下是否真 override-redirect | `override_redirect(1)` 只是创建参数，WM 是否仍接管（加装饰、抢焦点、参与 `_NET_CLIENT_LIST`）要现场看 |
+| 首帧耗时与常驻内存 | 生产路径是 wgpu，后端取决于有无 GL 加速（本机 KVM / llvmpipe）。只能实测，不能估 |
+| 运行期改尺寸的代价 | `Window::resize` 只发 width/height，而候选条宽度每键都变；现在 xime 还要同时挪 x 让右端不出屏——这条已知做不到（§10.2 ①），PoC 只测「只改尺寸」够不够用 |
+
+#### 目录约定
+
+放 `poc/gpui-popup/`，**不进 `xime-rs` 的 workspace**（其 `members` 只有 `.`、
+`crates/xime-core`、`crates/xime-wl`）。理由是 gpui 会带来 wgpu / accesskit / `oo7` /
+calloop 整条链，混进去会污染 `xime-rs/Cargo.lock`（现 481 包）并拖慢 `cargo test`。
+`poc/` 自带 `Cargo.lock` 与 `.gitignore`（`/target`），验证完把目录删掉即可。
+
+#### 最小骨架（API 取自 `gpui-0.3.0/examples/layer_shell.rs`）
+
+```rust
+// poc/gpui-popup/src/main.rs
+use gpui::{
+    App, Bounds, Context, Render, Size, Window, WindowBounds, WindowKind, WindowOptions,
+    div, point, prelude::*, px, rgb,
+};
+use gpui_platform::application;
+use std::time::Instant;
+
+struct Probe { started: Instant }
+
+impl Render for Probe {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let ms = self.started.elapsed().as_secs_f64() * 1e3;
+        eprintln!("FIRST_FRAME_MS={ms:.1}");   // 只在首帧打一次，用 OnceLock 守着
+        div().size_full().flex().items_center().justify_center()
+            .bg(rgb(0x2f6feb)).child("xime gpui probe")
+    }
+}
+
+fn main() {
+    let started = Instant::now();
+    application().run(move |cx: &mut App| {
+        cx.open_window(WindowOptions {
+            titlebar: None,
+            focus: false,                                   // 候选窗不该抢焦点
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(100.), px(100.)),           // 屏内绝对坐标
+                size: Size::new(px(200.), px(30.)),          // 与候选条同量级
+            })),
+            app_id: Some("xime-gpui-probe".into()),
+            kind: WindowKind::PopUp,                        // X11 侧 -> override_redirect=1
+            ..Default::default()
+        }, |_, cx| cx.new(|_| Probe { started }))
+          .detach_and_log_err(cx);
+    });
+}
+```
+
+`Cargo.toml` 只需两行依赖（`gpui = "0.3.0"`、`gpui_platform = "0.3.0"`），默认 feature
+已含 `x11`/`wayland`；后端由 `GraphicalEnvironment::detect()` 从环境挑，要逼它走 X11 就
+`env -u WAYLAND_DISPLAY ./target/release/gpui-popup`（其自测也是这么做的，
+`linux/platform.rs:2203`）。
+
+#### 观测项与采集命令
+
+本机**没有 `xdotool` / `xwininfo`**，只有 `xprop`，命令按此写。
+
+| 观测项 | 采集方式 |
+|---|---|
+| 是否 override-redirect | `xprop -root _NET_CLIENT_LIST` **不含**该窗口（被 WM 管才有）；`xprop -id <id>` 里**没有** `WM_STATE` |
+| 是否压住其它窗口 | `xprop -root _NET_CLIENT_LIST_STACKING` 看它是否在末尾 |
+| 窗口 id | `xprop -root -f _NET_CLIENT_LIST 32a` 列出后逐个 `xprop -id $id WM_CLASS` 找 `gpui-probe` |
+| 首帧耗时 | 程序自打 `FIRST_FRAME_MS`（冷启动 = 首次运行，热启动 = 连跑第二次） |
+| 常驻内存 | 5 s 后 `grep VmRSS /proc/<pid>/status` |
+| 运行期改尺寸 | 骨架里加一条 500 ms 后连做 8 次 `window.resize()`（宽度在 200↔402 之间跳）看是否闪烁、是否丢内容；**移动位置不用测，公开 API 没有** |
+| 依赖与体积 | `cargo tree \| wc -l`、`ls -l target/release/gpui-popup`、`time cargo build --release` |
+
+#### 判据
+
+| 结果 | 结论 |
+|---|---|
+| 真 override-redirect + `resize` 8 次无闪烁不丢内容 + 首帧 < 80 ms + RSS < 120 MB + 二进制 < 25 MB | 值得去给上游补 `set_bounds()`，补完再谈接 `x11_popup.rs`；`resize` 就闪烁则连这条路也断 |
+| 首帧 > 200 ms、wgpu 初始化失败、或 `resize` 明显卡顿 | 放弃，维持 Slint 软件渲染 |
+
+#### 它不能证明什么
+
+PoC 跑通**不等于** Wayland 主路径可行：§10.2 的 ①（layer margin 运行期不可改）与
+②（`LinuxPlatform::new` 里 `take_wayland_socket_from_environment()` 取走输入法席位，
+`linux/platform.rs:329`）都还在。PoC 只覆盖 `--dbus` 前端在 X11 会话的那条回退链；
+即使它在 `resize` 上表现良好，也还要等上游补 `set_bounds()` 才谈得上接。
