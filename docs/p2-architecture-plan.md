@@ -1,10 +1,15 @@
 # xime P2 架构与可执行任务计划
 
-> **状态**：设计待施工（仅规划文档，尚未修改任何 Rust 源码、Cargo.toml 或打包脚本）
+> **状态**：已完成（2026-12-13，`xime` v0.6.0；P2-1～P2-4 全部落地并通过真机验收）
 > **前置基线**：P1 已完成并发布 `xime` v0.5.0（commit `fb232b5`，tag `p1-complete`；Workspace 三包 + `SharedSlint` + 单进程 `xime --both` + `xime-both` 瘦身）
 > **目标读者**：执行者（Claude Code）
 > **日期**：2026-12-13
 > **规模总览**：4 个 Phase（P2-1～P2-4），共 **12 个原子任务**（每个任务一次可编译提交）
+>
+> **执行结果**：12 项全部完成并分阶段提交（tag `p2-phase1`～`p2-phase4`）。workspace 189 项测试通过。
+> 真机 KDE 验收：`xime-switch fcitx5` 清理完整（服务文件删除、xime/看门狗全退、35 秒后 fcitx5 仍稳定持有服务名）→
+> 切回单个 `xime --both` 0.6.0；Wayland 与**已打开**的 XWayland 窗口均验证候选窗样式
+> （浅色横排 → 深色竖排 → 深色 3 列网格）与 `[apps]` 规则（`konsole=en`）热重载，全程 PID 不变。
 
 ---
 
