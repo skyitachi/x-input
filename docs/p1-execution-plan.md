@@ -2,8 +2,13 @@
 
 > **目标读者**：执行者（Claude Code）
 > **设计依据**：[`docs/p1-architecture-plan.md`](./p1-architecture-plan.md)（架构设计）与 [`.workbuddy/memory/MEMORY.md`](../.workbuddy/memory/MEMORY.md)（长期约定与验证纪律）
-> **状态**：待执行（规划产出日期：2026-12-13）
+> **状态**：已完成（2026-12-13，`xime` v0.5.0）
 > **总任务数**：21 个原子任务（Phase 1: 4 / Phase 2: 4 / Phase 3: 4 / Phase 4: 5 / Phase 5: 4）
+>
+> **执行结果**：21 项全部完成并分阶段提交（tag `p0-baseline` / `p1-phase1` / `p1-phase2` /
+> `p1-phase3` / `p1-phase4`）。`cargo test --workspace --release` 177 项通过；
+> 真机 KDE 验证单进程 `xime --both` 同时持有 Wayland 席位、`org.fcitx.Fcitx5` 与
+> `org.xime.Focus`，Wayland 与 XWayland 两条路径均实测打出「你好」，切换提示只弹一次。
 
 ---
 
