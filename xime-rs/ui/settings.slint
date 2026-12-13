@@ -519,10 +519,11 @@ export component SettingsWindow inherits Window {
     callback close-requested();
 
     title: "xime 设置";
-    width: 720px;
-    height: 620px;
-    // 不做 min-width：给了固定 width 就不能再给 min-width（Slint 会报
-    // "Cannot specify both"）。窗口尺寸由 Rust 侧的外壳决定，这里只是初值。
+    // 不在这里写死 720x620：写死的话合成器把窗口拖大以后，界面仍然按
+    // 720x620 排版，右侧和下方留出一大片空白，看着像「内容没画完」。
+    // 顶层 Window 不设宽高就是跟随窗口；初始尺寸由 Rust 侧的
+    // START_W/START_H 给。也不能写 100%——顶层没有父元素，Slint 会报
+    // "Cannot find parent property to apply relative length"。
     background: Skin.bg;
 
     VerticalLayout {

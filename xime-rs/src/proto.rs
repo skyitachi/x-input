@@ -501,9 +501,14 @@ pub fn cursor_shape_get_pointer(c: &mut Conn, mgr: u32, id: u32, pointer: u32) -
     c.send(mgr, 1, Msg::new().new_id(id).u32(pointer))
 }
 
-// request 0: set_shape(serial uint, shape uint)。1 = default，即系统箭头。
+// request 1: set_shape(serial uint, shape uint)。1 = default，即系统箭头。
 // 用这个协议而不是自建光标表面：不用读光标主题、不用画，且各桌面都会跟着
 // 自己的光标尺寸与缩放走。
+//
+// 注意 opcode 是 1，不是 0：wp_cursor_shape_device_v1 的 request 0 是
+// destroy。写成 0 的后果极其隐蔽——合成器按 destroy 处理（无参数），多出来的
+// 8 字节被当成下一条消息的头部，整个字节流从此错位；过一会儿才报一句
+// `invalid object N`（N 正是这个已被销毁的光标设备），看起来跟光标毫无关系。
 pub fn cursor_shape_set(c: &mut Conn, dev: u32, serial: u32, shape: u32) -> io::Result<()> {
-    c.send(dev, 0, Msg::new().u32(serial).u32(shape))
+    c.send(dev, 1, Msg::new().u32(serial).u32(shape))
 }

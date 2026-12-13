@@ -58,7 +58,17 @@ impl SlintView {
     /// png-format（只为矢量 emoji 的路径填充，不需要编码）。这个命令只在
     /// 开发期用，P6 格式一行头就够，外部工具都能转。
     fn shoot(&self, ctl: &dyn Controller, path: &std::path::Path) -> Result<(), String> {
-        let (w, h) = (720u32, 620u32);
+        // 默认按初始窗口尺寸；`XIME_SETTINGS_SIZE=1000x800` 可以渲染任意尺寸，
+        // 用来验证「窗口被拖大之后布局有没有跟着长」——这类问题在 720x620 下
+        // 完全看不出来。
+        let (w, h) = std::env::var("XIME_SETTINGS_SIZE")
+            .ok()
+            .and_then(|s| {
+                let (a, b) = s.split_once('x')?;
+                Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?))
+            })
+            .filter(|(a, b)| *a >= 200 && *b >= 200)
+            .unwrap_or((720, 620));
         let window = install_platform();
         window.set_size(slint::PhysicalSize::new(w, h));
 
