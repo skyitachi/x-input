@@ -47,8 +47,24 @@ const SERVICE_MAIN: &str = "org.fcitx.Fcitx5";
 fn service_main_name() -> String {
     std::env::var("XIME_FCITX_NAME").unwrap_or_else(|_| SERVICE_MAIN.to_string())
 }
-/// fcitx5 会同时占这个老名字，客户端两种都可能查
-const SERVICE_LEGACY: &str = "org.fcitx.Fcitx-0";
+/// fcitx5 的 portal 服务名。
+///
+/// 老版本（如 WPS 内置基于 fcitx-qt5 编译的插件）不认识 `org.fcitx.Fcitx5`，
+/// 会按优先级查 `org.fcitx.Fcitx-0`（fcitx4 `/inputmethod`）和
+/// `org.freedesktop.portal.Fcitx`（`/org/freedesktop/portal/inputmethod` + `InputMethod1`/`InputContext1`）。
+/// 不再空占未实现 `/inputmethod` 的 `org.fcitx.Fcitx-0`，避免误导插件放弃 portal 回退；
+/// 改为申请与当前对象路径完全匹配的 `org.freedesktop.portal.Fcitx`。
+const SERVICE_PORTAL: &str = "org.freedesktop.portal.Fcitx";
+
+/// 只有占用真实主服务名 `org.fcitx.Fcitx5` 时才一并申请 portal 服务名，
+/// 避免 `XIME_FCITX_NAME` 隔离调试实例抢占真实 portal 总线名。
+fn portal_service_name_for(main: &str) -> Option<&'static str> {
+    if main == SERVICE_MAIN {
+        Some(SERVICE_PORTAL)
+    } else {
+        None
+    }
+}
 
 /// 能力位（fcitx5-qt 的 flags.h）：注意 Password 是 bit3、Sensitive 是 bit36。
 /// 曾经误以为在 bit0/bit1，导致微信（caps=0x1e801800032，bit35 Multiline 置位）
@@ -992,12 +1008,25 @@ pub(crate) fn run_with_global(
         // 候选窗只在成功拿到服务名之后再起：抢名失败时不留悬空的 popup 线程。
         install_popup(&global, popup_backend, config.clone());
 
-        // 老名字尽力而为，失败不影响主名
-        if let Err(e) = conn.request_name(SERVICE_LEGACY).await {
-            eprintln!("xime-dbus: 附加服务名 {SERVICE_LEGACY} 未申请到（{e}），通常无碍");
-        }
+        // 申请 portal 服务名：让不认识 org.fcitx.Fcitx5 的 fcitx-qt5 客户端（如 WPS）
+        // 走 /org/freedesktop/portal/inputmethod + InputMethod1/InputContext1 接入。
+        let portal_ok = if let Some(portal) = portal_service_name_for(&svc) {
+            match conn.request_name(portal).await {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("xime-dbus: 附加服务名 {portal} 未申请到（{e}），通常无碍");
+                    false
+                }
+            }
+        } else {
+            false
+        };
 
-        eprintln!("xime-dbus: 已接管 {svc}，等待客户端连接");
+        if portal_ok {
+            eprintln!("xime-dbus: 已接管 {svc} 与 {SERVICE_PORTAL}，等待客户端连接");
+        } else {
+            eprintln!("xime-dbus: 已接管 {svc}，等待客户端连接");
+        }
 
         // 监听客户端断开：NameOwnerChanged 的 new_owner 变空 = 该唯一名被总线回收，
         // 据此销毁它创建的 input context，避免 busctl tree 里残留 /inputcontext/N。
@@ -1107,5 +1136,14 @@ mod tests {
             Some(true),
             "用户记忆必须压过 [apps] 规则"
         );
+    }
+
+    #[test]
+    fn portal_service_name_only_claimed_for_main_instance() {
+        assert_eq!(
+            portal_service_name_for(SERVICE_MAIN),
+            Some("org.freedesktop.portal.Fcitx")
+        );
+        assert_eq!(portal_service_name_for("org.fcitx.Fcitx5.Debug"), None);
     }
 }
