@@ -13,8 +13,9 @@
 #
 # KDE 上输入法由 KWin 管理，切换 = 改 kwinrc 的 InputMethod 并通知 KWin 重载。
 # KWin 6.6 只提供 zwp_input_method_v1，xime 已实现这个前端（--frontend auto 自动
-# 识别）。desktop 的 Exec 指向 xime-both：由它同时拉起 Wayland 前端与 DBus 前端，
-# 两个进程各服务一类应用；详见 packaging/xime-both 与 README「双进程模式」。
+# 识别）。desktop 的 Exec 指向 xime-both：由它 exec `xime --both`，同一进程内
+# Wayland 与 DBus 两个前端各服务一类应用；详见 packaging/xime-both 与 README
+# 「单进程多前端模式」。
 
 set -eu
 
@@ -26,7 +27,7 @@ if [ -z "$XIME" ]; then
     : "${XIME:=/usr/bin/xime}"
 fi
 
-# 双进程启动器：找不到时退回单进程（旧安装仍可工作）
+# 单进程多前端启动器：找不到时退回直接执行 xime（旧安装仍可工作）
 XIME_BOTH=${XIME_BOTH_BIN:-}
 if [ -z "$XIME_BOTH" ]; then
     for _b in "${XIME%/*}/xime-both" /usr/bin/xime-both /usr/local/bin/xime-both; do
@@ -160,9 +161,9 @@ start_xime() {
     else
         mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
         setsid -f "$XIME_BOTH" >>"$LOG" 2>&1
-        say "  xime 已启动（双进程模式，日志: $LOG）"
+        say "  xime 已启动（单进程多前端模式，日志: $LOG）"
     fi
-    # 双进程模式下两条通道同时存在：
+    # 单进程 --both 下两条通道同时存在：
     #   Wayland 应用（未设 IM 变量）→ 原生 text-input
     #   XWayland / X11 / 自带 fcitx5 模块的应用 → DBus
     # 后者只要应用启动时带着 QT_IM_MODULE / GTK_IM_MODULE 即可，
@@ -177,20 +178,19 @@ stop_xime() {
         systemctl --user stop --quiet "$XIME_UNIT" 2>/dev/null || true
         say "  xime 已停止并取消自启"
     fi
-    # 启动器要显式停掉：它是独立进程，pgrep -x xime 抓不到它。
-    # 先给它发 TERM，让它按自己的 trap 回收 DBus 子进程；
-    # 只杀 xime 的话，启动器会把 DBus 那半守着，org.fcitx.Fcitx5 一直不释放。
+    # KDE 下 xime-both 是驻留的席位看门狗（独立进程，pgrep -x xime 抓不到）。
+    # 先给它发 TERM，让它按自己的 trap 清 PID 文件退出。
     if [ -n "$(xime_both_pids)" ]; then
         for _p in $(xime_both_pids); do
             kill "$_p" 2>/dev/null || true
         done
-        say "  xime-both 启动器已终止（子进程随之回收）"
+        say "  xime-both 看门狗已终止"
     fi
     if running xime; then
         pkill -x xime || true
         say "  xime 进程已终止"
     fi
-    # 双进程模式下 DBus 那一半占着 org.fcitx.Fcitx5；名字没释放，fcitx5 起不来。
+    # 单进程 --both 也占着 org.fcitx.Fcitx5；名字没释放，fcitx5 起不来。
     # 等它退干净再往下走，别让切换卡在「fcitx5 已启动但没接管」。
     i=0
     while [ "$i" -lt 25 ]; do
@@ -318,8 +318,8 @@ kde_xime_desktop() {
         printf '%s' "$_fallback"
         return 0
     fi
-    # 没有 desktop 就临时造一个。Exec 指向 xime-both：由它同起 Wayland 与 DBus
-    # 两个前端（找不到 xime-both 时 XIME_BOTH 已回退成二进制本身）。
+    # 没有 desktop 就临时造一个。Exec 指向 xime-both：由它 exec xime --both，
+    # 单进程提供 Wayland 与 DBus 两个前端（找不到 xime-both 时 XIME_BOTH 已回退成二进制本身）。
     # 注意别在 Exec 里写 `--dbus`：那样 KWin 拉起的这份就不实现 Wayland 前端了。
     d="${XIME_DESKTOP:-${HOME}/.local/share/applications/xime.desktop}"
     mkdir -p "$(dirname "$d")"

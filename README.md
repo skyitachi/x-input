@@ -1,8 +1,9 @@
 # xime — Wayland 原生中文输入法
 
 一个直接讲 Wayland 输入法协议的拼音输入法。**不依赖 fcitx/ibus 框架**，不注入
-`GTK_IM_MODULE` / `QT_IM_MODULE`，不连 DBus（除 `--dbus` 前端外）、不需要图形设置界面，
-装完一个包就能在 KDE / sway / Hyprland 等 Wayland 桌面上打中文。
+`GTK_IM_MODULE` / `QT_IM_MODULE`，Wayland 前端不连 DBus（XWayland 覆盖由 `--both`
+的同进程 DBus 线程提供）、不需要图形设置界面，装完一个包就能在 KDE / sway /
+Hyprland 等 Wayland 桌面上打中文。
 
 ## 一句话原理
 
@@ -10,8 +11,9 @@
 两者从不直接对话，全部由合成器（KWin / wlroots）转接。所以不需要往任何进程里注入东西，
 单包零配置、零环境变量就能工作。覆盖面的边界：合成器不实现输入法协议（GNOME/Mutter）时
 原生前端不可用，GNOME 改走内置的 IBus 前端（`xime --ibus`，Mutter 只认 IBus）；
-应用在 XWayland 上时走内置的 fcitx5-DBus 前端（`xime-both`），
-需搭配推荐安装的 fcitx5 客户端模块（qt/gtk）。
+应用在 XWayland 上时走内置的 fcitx5-DBus 前端（`xime --both`，`xime-both` 自动包装），
+需搭配推荐安装的 fcitx5 客户端模块（qt/gtk）。Wayland 与 DBus 两个前端在同一进程内
+共享 Decoder、上屏历史与 Slint 渲染线程。
 
 候选窗自带**彩色 emoji**：图集在构建期从彩色 emoji 字体烘焙进二进制，运行时同样不加载
 任何字体。拼音（`xiaolian`）与英文单词（中文模式下敲 `fire`）都能命中，插在词候选之后的
@@ -23,7 +25,7 @@
 
 | 路径 | 说明 |
 |---|---|
-| [`xime-rs/`](xime-rs/README.md) | **Rust 版（主攻）**。纯 Rust 手写 Wayland wire 协议 + XKB keymap 解析 + Slint 软件渲染候选窗与设置页 + fcitx5 DBus / IBus 前端；数据文件存放于 `/usr/share/xime/` 运行时只读 `mmap`（可选 `--features embed-data` 单文件内嵌）。动态链接 fontconfig/freetype（deb 声明少量基础 Depends + Recommends fcitx5 客户端模块供 XWayland） |
+| [`xime-rs/`](xime-rs/README.md) | **Rust 版（主攻）**。三包 Cargo Workspace：主包 `xime`（Wayland/DBus/IBus 前端、Slint 外壳、CLI）、`xime-core`（词库/解码/会话状态机/配置，零 GUI 依赖）、`xime-wl`（wire/协议/SHM，仅依赖 libc）。纯 Rust 手写 Wayland 协议 + XKB keymap 解析 + Slint 软件渲染候选窗与设置页；数据文件存放于 `/usr/share/xime/` 运行时只读 `mmap`（可选 `--features embed-data` 单文件内嵌）。动态链接 fontconfig/freetype（deb 声明少量基础 Depends + Recommends fcitx5 客户端模块供 XWayland） |
 | [`wayland-ime/`](wayland-ime/README.md) | **C 版（冻结对照）**。同一方案的首版实现，依赖 libwayland-client / libxkbcommon / libm / libc 四个动态库，代码更短、便于审计。**自 2026-11 起冻结：不再添加新功能**，只修 bug 与跟随数据格式对齐 |
 | [`docs/`](docs/) | 跨实现文档：全链路原理、应用×合成器兼容矩阵、Slint 迁移、fcitx5 已知问题、联想输入方案 |
 | [`fcitx5-preedit-fix/`](fcitx5-preedit-fix/README.md) | fcitx5 空预编辑丢更新的补丁（与 xime 无关，修的是 fcitx5 自身 bug） |
@@ -52,7 +54,7 @@
 
 ```sh
 cd xime-rs
-./build.sh                                  # 版本号 +1 → 生成数据 → 编译 → 单测 → 打包
+./build.sh                                  # 读取 Cargo.toml 版本 → 生成数据 → 编译 → 单测 → 打包
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)   # 本次构建的版本号
 sudo apt install "./dist/xime_${VER}_amd64.deb"         # 或 sudo pacman -U "dist/xime-${VER}-1-x86_64.pkg.tar.zst"
 xime-setup --status                         # 看接线结果
@@ -78,9 +80,9 @@ labwc / river，`exec xime` 即可）✅；**GNOME/Mutter 走 `--ibus` 前端**�
 **应用**：GTK3 / GTK4、Qt5 / Qt6（Wayland 后端）、Chromium / Electron（Ozone Wayland）✅；
 XWayland / X11 程序 ❌；部分终端（alacritty 等自处理按键的）❌。
 
-`--dbus` 前端可补上 X11/XWayland、微信 / WPS / Electron 这几块（代价：与 fcitx5
-互斥，且要求系统里有 `fcitx5-qt` / `fcitx5-gtk` 模块）；`--ibus` 前端补上 GNOME / X11
-（代价：候选窗由 gnome-shell 画，不是自绘）。
+`--both`（`xime-both` 的默认路径）在同一个进程里补上 X11/XWayland、微信 / WPS /
+Electron 这几块（代价：与 fcitx5 互斥，且要求系统里有 `fcitx5-qt` / `fcitx5-gtk`
+模块）；`--ibus` 前端补上 GNOME / X11（代价：候选窗由 gnome-shell 画，不是自绘）。
 
 本机四个常用应用（Chrome / Konsole / 微信 / WorkBuddy）× KDE 的实测结论见
 [`docs/xime-app-matrix.md`](docs/xime-app-matrix.md)。
@@ -95,6 +97,7 @@ XWayland / X11 程序 ❌；部分终端（alacritty 等自处理按键的）❌
 | [`docs/fcitx5-known-issues.md`](docs/fcitx5-known-issues.md) | fcitx5 自身的问题清单（与 xime 无关），含空预编辑丢更新的根因与补丁 |
 | [`docs/xime-association.md`](docs/xime-association.md) | 上屏后联想：搜狗的四层流水线与熵触发、`ngram.bin` 前向索引的复用、缺的 `val_str`/`assoc` 两张表 |
 | [`docs/p1-architecture-plan.md`](docs/p1-architecture-plan.md) | P1 架构重构计划：Cargo Workspace 拆分（`xime-wl`/`xime-core`）、共享 Slint 渲染线程、`xime --both` 单进程多前端与脚本瘦身 |
+| [`docs/p1-execution-plan.md`](docs/p1-execution-plan.md) | P1 可执行任务计划：21 个原子任务、验收命令、提交/回滚点、并行依赖图与 5 个可合并切片 |
 | [`xime-rs/README.md`](xime-rs/README.md) | Rust 版完整说明：零依赖的来龙去脉、三种候选窗形态、主题、英文补全、简繁 |
 | [`wayland-ime/README.md`](wayland-ime/README.md) | C 版完整说明（已冻结）：词库来源、代价模型、协议时序、构建验证 |
 

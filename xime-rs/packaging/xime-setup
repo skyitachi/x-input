@@ -15,7 +15,7 @@
 set -eu
 
 BIN=${XIME_BIN:-/usr/bin/xime}
-# KWin 拉起的应该是双进程启动器（Wayland 前端 + DBus 前端），
+# KWin 拉起的应该是单进程多前端启动器（xime-both → exec xime --both），
 # 这样 XWayland/X11 应用（QT_IM_MODULE=fcitx）也一并覆盖；没有启动器时退回裸二进制。
 LAUNCHER=$BIN
 for _c in "${BIN%/*}/xime-both" /usr/bin/xime-both /usr/local/bin/xime-both; do

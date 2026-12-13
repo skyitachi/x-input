@@ -1,37 +1,24 @@
 #!/bin/sh
-# xime-both - 双进程模式：Wayland 前端 + fcitx5 DBus 前端。
+# xime-both - 单进程多前端启动器。
 #
-#   xime-both                自动判断：Wayland 会话起两个进程，X11/GNOME 只起 DBus
-#   xime-both --dbus-only    只起 DBus 前端（X11 / GNOME / 手工指定）
-#   xime-both --status       查看两个前端各自是否在跑
+#   无参数          Wayland 会话：exec xime --both（同一进程持有 Wayland + DBus）
+#   --dbus-only     只起 DBus 前端（X11 / GNOME / D-Bus 激活）
+#   --status        查看当前前端与服务名状态
 #
-# KDE 例外：zwp_input_method_v1 的席位只发给 KWin 自己拉起的进程（kwinrc
-# 的 [Wayland] InputMethod），所以那份脚本实例只守 DBus 前端，Wayland 前端
-# 由 KWin 拉起并由看门狗盯着。详见下面 kde_im_entry_is_xime 一节。
+# 为什么可以是一个进程：
+#   `xime --both` 内部用后台线程跑 fcitx5 DBus 前端，与 Wayland 前端共享同一份
+#   Arc<Global> / Decoder / history / SharedSlint。两条路的应用选择仍然发生在
+#   应用启动时，但不再需要 shell 层的双进程 supervisor 与退避重启循环。
 #
-# 为什么要两个进程：
-#   Wayland 前端（`xime`）实现 zwp_input_method_v1/v2，只服务会建 text-input 的
-#   Wayland 应用。
-#   DBus 前端（`xime --dbus`）假装 fcitx5 守护进程，服务 X11 / XWayland /
-#   自带 fcitx5-qt / fcitx5-gtk 模块的应用。
-#   两条路的应用选择发生在应用启动时，因此只能是两个进程 + 按应用路由，
-#   不可能让同一个应用同时走两条路。
+# KDE 例外：输入法席位（zwp_input_method_v1）只发给 KWin 自己拉起的进程
+# （kwinrc 的 [Wayland] InputMethod）。没有 WAYLAND_SOCKET 时本脚本**不抢先**
+# 起 `xime --dbus`——否则 KWin 随后拉起的 `xime --both` 会抢不到
+# org.fcitx.Fcitx5，白白退化成双进程。正确顺序是让 KWin 先拉起，脚本只驻留
+# 席位看门狗。
 #
-# 关于环境变量（2026-11-22 实测，别再按旧说法改）：
-#   `QT_IM_MODULE` / `GTK_IM_MODULE` 写 **fcitx 或 fcitx5 都可以**。
-#   插件只认这两个 Key 来「加载谁」，**协议由服务名决定**：fcitx5-qt 的
-#   HybridInputContext 先看 org.fcitx.Fcitx5 有没有主，有就走 fcitx5 协议
-#   （InputContext1 + UpdateClientSideUI），没有才退回 fcitx4 的
-#   org.fcitx.Fcitx-0。所以 xime 占住 org.fcitx.Fcitx5 之后，两个写法等价。
-#   实测：fcitx / fcitx5 各跑一次，capability 都是 0xe000800072（含 bit39）。
-#   真正没生效的是 Wayland 原生 Qt6——它用内置 text-input，不加载该插件，
-#   这条路由 Wayland 前端负责，与本脚本无关。
-#
-# 生命周期：
-#   - Wayland 前端在前台，DBus 前端在后台；收到 SIGTERM/SIGINT 时一并回收，
-#     这样 xime-switch 切到 fcitx5 时不会残留一个占着 org.fcitx.Fcitx5 的进程。
-#   - Wayland 前端自己退出（崩溃/没席位）时保留 DBus 前端，X11 应用还能继续用。
-#   - fcitx5 正在跑时自动跳过 DBus 前端，避免服务名冲突。
+# 环境变量（2026-11-22 实测，别再按旧说法改）：
+#   QT_IM_MODULE / GTK_IM_MODULE 写 fcitx 或 fcitx5 都可以：插件按服务名
+#   org.fcitx.Fcitx5 是否存在来选协议，不靠变量值区分。
 set -eu
 
 XIME=${XIME_BIN:-}
@@ -42,13 +29,7 @@ if [ -z "$XIME" ]; then
     : "${XIME:=/usr/bin/xime}"
 fi
 
-LOG_DIR=${XDG_STATE_HOME:-${HOME}/.local/state}
-DBUS_LOG="$LOG_DIR/xime-dbus.log"
-mkdir -p "$LOG_DIR" 2>/dev/null || true
-
-# 本启动器的 PID 记在运行时目录：xime-switch 靠它找到启动器。
-# 它是 shebang 脚本，comm 是 xime-both，但按命令行 pgrep -f 匹配会误伤
-# 命令行里带了同名字符串的无关进程（实测把调用它的 shell 也杀了），所以写 PID 文件。
+# KDE 看门狗是独立进程，xime-switch 靠这个 PID 文件找到它。
 PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/xime-both.pid"
 
 pidfile_write() { printf '%s\n' "$$" >"$PID_FILE" 2>/dev/null || true; }
@@ -58,24 +39,11 @@ pidfile_clear() {
     return 0
 }
 
-DBUS_CHILD=
-WAYLAND_CHILD=
-KWIN_WATCHDOG=
-SHUTTING_DOWN=0
-
 say() { printf '%s\n' "$*"; }
 
 # ---------------------------------------------------------------------------
-# 用户级 D-Bus 服务文件
-#
-# 应用靠服务名 org.fcitx.Fcitx5 找输入法，而系统里那个同名文件指向真正的
-# /usr/bin/fcitx5。服务名一旦空着，任何应用一按键就会把 fcitx5 激活起来，
-# 表现成「xime 装了却完全没反应」——2026-12-12 就是这么丢的。
-#
-# XDG 规范里 $XDG_DATA_HOME/dbus-1/services 优先于 /usr/share/dbus-1/services，
-# 所以用户级放一份就能压过系统那份：不需要 root，也不与发行版的 fcitx5 包冲突。
-# 反向操作在 xime-switch 的 stop_xime 里：切到 fcitx5 时必须删掉，否则 D-Bus
-# 激活又会把 xime 拉回来，切换看起来像无效。
+# 用户级 D-Bus 服务文件：压过系统的 /usr/share 那份，让应用按键时激活 xime。
+# Exec 必须写 --dbus-only：D-Bus 激活只要 DBus 半边，不该再起 Wayland。
 # ---------------------------------------------------------------------------
 DBUS_SERVICE_NAME=org.fcitx.Fcitx5.service
 
@@ -83,8 +51,6 @@ dbus_service_file() {
     printf '%s/dbus-1/services/%s' "${XDG_DATA_HOME:-${HOME}/.local/share}" "$DBUS_SERVICE_NAME"
 }
 
-# 找 xime-both 自己的绝对路径，优先与 xime 同目录。别直接用 $0：从源码目录
-# 执行 `sh packaging/xime-both` 时会把 Exec 写成源码路径，目录一移激活就废。
 xime_both_path() {
     for _c in "${XIME%/*}/xime-both" "$(command -v xime-both 2>/dev/null || true)" \
               /usr/bin/xime-both "${HOME}/.local/bin/xime-both"; do
@@ -99,7 +65,6 @@ ensure_dbus_service() {
     _want="[D-BUS Service]
 Name=org.fcitx.Fcitx5
 Exec=$_b --dbus-only"
-    # 内容一致就不重写：dbus-daemon 会监视这个目录，无谓的改写会触发重载。
     if [ -r "$_f" ] && [ "$(cat "$_f" 2>/dev/null)" = "$_want" ]; then
         return 0
     fi
@@ -112,50 +77,61 @@ usage() {
     cat <<EOF
 用法: xime-both [--dbus-only] [--status]
 
-  （无参数）       Wayland 会话：同时起 Wayland 与 DBus 两个前端
+  （无参数）       Wayland 会话：单进程同时提供 Wayland 与 DBus 前端
                   X11 / GNOME：只起 DBus 前端
   --dbus-only     强制只起 DBus 前端
-  --status        列出两个前端的运行状态
+  --status        列出前端与服务名的运行状态
 EOF
 }
 
-# 判断某个 xime 进程是不是 --dbus 前端
+# ---------------------------------------------------------------------------
+# 进程识别
+# ---------------------------------------------------------------------------
+proc_cmd() {
+    [ -r "/proc/$1/cmdline" ] || return 1
+    tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null || true
+}
+
+proc_is_both() {
+    _c=$(proc_cmd "$1") || return 1
+    case "$_c" in *--both*) return 0 ;; esac
+    return 1
+}
+
 proc_is_dbus() {
-    _p=$1
-    [ -r "/proc/$_p/cmdline" ] || return 1
-    tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null | grep -q -- '--dbus'
+    _c=$(proc_cmd "$1") || return 1
+    case "$_c" in *--dbus*|*--both*) return 0 ;; esac
+    return 1
+}
+
+proc_is_wayland() {
+    _c=$(proc_cmd "$1") || return 1
+    case "$_c" in *--dbus*|*--ibus*) return 1 ;; esac
+    return 0
+}
+
+find_both_pid() {
+    for _p in $(pgrep -x xime 2>/dev/null || true); do
+        proc_is_both "$_p" && { printf '%s' "$_p"; return 0; }
+    done
+    return 1
 }
 
 find_dbus_pid() {
     for _p in $(pgrep -x xime 2>/dev/null || true); do
-        if proc_is_dbus "$_p"; then
-            printf '%s' "$_p"
-            return 0
-        fi
+        proc_is_dbus "$_p" && { printf '%s' "$_p"; return 0; }
     done
     return 1
 }
 
 find_wayland_pid() {
     for _p in $(pgrep -x xime 2>/dev/null || true); do
-        proc_is_dbus "$_p" && continue
-        printf '%s' "$_p"
-        return 0
+        proc_is_wayland "$_p" && { printf '%s' "$_p"; return 0; }
     done
     return 1
 }
 
-# 确认某个 PID 是否已经接管 org.fcitx.Fcitx5（busctl 的 PID 列就是持有者）
-dbus_name_owner_is() {
-    command -v busctl >/dev/null 2>&1 || return 0
-    busctl --user list 2>/dev/null |
-        awk -v p="$1" '$1 == "org.fcitx.Fcitx5" && $2 == p { found = 1 } END { exit !found }'
-}
-
-# 服务名是否**有无主**（不关心是谁）。
-# 上面那种按 PID 列匹配的做法在跨 PID namespace 时会假阴性：busctl 在别的
-# namespace 里解析不到对端 PID，列成 "-"，于是明明已接管却报「无人持有」。
-# 直接问总线要 owner 才可靠。
+# 直接问总线要 owner：跨 PID namespace 时 busctl 的 PID 列会解析成 "-"。
 dbus_name_owned() {
     command -v busctl >/dev/null 2>&1 || return 0
     busctl --user call org.freedesktop.DBus /org/freedesktop/DBus \
@@ -163,14 +139,7 @@ dbus_name_owned() {
 }
 
 # ---------------------------------------------------------------------------
-# KDE：输入法席位（zwp_input_method_v1）只能由 KWin 给
-#
-# KWin 不对外提供 zwp_input_method_manager_v2，只在拉起 kwinrc
-# [Wayland] InputMethod 那个桌面条目时，把带席位的 WAYLAND_SOCKET 传进去。
-# 自己连 wayland-0 的进程永远拿不到席位（xime 会打「合成器没有给出输入法席位」）。
-#
-# 这里的三个探测都不用 pgrep：Wayland 前端可能活在本进程看不见的 PID
-# namespace 里，单实例锁是会话级 flock，对谁都成立，用它判断才可靠。
+# KDE：席位只给 KWin 拉起的进程
 # ---------------------------------------------------------------------------
 
 # 会话里已经有 Wayland 前端（谁都行）：抢得到锁 = 没人占着。
@@ -181,7 +150,6 @@ wayland_front_alive() {
     ! flock -n "$_l" -c true 2>/dev/null
 }
 
-# kwinrc 的 [Wayland] InputMethod 是否指向我们自己
 kde_im_entry_is_xime() {
     _k="${XDG_CONFIG_HOME:-${HOME}/.config}/kwinrc"
     [ -r "$_k" ] || return 1
@@ -195,12 +163,8 @@ kde_im_entry_is_xime() {
     grep -qE '^Exec=.*xime' "$_e" 2>/dev/null
 }
 
-# 请 KWin 把输入法拉起来。
-#
-# 实测（2026-12-12，Plasma 6.6.7）：VirtualKeyboard 的 active 已经是 true、
-# available 也是 true，但进程早没了，此时 forceActivate 完全没反应；真正
-# 有效的是把 enabled 翻一下 —— KWin 在 setEnabled(true) 里才去 start()。
-# 所以这里故意做成 false → true，且只在「确实没有前端」时才翻。
+# 请 KWin 把输入法拉起来。真正有效的是把 VirtualKeyboard.enabled 翻一下：
+# forceActivate 在「active=true 但进程没了」时完全没反应（2026-12-12 实测）。
 ensure_kwin_im() {
     _quiet=${1:-}
     wayland_front_alive && return 0
@@ -226,173 +190,29 @@ ensure_kwin_im() {
         sleep 0.2
         _w=$((_w + 1))
     done
-    [ -n "$_quiet" ] || say "已请 KWin 拉起输入法，3 秒内没有进程接住席位（journalctl --user -b | grep xime）"
+    [ -n "$_quiet" ] || say "已请 KWin 拉起输入法，3 秒内没有进程接住席位"
     return 1
 }
 
-# 席位看门狗：KWin 拉起的进程崩了、或 KWin 因为切触摸模式把虚拟键盘关掉，
-# 都会让 Chromium 系应用重新变成「打不出中文」。5 秒看一次，缺了就再请一次；
-# 真正去翻开关最多 30 秒一次，避免和 plasmashell 抢同一个设置。
-start_kwin_seat_watchdog() {
-    (
-        _last=0
-        while :; do
-            sleep 5
-            [ "$SHUTTING_DOWN" = 1 ] && exit 0
-            kill -0 "$$" 2>/dev/null || exit 0
-            if wayland_front_alive; then
-                _last=0
-                continue
-            fi
-            _now=$(date +%s 2>/dev/null || printf 0)
-            [ $((_now - _last)) -lt 30 ] && continue
-            _last=$_now
-            ensure_kwin_im quiet
-        done
-    ) &
-    KWIN_WATCHDOG=$!
-}
-
-# DBus 子进程不碰 Wayland。把 KWin 传进来的 WAYLAND_SOCKET 关掉，
-# 否则它会一直持有合成器连接，KWin 看到输入法连接“还在”，清理会滞后。
-start_dbus() {
-    # 注意判据：光看「有 --dbus 进程」不够。实测见过进程活着、服务名却是空的
-    # 僵死实例（18:04 之后那一次），它会挡住这里、让真正能接管的实例永远起不来，
-    # 而应用则去激活系统 fcitx5。所以只有在服务名确实有主时才算「已在运行」。
-    if _pid=$(find_dbus_pid); then
-        if dbus_name_owned; then
-            say "DBus 前端已在运行（PID $_pid），不重复启动"
-            return 0
-        fi
-        say "发现 PID $_pid 的 DBus 前端未持有服务名（僵死实例），先清掉再启动"
-        kill "$_pid" 2>/dev/null || true
-        _w=0
-        while [ "$_w" -lt 10 ]; do
-            kill -0 "$_pid" 2>/dev/null || break
-            sleep 0.2
-            _w=$((_w + 1))
-        done
-        kill -9 "$_pid" 2>/dev/null || true
-    fi
-    if pgrep -x fcitx5 >/dev/null 2>&1; then
-        say "fcitx5 正在运行，跳过 DBus 前端（org.fcitx.Fcitx5 服务名被占用）"
-        return 0
-    fi
-
-    if [ -n "${WAYLAND_SOCKET:-}" ]; then
-        case "$WAYLAND_SOCKET" in
-            *[!0-9]*|'')
-                "$XIME" --dbus >>"$DBUS_LOG" 2>&1 &
-                ;;
-            *)
-                # DBus 前端不连 Wayland，关键是清掉 WAYLAND_SOCKET 变量，
-                # 免得它误以为自己是合成器拉起的连接。用 env -u 在启动那一刻
-                # 清变量即可，不必也不该手动 close fd。
-                #
-                # 旧写法 `eval "exec ${WAYLAND_SOCKET}<&-"` 在 dash（本机的 /bin/sh）
-                # 下会报 "exec: N: not found" 直接失败，DBus 前端根本起不来
-                # （2026-11-23 实测，命令行的 fd 重定向不支持这种动态编号）。
-                # 继承来的 fd 留着无害：DBus 前端一行 Wayland 代码都没有，
-                # 不会去用它；KWin 看到连接还在，反而便于席位交接。
-                env -u WAYLAND_SOCKET "$XIME" --dbus \
-                    >>"$DBUS_LOG" 2>&1 &
-                ;;
-        esac
-    else
-        "$XIME" --dbus >>"$DBUS_LOG" 2>&1 &
-    fi
-    DBUS_CHILD=$!
-    # 抢服务名是异步的：fcitx5 可能被 D-Bus 激活抢先，也可能上一个 xime 还没释放。
-    # 等最多约 2 秒确认结果，别「以为起来了其实没接管」。
-    _i=0
-    while [ "$_i" -lt 10 ]; do
-        kill -0 "$DBUS_CHILD" 2>/dev/null || break
-        dbus_name_owner_is "$DBUS_CHILD" && break
-        sleep 0.2
-        _i=$((_i + 1))
-    done
-    if ! kill -0 "$DBUS_CHILD" 2>/dev/null; then
-        # 不在这里断言原因：二进制起不来（glibc 不匹配）和 fcitx5 抢服务名
-        # 都会走到这里，具体原因由调用方的统一失败块按日志判定。
-        say "DBus 前端启动后立即退出，日志尾部："
-        _l=$(tail -n 3 "$DBUS_LOG" 2>/dev/null | tr '\n' ' ')
-        [ -n "$_l" ] && say "  $_l"
-        DBUS_CHILD=
-        return 0
-    fi
-    if dbus_name_owner_is "$DBUS_CHILD" || dbus_name_owned; then
-        say "DBus 前端已启动（PID $DBUS_CHILD，已接管 org.fcitx.Fcitx5，日志: $DBUS_LOG）"
-    else
-        say "DBus 前端在跑（PID $DBUS_CHILD），但暂未接管服务名；稍后用 --status 复查"
-    fi
-}
-
-# DBus 前端死后自动拉回来。
-#
-# 没有这一步时，DBus 前端一断（崩溃、被 OOM、装包时被替换），服务名就空着，
-# 应用下一次按键把**系统 fcitx5** 激活起来——用户看到的是「输入法突然失灵且
-# 没有任何报错」。Wayland 前端那份还在占着单实例锁，也没有任何东西负责重启。
-#
-# 上限：5 分钟内最多重启 5 次。超过就放弃并打日志，避免二进制坏掉时（glibc
-# 不匹配之类）无脑空转把日志刷爆。
-supervise_dbus() {
-    [ -n "${DBUS_CHILD:-}" ] || return 0
-    _fails=0
-    _window=$(date +%s 2>/dev/null || printf 0)
+# 前台驻留：5 秒看一次席位，缺了就再请一次；真正翻开关最多 30 秒一次。
+kwin_seat_watchdog() {
+    _last=0
     while :; do
-        _rc=0
-        wait "$DBUS_CHILD" 2>/dev/null || _rc=$?
-        DBUS_CHILD=
-        [ "$SHUTTING_DOWN" = 1 ] && return 0
+        sleep 5
+        if wayland_front_alive; then
+            _last=0
+            continue
+        fi
         _now=$(date +%s 2>/dev/null || printf 0)
-        if [ $((_now - _window)) -gt 300 ]; then
-            _fails=0
-            _window=$_now
-        fi
-        _fails=$((_fails + 1))
-        if [ "$_fails" -gt 5 ]; then
-            say "DBus 前端在 5 分钟内退出 $_fails 次，停止自动重启（日志: $DBUS_LOG）"
-            return 0
-        fi
-        say "DBus 前端已退出（rc=$_rc），1 秒后自动重启（第 $_fails 次）"
-        sleep 1
-        [ "$SHUTTING_DOWN" = 1 ] && return 0
-        start_dbus
-        # 起来后立刻又退出（start_dbus 已判过）或服务名被别人接管：不再循环
-        [ -n "${DBUS_CHILD:-}" ] || return 0
+        [ $((_now - _last)) -lt 30 ] && continue
+        _last=$_now
+        ensure_kwin_im quiet
     done
 }
 
-cleanup() {
-    # 先立旗标再杀子进程：否则 supervisor 收到「子进程退出」会当成崩溃去重启，
-    # 与正在进行的关闭抢着拉进程，切换 fcitx5 时会出现服务名反复易手。
-    SHUTTING_DOWN=1
-    pidfile_clear
-    if [ -n "${KWIN_WATCHDOG:-}" ]; then
-        kill "$KWIN_WATCHDOG" 2>/dev/null || true
-        wait "$KWIN_WATCHDOG" 2>/dev/null || true
-        KWIN_WATCHDOG=
-    fi
-    if [ -n "${DBUS_CHILD:-}" ]; then
-        kill "$DBUS_CHILD" 2>/dev/null || true
-        wait "$DBUS_CHILD" 2>/dev/null || true
-        DBUS_CHILD=
-        say "DBus 前端已停止"
-    fi
-    if [ -n "${WAYLAND_CHILD:-}" ]; then
-        kill "$WAYLAND_CHILD" 2>/dev/null || true
-        wait "$WAYLAND_CHILD" 2>/dev/null || true
-        WAYLAND_CHILD=
-    fi
-}
-
-on_signal() {
-    cleanup
-    exit 0
-}
-
-trap on_signal INT TERM HUP
-
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
 MODE=auto
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -405,42 +225,36 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$MODE" = status ]; then
-    if _pid=$(find_wayland_pid); then
-        say "Wayland 前端: 运行中（PID $_pid）"
+    _wp=$(find_wayland_pid || true)
+    _dp=$(find_dbus_pid || true)
+    if [ -n "$_wp" ] && [ "$_wp" = "$_dp" ]; then
+        say "前端:         运行中（PID $_wp，单进程 --both 同时提供 Wayland + DBus）"
     else
-        say "Wayland 前端: 未运行"
-    fi
-    if _pid=$(find_dbus_pid); then
-        say "DBus 前端:   运行中（PID $_pid）"
-    else
-        say "DBus 前端:   未运行"
+        if [ -n "$_wp" ]; then say "Wayland 前端: 运行中（PID $_wp）"; else say "Wayland 前端: 未运行"; fi
+        if [ -n "$_dp" ]; then say "DBus 前端:    运行中（PID $_dp）"; else say "DBus 前端:    未运行"; fi
     fi
     if command -v busctl >/dev/null 2>&1; then
         _owner=$(busctl --user list 2>/dev/null |
             awk '$1 == "org.fcitx.Fcitx5" && $2 != "-" { print $3 "（PID " $2 "）"; exit }')
         if [ -z "$_owner" ] && dbus_name_owned; then
-            # 有主但 PID 列解析不出来：多半是跨 PID namespace（容器/沙箱）。
             _owner="已接管（PID 不可见，跨 PID namespace）"
         fi
         say "服务名 org.fcitx.Fcitx5: ${_owner:-无人持有（xime 可被激活，不会再落到 fcitx5）}"
     fi
-    # 两个前端共用这一份状态（见 src/im_state.rs）。看不到这一行就只能靠「打出来是
-    # 中文还是字母」反推，而英文模式下打字母看起来和输入法坏了没有区别。
     _state="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/xime-im-state"
     if [ -r "$_state" ]; then
         case "$(cat "$_state" 2>/dev/null)" in
-            zh) say "中英状态:    中文（组字）" ;;
-            en) say "中英状态:    英文（直通，字母直接上屏）" ;;
-            *)  say "中英状态:    文件内容异常: $(cat "$_state" 2>/dev/null)" ;;
+            zh) say "中英状态:     中文（组字）" ;;
+            en) say "中英状态:     英文（直通，字母直接上屏）" ;;
+            *)  say "中英状态:     文件内容异常: $(cat "$_state" 2>/dev/null)" ;;
         esac
     else
-        say "中英状态:    未写入（各前端用启动默认值）"
+        say "中英状态:     未写入（各前端用启动默认值）"
     fi
     exit 0
 fi
 
 if [ "$MODE" = auto ]; then
-    # 纯 X11 会话没有 Wayland 连接；GNOME/Mutter 不实现 input-method 协议。
     if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${WAYLAND_SOCKET:-}" ]; then
         MODE=dbus
     fi
@@ -451,95 +265,27 @@ fi
 
 if [ "$MODE" = dbus ]; then
     ensure_dbus_service
-    start_dbus
-    if [ -n "${DBUS_CHILD:-}" ]; then
-        # 前台守着 DBus 子进程：它退出就重启，收到信号时由 trap 回收
-        pidfile_write
-        supervise_dbus
-    elif find_dbus_pid >/dev/null; then
-        say "DBus 前端由其它实例提供，本进程退出"
-    else
-        say "DBus 前端未能启动（xime 进程已退出）"
-        if [ -r "$DBUS_LOG" ]; then
-            _tail=$(tail -n 3 "$DBUS_LOG" 2>/dev/null || true)
-            if [ -n "$_tail" ]; then
-                printf '%s\n' "$_tail" | sed 's/^/    /'
-                case "$_tail" in
-                    *GLIBC_*not\ found*)
-                        say ""
-                        say "  这是二进制与本机 glibc 版本不匹配（构建机比本机新）。"
-                        say "  换用在旧发行版容器里重新构建的 deb 安装即可。"
-                        ;;
-                esac
-            fi
-        fi
-        say ""
-        say "  其它可能原因："
-        say "    - fcitx5 仍占着 org.fcitx.Fcitx5 服务名：pkill -x fcitx5 后重试"
-        say "    - 想切回 fcitx5 输入法：xime-switch fcitx5"
-        exit 1
-    fi
-    exit 0
+    exec "$XIME" --dbus
 fi
 
-# Wayland 会话：先起 DBus，再前台跑 Wayland。
-# DBus 起失败不影响 Wayland（例如 fcitx5 占着服务名），反之亦然。
 ensure_dbus_service
-start_dbus
 
-# KDE 上不要自己起 Wayland 前端。
-#
-# 席位只发给 KWin 拉起的进程；而 xime 的单实例锁在连合成器之前就拿了，
-# 自己起的那份就算拿不到席位也会把锁占住（它随后会退出并让位，但 KWin
-# 那时往往还没被触发，一整个会话就没人持有席位了）。症状极有欺骗性：
-# Qt / GTK 应用（Konsole、WPS、微信）走 DBus 那条路一切正常，只有 Chromium
-# 系（WorkBuddy、VS Code、Chrome）打不出中文。
+# KDE 且不是 KWin 拉起：先让 KWin 拉起单进程 xime --both，脚本驻留看门狗。
+# 绝不能在这里先起 `xime --dbus`，否则服务名会被抢走，KWin 拉起的那份退化。
 if [ -z "${WAYLAND_SOCKET:-}" ] && kde_im_entry_is_xime; then
-    say "KDE：席位交给 KWin 拉起，本进程只守 DBus 前端"
-    ensure_kwin_im
-    start_kwin_seat_watchdog
-    if [ -n "${DBUS_CHILD:-}" ]; then
-        pidfile_write
-        supervise_dbus
-    else
-        # DBus 半边由 D-Bus 激活的实例提供，前台就只守着席位（trap 负责退出）
-        while :; do sleep 5; done
+    say "KDE：席位交给 KWin 拉起，本进程驻留看门狗"
+    if ! ensure_kwin_im; then
+        if ! dbus_name_owned; then
+            say "KWin 未能拉起输入法，先退化为纯 DBus 前端"
+            exec "$XIME" --dbus
+        fi
+        say "KWin 未能拉起输入法；服务名已有人持有，继续驻留看门狗"
     fi
+    pidfile_write
+    trap 'pidfile_clear; exit 0' INT TERM HUP
+    kwin_seat_watchdog
     exit 0
 fi
 
-# 一个 Wayland 前端就能服务所有 Wayland 应用，且 xime 有单实例锁。
-# 会话里已经有了（KWin 早先拉起 / 手动启动过）就不再起第二个，只保留 DBus 半边。
-if _wp=$(find_wayland_pid); then
-    if [ -n "${DBUS_CHILD:-}" ]; then
-        say "Wayland 前端已在运行（PID $_wp），只补充 DBus 半边（PID $DBUS_CHILD）"
-        pidfile_write
-        supervise_dbus
-    elif _dp=$(find_dbus_pid); then
-        say "Wayland 前端（PID $_wp）与 DBus 前端（PID $_dp）都已在运行，本进程退出"
-    else
-        say "Wayland 前端已在运行（PID $_wp），但 DBus 前端没起来（服务名可能被 fcitx5 占用）"
-    fi
-    exit 0
-fi
-
-"$XIME" "$@" &
-WAYLAND_CHILD=$!
-say "Wayland 前端已启动（PID $WAYLAND_CHILD）"
-
-# 不用 exec：保留本进程作为 supervisor，KWin/systemd 发 SIGTERM 时能回收 DBus 子进程。
-# Wayland 自己退出时故意不杀 DBus —— X11 应用仍然需要它。
-pidfile_write
-rc=0
-wait "$WAYLAND_CHILD" || rc=$?
-WAYLAND_CHILD=
-if [ -n "${DBUS_CHILD:-}" ] && kill -0 "$DBUS_CHILD" 2>/dev/null; then
-    # 最常见的情形是单实例锁：会话里已有 Wayland 前端（KWin 早先拉起的那个），
-    # 刚起的这个会立刻退出并打印「已有实例在运行」，此时 DBus 半边照样有用
-    # ——微信/WPS 这类 XWayland 应用靠它。所以这里不算失败，也不连坐。
-    say "Wayland 前端已退出（$rc）；DBus 前端继续运行（PID $DBUS_CHILD），X11/XWayland 应用不受影响"
-    # 继续以 supervisor 身份持有 DBus，别让它变成没人回收的孤儿（顺带自愈）。
-    supervise_dbus
-else
-    say "Wayland 前端已退出（$rc）；DBus 前端未运行"
-fi
+# 正常 Wayland 会话（wlroots，或 KWin 传入 WAYLAND_SOCKET）：单进程双前端。
+exec "$XIME" --both "$@"

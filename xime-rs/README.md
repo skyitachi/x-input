@@ -82,7 +82,8 @@ GTK_IM_MODULE=fcitx
 XMODIFIERS=@im=fcitx
 ```
 
-现在由 `xime-both` 同时跑两个前端，这条 DBus 通道正好被接下，于是：
+现在由 `xime --both` 在同一进程内同时跑两个前端（`xime-both` 负责包装），
+这条 DBus 通道正好被接下，于是：
 
 | 应用 | 实际走哪条 | 结果 |
 |---|---|---|
@@ -165,7 +166,7 @@ python3 tools/uinput-send.py text:nihao sleep:1.2 shot:/tmp/preedit.png space en
 软光栅绘制，鼠标事件照常接收——候选窗是穿透的，设置窗不必穿透。加一份
 `~/.config/xime/config.toml` 读写即可。这是产品化方向，不动摇零依赖的架构前提。
 
-### 第二条路：DBus 前端（`xime --dbus`），与第一条路同时跑
+### 第二条路：DBus 前端（`--both` 的同进程线程，或独立 `xime --dbus`）
 
 上面表格里打 ❌ 的几种情况——X11/XWayland、以及只认 fcitx 的程序
 （微信、WPS、Electron）——由 `--dbus` 前端覆盖。它根本不碰 Wayland 协议，
@@ -173,15 +174,18 @@ python3 tools/uinput-send.py text:nihao sleep:1.2 shot:/tmp/preedit.png space en
 fcitx5-gtk 客户端连上来：
 
 ```sh
-xime-both                # 推荐：Wayland 前端 + DBus 前端一起起
+xime-both                # 推荐：exec xime --both，单进程提供两个前端
 xime-both --status       # 看两个前端各自在跑没、服务名归谁
+xime --both --verbose    # 直接起单进程双前端
 xime --dbus --verbose    # 只起 DBus 前端（需先停掉 fcitx5，服务名唯一）
 ```
 
-`xime-both` 是普通 shell 脚本（`packaging/xime-both`，装成 `/usr/bin/xime-both`）：
-Wayland 前端在后台语义上前台运行，DBus 前端作为它的兄弟进程；收到 SIGTERM 一并回收，
-Wayland 前端自己崩了也**不**杀 DBus 那半边（X11 应用还要用）。fcitx5 在跑时自动跳过
-DBus 前端，避免抢服务名。
+`xime-both` 是薄 shell 启动器（`packaging/xime-both`，装成 `/usr/bin/xime-both`）：
+正常 Wayland 会话直接 `exec xime --both`，Wayland 主线程与 fcitx5 DBus 后台线程共享
+同一份 `Arc<Global>` / Decoder / 上屏历史 / `SharedSlint`。Wayland 前端退出时先释放
+单实例锁，再继续守候 DBus 线程（X11 应用还要用）；服务名被真 fcitx5 占用时只跳过
+DBus 线程，Wayland 不受影响。KDE 无 `WAYLAND_SOCKET` 时脚本只驻留席位看门狗，
+由 KWin 拉起 `xime --both`，不会抢先抢走服务名。
 
 | 场景 | Wayland 前端 | `--dbus` 前端 | `--ibus` 前端 |
 |---|---|---|---|
@@ -337,32 +341,42 @@ KDE 与 GNOME 为什么非得装东西：两家都不允许普通进程知道焦
 ## 三、架构
 
 ```
-src/
-├── main.rs     命令行入口路由
-├── cli.rs      命令行参数解析、诊断检查（--check/--probe）、离屏渲染探针与微基准
-├── wayland.rs  Wayland 原生前端（v1/v2 协议、键盘抓取与回注、候选窗生命周期）
-├── data.rs     只读数据加载层：默认外部 mmap（/usr/share/xime 等），可选 embed-data 内嵌
-├── wire.rs     Wayland wire 协议：连接、编解码、fd 传递（SCM_RIGHTS）
-├── proto.rs    协议请求构造（每个函数对应 XML 里一个 request，opcode 标注来源）
-├── keymap.rs   XKB keymap 文本解析 → keycode/keysym 表（替代 libxkbcommon）
-├── dict.rs     词库：只读 mmap 零拷贝 + 二分查找 + O(1) 长度过滤
-├── engine.rs   N-best 解码器（进程级共享 Decoder 缓存 + 轻量级每上下文 Engine 会话态）
-├── ngram.rs    三元语言模型：KN 回退链 + 上下文预热（Ctx）
-├── fuzzy.rs    模糊音与拼写错：音节表 + 音节级替换 + 编辑距离 1
-├── render.rs   软光栅：圆角矩形 + 字形 alpha 叠加 + 彩色 emoji 合成 + BMP 输出
-├── font.rs     字形图集解析
-├── emoji.rs    彩色 emoji 词表检索 + CBDT 位图图集（矢量缺字时回退）
+crates/xime-core/src/    核心引擎：零 Wayland / DBus / Slint 依赖
+├── data.rs    只读数据加载层：默认外部 mmap（/usr/share/xime 等），可选 embed-data 内嵌
+├── keymap.rs  XKB keymap 文本解析 → keycode/keysym 表（替代 libxkbcommon）
+├── dict.rs    词库：只读 mmap 零拷贝 + 二分查找 + O(1) 长度过滤
+├── engine.rs  N-best 解码器（进程级共享 Decoder 缓存 + 轻量级每上下文 Engine 会话态）
+├── ngram.rs   三元语言模型：KN 回退链 + 上下文预热（Ctx）
+├── fuzzy.rs   模糊音与拼写错：音节表 + 音节级替换 + 编辑距离 1
+├── render.rs  软光栅：圆角矩形 + 字形 alpha 叠加 + 彩色 emoji 合成 + BMP 输出
+├── font.rs    字形图集解析
+├── emoji.rs   彩色 emoji 词表检索 + CBDT 位图图集（矢量缺字时回退）
 ├── emoji_vec.rs 矢量 emoji：COLRv0 轮廓按目标 DPI 光栅化（tiny-skia）
-├── popup.rs    候选条布局与配色
-├── en.rs       英文前缀补全：字母序二分 + 词频排序
-├── zh.rs       简繁转换：单字映射 + 词级例外 + 词条可见性
-├── session.rs  三个前端（Wayland / DBus / IBus）共用的输入会话状态机
-├── fcitx_dbus.rs  DBus 前端：冒充 fcitx5 守护进程（`--dbus`）
-├── ibus.rs     IBus 前端：Factory/Engine 对象 + IBUS_ADDRESS 解析（`--ibus`）
+├── popup.rs   候选条布局与配色
+├── en.rs      英文前缀补全：字母序二分 + 词频排序
+├── zh.rs      简繁转换：单字映射 + 词级例外 + 词条可见性
+├── session.rs 三个前端（Wayland / DBus / IBus）共用的输入会话状态机
+├── config.rs / history.rs / app_mode.rs / im_state.rs
+└── ...
+
+crates/xime-wl/src/      公共 Wayland 底层：仅依赖 libc
+├── wire.rs    Wayland wire 协议：连接、编解码、fd 传递（SCM_RIGHTS）
+├── proto.rs   协议请求构造（每个函数对应 XML 里一个 request，opcode 标注来源）
+├── shm.rs     memfd + mmap 提供 wl_shm 像素内存
+└── buffer.rs  ShmBuffer：wl_shm_pool + wl_buffer 生命周期
+
+src/                     主包 xime：协议前端 + UI 外壳 + CLI
+├── main.rs    命令行入口路由、`--both` 单进程多前端
+├── cli.rs     参数解析、诊断（--check/--probe）、离屏渲染探针与微基准
+├── wayland.rs Wayland 原生前端（v1/v2 协议、键盘抓取与回注、候选窗生命周期）
+├── fcitx_dbus.rs  DBus 前端：冒充 fcitx5 守护进程（`--dbus` / `--both` 线程）
+├── ibus.rs    IBus 前端：Factory/Engine 对象 + IBUS_ADDRESS 解析（`--ibus`）
+├── ui_slint.rs  SlintUi + SharedSlint 进程级共享渲染线程
 ├── layer_popup.rs  DBus 前端的自绘候选窗：layer-shell overlay（独立 Wayland 连接）
 ├── x11_popup.rs    DBus 前端的自绘候选窗：X11 override-redirect（X11 会话 / 回退）
-├── settings/   独立设置界面（schema → model → form → view trait → Slint）
-└── shm.rs      memfd + mmap 提供 wl_shm 像素内存
+├── settings/  独立设置界面（schema → model → form → view trait → Slint）
+├── app_name.rs / app_hooks.rs / single_instance.rs
+└── ...
 data/
 ├── dict.bin    35.2 万词条（10.5MB）
 ├── val_map.bin 词条 id → 词形 id（1.3MB，供 ngram 查概率）
@@ -380,7 +394,7 @@ data/
 ```
 
 数据在**构建期**烘焙成二进制（约 46MB），默认安装到 `/usr/share/xime/`（或 `~/.local/share/xime/`），
-运行时通过 `src/data.rs` 只读 `mmap` 零拷贝加载、多进程共享内核页缓存（开发期自动回退到源码 `data/` 目录，
+运行时通过 `crates/xime-core/src/data.rs` 只读 `mmap` 零拷贝加载、多进程共享内核页缓存（开发期自动回退到源码 `data/` 目录，
 也支持 `XIME_DATA_DIR` 覆盖）。如需单文件便携构建，可编译时启用 `--features embed-data` 切回 `include_bytes!`。
 
 ### 3.1 彩色 emoji
@@ -552,8 +566,10 @@ exact_into: lower_bound(p) → 长度 != len(p) 就返回
 ## 五、验证
 
 ```
-$ cargo test --release
-running 46 tests ... test result: ok. 46 passed; 0 failed
+$ cargo test --workspace --release
+xime (主包):   63 passed; 0 failed
+xime-core:    106 passed; 0 failed
+xime-wl:        8 passed; 0 failed
 ```
 
 覆盖：常用词、整句解码、简拼、尾部补全、多音字（银行/重庆）、ü 写作 v、
@@ -1221,7 +1237,7 @@ cd ../xime-rs && sh scripts/gen-data.sh && cargo build --release
   其中金融与计算机两段覆盖行情与财务、交易动作、宏观指标，以及算法与数据结构、
   操作系统、数据库、分布式与运维、机器学习/大模型的常用术语。加词前先用
   `audit-dict.py` 查一遍，多半已经收录，只是排位问题。
-- **同音窗口分两档**：词按 `MAX_SAME_KEY=6`（与 `src/dict.rs` 的 `HITS` 一致），
+- **同音窗口分两档**：词按 `MAX_SAME_KEY=6`（与 `crates/xime-core/src/dict.rs` 的 `HITS` 一致），
   单字按 `MAX_SAME_CHAR=20`（对应 `engine.rs` 的 `HITS_SINGLE = MAX_SAME_CHAR +
   MAX_SAME_KEY`）。词排到第 7 位以后就等于不存在——要么提频进前 6，要么同步调大
   这两个常量（词库体积线性增长）。
@@ -1484,7 +1500,7 @@ Rust 版比 Python 版快的四个地方，全是「数据搬运」而不是算�
 词库是构建期烘焙的，所有人共用一份。可如果你天天打「呢号」，它在 `nihao`
 里永远排在「利好」后面——因为词库不知道你是谁。
 
-`src/history.rs` 补的就是这一层：记录真正被选中的候选，在候选产出后做一次
+`crates/xime-core/src/history.rs` 补的就是这一层：记录真正被选中的候选，在候选产出后做一次
 小幅提频重排。注意它**不是联想**——联想是「上屏之后提示下一个词」（见
 `../docs/xime-association.md`），这里只是「同一个拼音下，把常用的词提前」。
 

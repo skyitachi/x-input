@@ -113,7 +113,7 @@ for f in dict.bin val_map.bin ngram.bin en.bin zh.bin atlas.bin \
 done
 
 # 脚本与二进制必须同源：xime-switch 认路径、xime-setup 写 .desktop 的 Exec、
-# xime-both 负责双进程拉起，版本错开会出现「切换成功但 Exec 指向别处」这类难查的错位。
+# xime-both 负责单进程多前端拉起，版本错开会出现「切换成功但 Exec 指向别处」这类难查的错位。
 for s in xime-setup xime-switch xime-both xime-reconnect-shell; do
     if [ -f "packaging/$s" ]; then
         run install -m 755 "packaging/$s" "$BINDIR/$s"
@@ -160,7 +160,7 @@ if [ -f "$DESKTOP" ]; then
     exec_line=$(sed -n 's/^Exec=//p' "$DESKTOP" | head -n1)
     # 允许带参数（Exec=/path/xime-both --dbus-only 这类），只比较可执行文件本身。
     exec_bin=${exec_line%% *}
-    # 双进程模式下 Exec 指向同目录的 xime-both 才是正确配置，不算错位。
+    # 单进程多前端模式下 Exec 指向同目录的 xime-both 才是正确配置，不算错位。
     if [ "$exec_bin" != "$inst" ] && [ "$exec_bin" != "$BINDIR/xime-both" ]; then
         say ""
         say "⚠ $DESKTOP 的 Exec 指向 $exec_line"

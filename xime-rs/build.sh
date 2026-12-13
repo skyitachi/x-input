@@ -68,7 +68,7 @@ fi
 [ -f "$BIN" ] || { echo "编译产物未找到: $BIN" >&2; exit 1; }
 
 printf '== 4/5 单元测试 ==\n'
-cargo test --release 2>&1 | grep -E "^test result|running"
+cargo test --workspace --release 2>&1 | grep -E "^test result|running"
 
 printf '== 5/5 打包 ==\n'
 export XIME_BIN="$BIN"
