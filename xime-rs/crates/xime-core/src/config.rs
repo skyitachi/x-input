@@ -521,7 +521,9 @@ impl Settings {
                     }
                 };
                 self.apps.push(AppRule {
-                    pattern: prog.trim().to_ascii_lowercase(),
+                    // 规则键也走别名收敛：用户写 `wpsoffice = zh` 与写
+                    // `wps = zh` 等价，两条都命中 KWin 推来的 wpsoffice。
+                    pattern: crate::app_mode::canonical_pattern(prog),
                     chinese,
                 });
             }
@@ -977,6 +979,25 @@ mod tests {
         assert_eq!(s.app_default("code-insiders"), Some(false));
         // 没配的返回 None，调用方回退全局
         assert_eq!(s.app_default("kate"), None);
+    }
+
+    #[test]
+    fn apps_wps_rule_matches_kwin_class() {
+        // 用户按设置页/文档写 wps = zh，KWin 推来的却是 wpsoffice。
+        let ini = Ini::parse("[apps]\nwps = zh\n");
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        for program in ["wps", "wpsoffice", "/usr/bin/wps", "et", "wpp", "wpspdf"] {
+            assert_eq!(s.app_default(program), Some(true), "{program} 应命中 wps 规则");
+        }
+        assert_eq!(s.app_default("konsole"), None, "别的应用不受影响");
+
+        // 反向兼容：以前手写成 wpsoffice = zh 的配置也要生效。
+        let ini = Ini::parse("[apps]\nwpsoffice = en\n");
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        assert_eq!(s.app_default("wpsoffice"), Some(false));
+        assert_eq!(s.app_default("wps"), Some(false));
     }
 
     #[test]

@@ -74,15 +74,35 @@ fn stamp_path(p: &std::path::Path) -> u64 {
     h
 }
 
+/// WPS Office 各组件报上来的名字不统一：KWin 的 `resourceClass` 是 `wpsoffice`，
+/// 桌面文件里 Writer 是 `wps`、表格是 `et`、演示是 `wpp`、PDF 是 `wpspdf`。
+/// 全部收敛到 `wps`，让用户写一条 `wps = zh` 就能覆盖整套办公套件。
+pub fn canonical_app(name: &str) -> &str {
+    match name {
+        "wpsoffice" | "wps-office" | "wpspdf" | "et" | "wpp" => "wps",
+        other => other,
+    }
+}
+
+/// `[apps]` 规则键用同一套别名；末尾的 `*` 保留（前缀匹配仍可用 `wps*`）。
+pub fn canonical_pattern(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.strip_suffix('*') {
+        Some(prefix) => format!("{}*", canonical_app(prefix.trim())),
+        None => canonical_app(&s).to_string(),
+    }
+}
+
 /// 把应用名规整成 `[apps]` 规则的匹配键，也让日志统一好读。
 ///
 /// 四种来源给的形态不一样：KWin 的 `resourceClass` 是 `konsole`；GNOME 的
 /// `get_gtk_application_id()` 可能是 `org.gnome.Nautilus`；Hyprland 的 `class`
 /// 是 `kitty`；X11 的 `WM_CLASS` 是 `xterm\0XTerm\0`。统一成：
-/// 取 basename → 去 `.desktop` 后缀 → 取反向域名的最后一段 → 转小写。
+/// 取 basename → 去 `.desktop` 后缀 → 取反向域名的最后一段 → 转小写 → 收敛别名。
 ///
 /// `org.gnome.Nautilus` → `nautilus`，`/usr/bin/Konsole` → `konsole`，
-/// `code-insiders` → `code-insiders`（没有点，原样保留）。
+/// `code-insiders` → `code-insiders`（没有点，原样保留），
+/// `wpsoffice` → `wps`（与 `[apps] wps` 规则对齐）。
 pub fn normalize(raw: &str) -> String {
     let base = raw.rsplit('/').next().unwrap_or(raw).trim();
     let base = base.strip_suffix(".desktop").unwrap_or(base);
@@ -91,7 +111,7 @@ pub fn normalize(raw: &str) -> String {
         Some((head, tail)) if !head.is_empty() && !tail.is_empty() => tail,
         _ => base,
     };
-    tail.to_ascii_lowercase()
+    canonical_app(&tail.to_ascii_lowercase()).to_string()
 }
 
 /// 把程序名规整成存储键。与 `[apps]` 规则匹配共用 `normalize`，
@@ -205,6 +225,18 @@ mod tests {
         assert_eq!(key("WorkBuddy"), "workbuddy");
         assert_eq!(key("  code  "), "code");
         assert_eq!(key(""), "");
+    }
+
+    #[test]
+    fn wps_aliases_share_one_key() {
+        // KWin 的 resourceClass、桌面文件的 StartupWMClass、各组件可执行名都不一样，
+        // 但必须落到同一个键，否则 [apps] wps = zh 在 WPS 里永远不生效。
+        for raw in ["wps", "WPS", "wpsoffice", "/usr/bin/wps", "wps-office", "wpspdf", "et", "wpp"] {
+            assert_eq!(key(raw), "wps", "{raw} 应收敛到 wps");
+        }
+        assert_eq!(key("/usr/bin/konsole"), "konsole", "非 WPS 应用不受影响");
+        assert_eq!(canonical_pattern("WPSOffice"), "wps");
+        assert_eq!(canonical_pattern("wps*"), "wps*");
     }
 
     #[test]
