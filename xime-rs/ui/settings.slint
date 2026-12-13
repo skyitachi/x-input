@@ -427,9 +427,14 @@ component FieldRow inherits VerticalLayout {
 
                 // 没有内容时给一行浅色提示。不用 placeholder 属性，
                 // 各版本 Slint 对这个属性的支持不稳定。
+                // 高度必须给满：Text 只设 x 时高度是「文字自身高度」、y 贴 0，
+                // 这时 vertical-alignment: center 是没活的——它只在比文字高
+                // 的框里才起作用。官方 LineEdit 也是 width/height: 100%。
                 Text {
                     visible: root.new-name == "";
                     x: 9px;
+                    width: parent.width - 18px;
+                    height: parent.height;
                     text: "程序名，如 konsole 或 code*";
                     color: Skin.text-dim;
                     font-size: Skin.body-size;
@@ -444,6 +449,9 @@ component FieldRow inherits VerticalLayout {
                     color: Skin.text;
                     font-size: Skin.body-size;
                     single-line: true;
+                    // TextInput 默认把字形画在框顶。这个框有 Skin.control-h 那么
+                    // 高（比一行字高），不给 center 就是「字浮在上半截」。
+                    vertical-alignment: center;
                 }
             }
 

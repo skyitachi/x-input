@@ -268,6 +268,16 @@ impl Win {
         }
         // 第一次提交不带 buffer：这是「请求 configure」的标准做法
         proto::surface_commit(&mut self.conn, self.surf).map_err(e)?;
+        if diag() {
+            // 报错里只有对象号（"invalid object 18"），没有名字。把号与名字的
+            // 对应关系打出来，才可能从一行错误反查到是哪个对象出的问题。
+            eprintln!(
+                "[diag] ids comp={} shm={} wm={} seat={} deco={} \
+                 surf={} xs={} tl={}",
+                self.comp, self.shm_global, self.wm, self.seat, self.deco,
+                self.surf, self.xs, self.tl
+            );
+        }
         Ok(())
     }
 
@@ -648,7 +658,10 @@ impl Win {
             h,
         });
         if diag() {
-            eprintln!("[diag] buffer 重建 {w}x{h} scale={}", self.scale);
+            eprintln!(
+                "[diag] buffer 重建 {w}x{h} scale={} pool={} buffer={}",
+                self.scale, pool, buffer
+            );
         }
         Ok(())
     }

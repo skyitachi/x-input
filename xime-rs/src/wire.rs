@@ -369,40 +369,71 @@ fn socket_path() -> io::Result<String> {
 }
 
 fn sendmsg_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
-    let mut iov =
-        libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
+    // 非阻塞 socket 上 `sendmsg` 一次**只能写进一部分**（socket 发送缓冲满了就
+    // 截断）。协议流是连续的字节流，少写的那截绝不能丢：丢了之后下一条消息的
+    // 边界就从错误的位置开始，合成器会把后面某个请求里的字节读成对象号，报
+    // 一句莫名其妙的 `invalid object 18` 然后断开连接。
+    //
+    // 这个坑只在「一帧里连发一串请求」时踩到——拖动窗口边角改大小就是这种
+    // 情形：每个 configure 都要回 ack + set_geometry + create_pool + create_buffer
+    // + attach + damage + commit，几百毫秒内几十轮，缓冲一下就满了。表现正是
+    // 「改窗口大小，窗口自己没了」。
+    let mut off = 0usize;
+    // SCM_RIGHTS 只能随「第一次真正写出字节」的那次发送走，重发时不能重复带
+    let mut pending = fds;
+    let mut spins = 0u32;
+    loop {
+        let mut iov = libc::iovec {
+            iov_base: data[off..].as_ptr() as *mut libc::c_void,
+            iov_len: data.len() - off,
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
 
-    let mut cbuf = [0u8; 512];
-    if !fds.is_empty() {
-        let space = unsafe { libc::CMSG_SPACE((fds.len() * 4) as libc::c_uint) } as usize;
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = space as _;
-        unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            (*cmsg).cmsg_level = libc::SOL_SOCKET;
-            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN((fds.len() * 4) as libc::c_uint) as _;
-            let p = libc::CMSG_DATA(cmsg) as *mut RawFd;
-            for (i, f) in fds.iter().enumerate() {
-                *p.add(i) = *f;
+        let mut cbuf = [0u8; 512];
+        if !pending.is_empty() {
+            let space = unsafe { libc::CMSG_SPACE((pending.len() * 4) as libc::c_uint) } as usize;
+            msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+            msg.msg_controllen = space as _;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN((pending.len() * 4) as libc::c_uint) as _;
+                let p = libc::CMSG_DATA(cmsg) as *mut RawFd;
+                for (i, f) in pending.iter().enumerate() {
+                    *p.add(i) = *f;
+                }
             }
         }
-    }
 
-    loop {
         let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
-        if n >= 0 {
-            return Ok(());
+        if n > 0 {
+            off += n as usize;
+            spins = 0;
+            if off >= data.len() {
+                return Ok(());
+            }
+            // 只写进了一部分：剩下的接着发，fd 已经随前半截过去了
+            pending = &[];
+            continue;
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "对合成器的写返回 0"));
         }
         let e = io::Error::last_os_error();
         match e.kind() {
             io::ErrorKind::Interrupted => continue,
-            // 非阻塞 socket 写满：Wayland 消息都很小，短暂自旋即可
+            // 非阻塞 socket 写满：合成器那头读完就继续。先让出时间片，
+            // 连续空转很多次后再小睡一下，别把 CPU 烧在忙等上。
             io::ErrorKind::WouldBlock => {
-                std::thread::yield_now();
+                spins = spins.saturating_add(1);
+                if spins < 64 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
                 continue;
             }
             _ => return Err(e),
@@ -455,5 +486,68 @@ mod tests {
             libc::close(a);
             libc::close(b);
         }
+    }
+
+    /// 发送缓冲满的时候，一次 `sendmsg` 只写进一截，剩下的必须继续写。
+    ///
+    /// 旧实现只看「返回值不是负数」就当整条消息发出去了，后半截留在客户端，
+    /// 协议流从下一条消息开始整体错位 —— 合成器会读出一个根本不存在的对象号，
+    /// 报 `invalid object 18` 然后断开。表现是「拖动窗口改大小，窗口自己关了」。
+    #[test]
+    fn sendmsg_fds_writes_whole_message_when_socket_backs_up() {
+        let mut sv = [0 as RawFd; 2];
+        let r = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+                sv.as_mut_ptr(),
+            )
+        };
+        assert_eq!(r, 0, "socketpair 失败");
+        let (a, b) = (sv[0], sv[1]);
+        // 发送缓冲调到最小，保证 64 KiB 的 payload 一次写不完
+        let small: libc::c_int = 2048;
+        let so = unsafe {
+            libc::setsockopt(
+                a,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &small as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(so, 0, "setsockopt 失败");
+
+        let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let want = payload.clone();
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::with_capacity(want.len());
+            let mut buf = [0u8; 4096];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while got.len() < want.len() {
+                let n = unsafe {
+                    libc::recv(b, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                };
+                if n > 0 {
+                    got.extend_from_slice(&buf[..n as usize]);
+                } else if n < 0
+                    && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                } else {
+                    break;
+                }
+            }
+            unsafe { libc::close(b) };
+            got
+        });
+
+        sendmsg_fds(a, &payload, &[]).expect("发送不应失败");
+        let got = reader.join().expect("读线程不应 panic");
+        unsafe { libc::close(a) };
+        assert_eq!(got.len(), payload.len(), "写出的字节数应等于消息长度");
+        assert!(got == payload, "收到的字节应与发送的完全一致");
     }
 }
