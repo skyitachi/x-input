@@ -470,12 +470,9 @@ mod tests {
     #[test]
     fn check_fd_rejects_bad_fd() {
         assert!(check_fd(-1).is_none());
-        let (a, b) = socketpair();
-        unsafe {
-            libc::close(a);
-            libc::close(b);
-        }
-        assert!(check_fd(a).is_none(), "已关闭的 fd 应被判无效");
+        // 不要用「关闭一个真实 fd 再检查」：并行测试里别的测试可能立刻复用同一个
+        // fd 号，让 check_fd 意外返回 Some。i32::MAX 一定超出 RLIMIT_NOFILE。
+        assert!(check_fd(i32::MAX).is_none(), "越界 fd 应被判无效");
     }
 
     #[test]
