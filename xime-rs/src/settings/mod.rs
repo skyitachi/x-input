@@ -158,6 +158,10 @@ impl Controller for App {
 
     fn save(&mut self) -> Result<PathBuf, String> {
         let r = self.doc.save();
+        if r.is_ok() {
+            // 运行中的 xime 立即重载，无需等 400ms 节流窗口。
+            crate::fcitx_dbus::notify_reload_config();
+        }
         match &r {
             Ok(p) => self.refresh(Some(Status {
                 text: format!("已保存到 {}", p.display()),
@@ -223,6 +227,7 @@ fn set_from_cli(pairs: Vec<(String, String)>) -> Result<(), String> {
         doc.set(id, value)?;
     }
     let path = doc.save()?;
+    crate::fcitx_dbus::notify_reload_config();
     println!("已写入 {}", path.display());
     Ok(())
 }

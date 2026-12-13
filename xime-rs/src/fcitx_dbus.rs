@@ -879,6 +879,30 @@ pub fn run(
     run_with_global(global, variant, config, true, None)
 }
 
+/// 设置页保存后 best-effort 通知运行中的 xime 立即重载配置。
+///
+/// 独立短命线程 + fire-and-forget：D-Bus 服务没运行、总线假死或超时都
+/// 不阻塞设置页保存。手改 `config.ini` 仍由 400ms 节流的 `maybe_reload()` 兜底。
+pub(crate) fn notify_reload_config() {
+    let _ = std::thread::Builder::new()
+        .name("xime-reload-notify".into())
+        .spawn(|| {
+            let _ = futures_lite::future::block_on(async {
+                let conn = zbus::Connection::session().await.ok()?;
+                conn.call_method(
+                    Some(SERVICE_MAIN),
+                    CONTROLLER_PATH,
+                    Some("org.fcitx.Fcitx.Controller1"),
+                    "ReloadConfig",
+                    &(),
+                )
+                .await
+                .ok()?;
+                Some(())
+            });
+        });
+}
+
 /// 同进程运行的 DBus 前端句柄（`xime --both`）。
 pub(crate) struct DbusHandle {
     /// 是否成功拿到 `org.fcitx.Fcitx5`（false = 被真 fcitx5 占了，线程已退出）。
