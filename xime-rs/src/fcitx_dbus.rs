@@ -17,6 +17,7 @@
 //!
 //! 协议实现依据 `docs/fcitx5-dbus-frontend.md`，并经 Phase 0/0.5 实测验证。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_lite::StreamExt;
@@ -58,6 +59,9 @@ const CAP_SENSITIVE: u64 = 1 << 36;
 struct InputContext {
     id: u32,
     global: Arc<Global>,
+    config: Arc<crate::config::ConfigStore>,
+    /// 已应用到的 `[apps]` generation。无锁快路径用：99.99% 的按键直接返回。
+    apps_gen: AtomicU64,
     inner: Mutex<CtxInner>,
 }
 
@@ -65,6 +69,8 @@ impl InputContext {
     fn new(
         id: u32,
         global: Arc<Global>,
+        config: Arc<crate::config::ConfigStore>,
+        apps_gen: u64,
         variant: Variant,
         program: Option<String>,
         chinese_override: Option<bool>,
@@ -74,6 +80,8 @@ impl InputContext {
         InputContext {
             id,
             global,
+            config,
+            apps_gen: AtomicU64::new(apps_gen),
             inner: Mutex::new(CtxInner {
                 engine,
                 en: en::EnEngine::new(),
@@ -86,6 +94,44 @@ impl InputContext {
                 chinese_override,
                 program,
             }),
+        }
+    }
+
+    /// 解析优先级：用户记忆 > `[apps]` 热重载规则。
+    fn resolve_override(
+        program: Option<&str>,
+        config: &crate::config::ConfigStore,
+        memory: Option<bool>,
+    ) -> Option<bool> {
+        memory.or_else(|| program.and_then(|p| config.app_default(p)))
+    }
+
+    /// 已打开的 InputContext 在 FocusIn / 按键时感知 `[apps]` 变化。
+    ///
+    /// 只更新 `chinese_override`；**绝不清组字状态**——微信每敲一个键都会发
+    /// FocusIn，若这里 reset 会把用户正在打的拼音抹掉。
+    fn refresh_app_rule_if_needed(&self) {
+        self.config.maybe_reload();
+        let latest = self.config.apps_generation();
+        if self.apps_gen.load(Ordering::Acquire) == latest {
+            return;
+        }
+
+        // 快路径未命中才读 program；查 app-modes.tsv 与规则匹配都在锁外。
+        let (program, focused) = match self.inner.lock() {
+            Ok(st) => (st.program.clone(), st.focused),
+            Err(_) => return,
+        };
+        let memory = program.as_deref().and_then(crate::app_mode::get);
+        let new_override =
+            Self::resolve_override(program.as_deref(), &self.config, memory);
+
+        if let Ok(mut st) = self.inner.lock() {
+            st.chinese_override = new_override;
+            self.apps_gen.store(latest, Ordering::Release);
+        }
+        if focused {
+            self.global.set_active_override(new_override);
         }
     }
 
@@ -143,6 +189,7 @@ impl InputContext {
     async fn focus_in(&self) {
         // 只记状态，绝不在这里清组字/推空 UI：微信每敲一个键都会发一次
         // FocusIn，清一次就等于把用户正在打的拼音抹掉。
+        self.refresh_app_rule_if_needed();
         let ov = match self.inner.lock() {
             Ok(mut st) => {
                 st.focused = true;
@@ -267,6 +314,7 @@ impl InputContext {
         release: bool,
         _time: u32,
     ) -> bool {
+        self.refresh_app_rule_if_needed();
         self.global.sync_shared();
         self.sync_variant();
         let out = self.handle_key(keyval, state, release);
@@ -562,17 +610,8 @@ fn truncate(s: &str, n: usize) -> String {
 struct InputMethod {
     global: Arc<Global>,
     variant: Variant,
-    /// `[apps]` 规则快照，建上下文时按 program 解析默认输入法。
-    /// 配置热重载不重建这里（重建 InputMethod 需要重绑 DBus 对象），
-    /// 所以改 [apps] 后要重启 xime-dbus 才生效——面板将来可以顺带处理重启。
-    apps: Vec<crate::config::AppRule>,
-}
-
-impl InputMethod {
-    /// 按 `[apps]` 规则查某程序的默认中英状态。
-    fn apps_app_default(&self, program: &str) -> Option<bool> {
-        crate::config::match_app(&self.apps, program)
-    }
+    /// 共享配置。改 `[apps]` 时原地更新，不重绑任何 D-Bus 对象。
+    config: Arc<crate::config::ConfigStore>,
 }
 
 #[interface(name = "org.fcitx.Fcitx.InputMethod1")]
@@ -595,14 +634,19 @@ impl InputMethod {    async fn create_input_context(
             .filter(|v| !v.is_empty() && *v != "?");
         let program = program.map(|s| s.to_string());
 
+        // 新建上下文前先看一眼磁盘：用户刚改完 [apps] 后立刻打开新窗口也应生效。
+        self.config.maybe_reload();
+
         // 解析顺序：上次记住的 > [apps] 配置规则 > None（跟随全局）。
-        let chinese_override = program.as_deref().and_then(|p| {
-            crate::app_mode::get(p).or_else(|| self.apps_app_default(p))
-        });
+        let chinese_override = program
+            .as_deref()
+            .and_then(|p| crate::app_mode::get(p).or_else(|| self.config.app_default(p)));
 
         let ctx = InputContext::new(
             id,
             self.global.clone(),
+            self.config.clone(),
+            self.config.apps_generation(),
             self.variant,
             program.clone(),
             chinese_override,
@@ -691,6 +735,7 @@ fn entry_en() -> ImEntry {
 
 struct Controller {
     global: Arc<Global>,
+    config: Arc<crate::config::ConfigStore>,
 }
 
 #[interface(name = "org.fcitx.Fcitx.Controller1")]
@@ -752,7 +797,12 @@ impl Controller {
 
     fn refresh(&self) {}
 
-    fn reload_config(&self) {}
+    fn reload_config(&self) {
+        // 设置页保存后主动通知：绕过节流，0ms 生效。
+        if self.config.force_reload() {
+            eprintln!("xime-dbus: 配置已重载（Controller1::ReloadConfig）");
+        }
+    }
 
     fn configure(&self) {}
 
@@ -820,9 +870,13 @@ fn install_popup(
     }
 }
 
-pub fn run(variant: Variant, verbose: bool) -> Result<(), String> {
+pub fn run(
+    variant: Variant,
+    verbose: bool,
+    config: Arc<crate::config::ConfigStore>,
+) -> Result<(), String> {
     let global = Global::new(variant, verbose, "xime-dbus");
-    run_with_global(global, variant, true, None)
+    run_with_global(global, variant, config, true, None)
 }
 
 /// 同进程运行的 DBus 前端句柄（`xime --both`）。
@@ -836,11 +890,15 @@ pub(crate) struct DbusHandle {
 ///
 /// 握手最多等 3 秒拿「是否拿到服务名」。拿不到时线程自行退出、返回
 /// `owned = false`，**不会**调用 `std::process::exit` 连坐 Wayland 前端。
-pub(crate) fn spawn_in_process(global: Arc<Global>, variant: Variant) -> Option<DbusHandle> {
+pub(crate) fn spawn_in_process(
+    global: Arc<Global>,
+    variant: Variant,
+    config: Arc<crate::config::ConfigStore>,
+) -> Option<DbusHandle> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let join = std::thread::Builder::new()
         .name("xime-dbus".into())
-        .spawn(move || run_with_global(global, variant, false, Some(ready_tx)))
+        .spawn(move || run_with_global(global, variant, config, false, Some(ready_tx)))
         .ok()?;
     let owned = ready_rx
         .recv_timeout(std::time::Duration::from_secs(3))
@@ -855,21 +913,17 @@ pub(crate) fn spawn_in_process(global: Arc<Global>, variant: Variant) -> Option<
 pub(crate) fn run_with_global(
     global: Arc<Global>,
     variant: Variant,
+    config: Arc<crate::config::ConfigStore>,
     exit_on_name_loss: bool,
     mut ready_tx: Option<std::sync::mpsc::Sender<bool>>,
 ) -> Result<(), String> {
-    let cfg = crate::config::Settings::load();
-    let style = crate::popup::Style {
-        layout: cfg.layout,
-        cols: cfg.cols,
-        dark: cfg.theme.dark,
-        theme: cfg.theme,
-    };
+    let style = config.style();
+    let popup_backend = config.popup_backend();
 
     let im = InputMethod {
         global: global.clone(),
         variant,
-        apps: cfg.apps.clone(),
+        config: config.clone(),
     };
 
     let svc = service_main_name();
@@ -880,6 +934,7 @@ pub(crate) fn run_with_global(
             .serve_at(IM_PATH, im)
             .serve_at(CONTROLLER_PATH, Controller {
                 global: global.clone(),
+                config: config.clone(),
             })
             .build()
             .await
@@ -903,7 +958,7 @@ pub(crate) fn run_with_global(
         }
 
         // 候选窗只在成功拿到服务名之后再起：抢名失败时不留悬空的 popup 线程。
-        install_popup(&global, cfg.popup_backend, style);
+        install_popup(&global, popup_backend, style);
 
         // 老名字尽力而为，失败不影响主名
         if let Err(e) = conn.request_name(SERVICE_LEGACY).await {
@@ -960,4 +1015,64 @@ pub(crate) fn run_with_global(
         }
         Ok::<(), String>(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppRule, CliOverrides, ConfigStore, Settings};
+
+    fn test_context(store: &Arc<ConfigStore>, program: &str) -> InputContext {
+        InputContext::new(
+            1,
+            Global::with_initial(true, Variant::Hans, false, "test"),
+            store.clone(),
+            store.apps_generation(),
+            Variant::Hans,
+            Some(program.to_string()),
+            None,
+        )
+    }
+
+    #[test]
+    fn existing_input_context_picks_up_reloaded_app_rule() {
+        let store = ConfigStore::from_settings(Settings::default(), CliOverrides::default());
+        let ctx = test_context(&store, "xime-test-nonexistent-app");
+        assert_eq!(ctx.inner.lock().unwrap().chinese_override, None);
+
+        let mut settings = store.settings_snapshot();
+        settings.apps.push(AppRule {
+            pattern: "xime-test-nonexistent-app".into(),
+            chinese: false,
+        });
+        assert!(store.replace_for_test(settings));
+
+        ctx.refresh_app_rule_if_needed();
+        assert_eq!(
+            ctx.inner.lock().unwrap().chinese_override,
+            Some(false),
+            "已打开的 InputContext 应感知 [apps] 热重载"
+        );
+    }
+
+    #[test]
+    fn app_mode_memory_still_overrides_reloaded_app_rule() {
+        let store = ConfigStore::from_settings(Settings::default(), CliOverrides::default());
+        let mut settings = store.settings_snapshot();
+        settings.apps.push(AppRule {
+            pattern: "xime-test-nonexistent-app".into(),
+            chinese: false,
+        });
+        store.replace_for_test(settings);
+
+        assert_eq!(
+            InputContext::resolve_override(
+                Some("xime-test-nonexistent-app"),
+                &store,
+                Some(true)
+            ),
+            Some(true),
+            "用户记忆必须压过 [apps] 规则"
+        );
+    }
 }

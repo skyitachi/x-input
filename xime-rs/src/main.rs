@@ -94,7 +94,7 @@ fn run_both(
     // 分支 A：没有 Wayland 席位 / GNOME。不拿 xime.lock，直接当纯 DBus 守护。
     if should_skip_wayland() {
         eprintln!("xime: 没有可用的 Wayland 席位，--both 退化为纯 DBus 前端");
-        if let Err(e) = fcitx_dbus::run_with_global(global, variant, true, None) {
+        if let Err(e) = fcitx_dbus::run_with_global(global, variant, config, true, None) {
             eprintln!("xime: {e}");
             std::process::exit(1);
         }
@@ -106,7 +106,7 @@ fn run_both(
         Some(g) => g,
         None => {
             // 已有 Wayland 实例：尝试只补 DBus 半边。服务名若也被占，线程会自行退出。
-            match fcitx_dbus::spawn_in_process(global, variant) {
+            match fcitx_dbus::spawn_in_process(global, variant, config.clone()) {
                 Some(h) if h.owned => {
                     eprintln!("xime: Wayland 前端已由另一实例持有，本进程只接管 DBus");
                     match h.join.join() {
@@ -126,7 +126,7 @@ fn run_both(
     };
 
     // DBus 先起：它只抢服务名，不会碰 Wayland 连接；失败也不影响主线程。
-    let dbus = fcitx_dbus::spawn_in_process(global.clone(), variant);
+    let dbus = fcitx_dbus::spawn_in_process(global.clone(), variant, config.clone());
 
     let mut x = match Xime::new(
         inline_cands,
@@ -388,7 +388,7 @@ fn main() {
     }
     if args.iter().any(|a| a == "--dbus") {
         let verbose = args.iter().any(|a| a == "--verbose");
-        if let Err(e) = fcitx_dbus::run(variant, verbose) {
+        if let Err(e) = fcitx_dbus::run(variant, verbose, config_store.clone()) {
             eprintln!("xime: {e}");
             std::process::exit(1);
         }
