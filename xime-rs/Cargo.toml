@@ -5,19 +5,21 @@ edition = "2021"
 description = "Wayland 原生中文输入法（纯 Rust）"
 
 [workspace]
-members = [".", "crates/xime-wl"]
+members = [".", "crates/xime-core", "crates/xime-wl"]
 resolver = "2"
 
 [features]
 default = []
 # 将 46MB data/*.bin 直接 include_bytes! 内嵌进可执行文件（单文件便携构建用）。
 # 默认关闭：运行时从数据目录只读 mmap，二进制从 ~55MB 降回 ~9MB，多进程共享 OS 页缓存。
-embed-data = []
+embed-data = ["xime-core/embed-data"]
 
 [dependencies]
 libc = "0.2"
 # Wayland wire / 协议 / SHM 的公共底层封装，独立 crate 便于单测与复用。
 xime-wl = { path = "crates/xime-wl" }
+# 词库 / 解码 / 语言模型 / 会话状态机等核心逻辑，零 Wayland/DBus/Slint 依赖。
+xime-core = { path = "crates/xime-core" }
 # DBus 前端用；只在 --dbus 路径上被引用，Wayland 路径不受影响。
 # 选 zbus 而非手写：静态链接后仅 +1.4M，而手写 DBus（认证 + 消息编解码 +
 # 数组/结构体对齐）约需 1400 行，出错代价高。
@@ -31,9 +33,6 @@ futures-lite = "2"
 # compat-1-18 是 1.19+ 的强制前向兼容开关，关掉 default-features 时必须显式带上。
 slint = { version = "1", default-features = false, features = ["std", "renderer-software", "compat-1-18"] }
 x11rb = "0.13.2"
-# 矢量 emoji 的光栅化。纯 Rust，不要 png-format（只要路径填充）。
-tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
-
 [build-dependencies]
 # 必须用默认 feature：软件渲染器要把字体/图片按 software 格式嵌入，
 # 关掉后编译期嵌入格式与运行时 renderer-software 对不上。

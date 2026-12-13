@@ -65,6 +65,8 @@ fn candidate_dirs() -> Vec<PathBuf> {
     }
     dirs.push(PathBuf::from("/usr/share/xime"));
     dirs.push(PathBuf::from("/usr/local/share/xime"));
+    // 开发期：crate 位于 xime-rs/crates/xime-core，数据仍在 xime-rs/data。
+    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data"));
     dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data"));
     dirs
 }
@@ -155,7 +157,7 @@ macro_rules! data_blob {
         pub fn $fn_name() -> &'static [u8] {
             #[cfg(feature = "embed-data")]
             {
-                static RAW: &[u8] = include_bytes!(concat!("../data/", $file));
+                static RAW: &[u8] = include_bytes!(concat!("../../../data/", $file));
                 RAW
             }
             #[cfg(not(feature = "embed-data"))]
@@ -169,7 +171,7 @@ macro_rules! data_blob {
         pub fn $fn_name() -> &'static [u8] {
             #[cfg(feature = "embed-data")]
             {
-                static RAW: &[u8] = include_bytes!(concat!("../data/", $file));
+                static RAW: &[u8] = include_bytes!(concat!("../../../data/", $file));
                 RAW
             }
             #[cfg(not(feature = "embed-data"))]

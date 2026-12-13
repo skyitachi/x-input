@@ -1,32 +1,20 @@
 mod app_hooks;
-mod app_mode;
 mod app_name;
 mod cli;
-mod config;
-mod data;
-mod dict;
-mod emoji;
-mod emoji_vec;
-mod en;
-mod engine;
 mod fcitx_dbus;
-mod font;
-mod fuzzy;
-mod history;
 mod ibus;
-mod im_state;
-mod keymap;
 mod layer_popup;
-mod ngram;
-mod popup;
-mod render;
-mod session;
 mod settings;
 mod single_instance;
 mod ui_slint;
 mod wayland;
 mod x11_popup;
-mod zh;
+
+// 核心引擎已迁入 xime-core；桥接回 crate 根，保持主包内既有 `crate::*` 引用零改动。
+pub(crate) use xime_core::{
+    app_mode, config, data, dict, emoji, emoji_vec, en, engine, font, history, im_state, keymap,
+    popup, render, session, zh,
+};
 
 // 底层 Wayland 模块已迁入 xime-wl；这里桥接回 crate 根，保持主包内既有
 // `crate::wire` / `crate::proto` / `crate::shm` 引用零改动。
