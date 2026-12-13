@@ -26,7 +26,7 @@ use std::time::Duration;
 use crate::popup::{self, Mode, Style};
 use crate::proto;
 use crate::render::Canvas;
-use crate::ui_slint::SlintUi;
+use crate::ui_slint::SharedSlint;
 use crate::wire::{Conn, Incoming, DISPLAY_ID};
 
 /// 候选条与光标行之间的垂直间距。
@@ -196,7 +196,7 @@ struct Win {
     buf: Option<xime_wl::ShmBuffer>,
     mapped: bool,
     /// Slint 离屏渲染器；`XIME_POPUP_RENDER=canvas` 时置 None 走位图图集
-    ui: Option<SlintUi>,
+    ui: Option<SharedSlint>,
     dead: bool,
 }
 
@@ -246,7 +246,7 @@ impl Win {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(1.0);
-            match SlintUi::new(scale, &win.style) {
+            match SharedSlint::get(scale, &win.style) {
                 Some(u) => {
                     eprintln!("xime-dbus: 候选窗使用 Slint 软件渲染（scale={scale}）");
                     win.ui = Some(u);
@@ -626,22 +626,23 @@ impl Win {
 
     /// 画一帧，返回（物理宽、物理高、ARGB8888 像素）
     fn render(&mut self, shown: &[String], scale: i32, mode: Mode) -> (i32, i32, Vec<u32>) {
-        // 换屏后 scale 变了：重建渲染器，否则字形按旧倍数画
-        if let Some(ui) = self.ui.as_mut() {
-            if ui.scale() != scale as f32 {
-                self.ui = SlintUi::new(scale as f32, &self.style);
+        if let Some(ui) = self.ui.as_ref() {
+            // 切换提示走 .slint 的 osd 分支：单标签、无序号。
+            // scale 随请求携带，换屏后由共享渲染线程自行切换，不需要重建渲染器。
+            let rendered = if mode == Mode::Osd {
+                ui.render_osd(
+                    shown.first().map(String::as_str).unwrap_or(""),
+                    scale as f32,
+                    &self.style,
+                )
+            } else {
+                ui.render(shown, false, false, scale as f32, &self.style)
+            };
+            if let Some((w, h, pixels)) = rendered {
+                return (w, h, pixels);
             }
         }
-        if let Some(ui) = self.ui.as_mut() {
-            // 切换提示走 .slint 的 osd 分支：单标签、无序号
-            let (w, h) = if mode == Mode::Osd {
-                ui.render_osd(shown.first().map(String::as_str).unwrap_or(""))
-            } else {
-                ui.render(shown, false, false)
-            };
-            return (w, h, ui.out().to_vec());
-        }
-        // --legacy-ui 或 Slint 初始化失败：退回手写 Canvas
+        // --legacy-ui、Slint 初始化失败或渲染线程退出：退回手写 Canvas
         let probe = Canvas::new(1, 1);
         let text = shown.first().map(String::as_str).unwrap_or("");
         let (w, h) = if mode == Mode::Osd {

@@ -34,7 +34,7 @@ use x11rb::protocol::Event;
 
 use crate::popup::{self, Mode, Style};
 use crate::render::Canvas;
-use crate::ui_slint::SlintUi;
+use crate::ui_slint::SharedSlint;
 
 /// 候选条与光标行的间距：2px 时中文字形的下伸部分会被候选条压住，
 /// 详情见 `layer_popup::GAP` 的注释。
@@ -120,11 +120,13 @@ struct Win {
     screen_w: i32,
     screen_h: i32,
     style: Style,
+    /// Slint 渲染请求要携带的缩放因子（来自 XIME_SCALE，默认 1.0）。
+    scale: f32,
     size: (u16, u16),
     mapped: bool,
     pixels: Vec<u32>,
     /// Slint 离屏渲染器，默认启用；`XIME_POPUP_RENDER=canvas` 时置 None 走位图图集。
-    ui: Option<SlintUi>,
+    ui: Option<SharedSlint>,
 }
 
 impl Win {
@@ -199,15 +201,15 @@ impl Win {
             .ok()
             .map(|v| v.trim().to_ascii_lowercase());
         let force_canvas = matches!(backend.as_deref(), Some("canvas" | "legacy" | "atlas"));
+        let scale = std::env::var("XIME_SCALE")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
         let ui = if force_canvas {
             None
         } else {
-            let scale = std::env::var("XIME_SCALE")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(1.0);
-            match SlintUi::new(scale, &style) {
+            match SharedSlint::get(scale, &style) {
                 Some(u) => {
                     eprintln!("xime-dbus: 候选窗使用 Slint 软件渲染（scale={scale}）");
                     Some(u)
@@ -227,6 +229,7 @@ impl Win {
             screen_w,
             screen_h,
             style,
+            scale,
             size: (1, 1),
             mapped: false,
             pixels: Vec::new(),
@@ -286,43 +289,57 @@ impl Win {
         }
 
         // 两条路径都产出 ARGB8888 的像素数组，尺寸也都在这里最终确定。
-        match self.ui.as_mut() {
+        let rendered = match self.ui.as_ref() {
             Some(ui) => {
                 // 切换提示走 .slint 的 osd 分支，不参与下面那轮「按真实宽度砍候选」：
                 // 提示只有一个标签，砍无可砍。
                 if mode == Mode::Osd {
-                    let (rw, rh) = ui.render_osd(shown.first().map(String::as_str).unwrap_or(""));
-                    if rw <= 0 || rh <= 0 {
-                        return self.hide();
-                    }
-                    self.pixels = ui.out().to_vec();
-                    w = rw;
-                    h = rh;
+                    ui.render_osd(
+                        shown.first().map(String::as_str).unwrap_or(""),
+                        self.scale,
+                        &self.style,
+                    )
                 } else {
                     // 上面那轮裁剪用的是 Canvas 度量（atlas 18px 定宽），Slint 走系统字体、
                     // 还可能带 scale，实际宽度与估算并不一致——2x 下 6 条长候选实测画到
                     // 3236px，比 2560 的屏幕还宽，右侧直接被推出屏外。所以画完必须按**真实**
                     // 宽度再裁一次：从尾部丢候选重画，保证选中项还在。
                     let mut n = shown.len();
-                    let (mut rw, mut rh) = ui.render(&shown, false, false);
+                    let Some((mut rw, mut rh, mut pixels)) =
+                        ui.render(&shown, false, false, self.scale, &self.style)
+                    else {
+                        return self.hide();
+                    };
                     while rw > max_w && n > 1 && n > sel + 1 {
                         n -= 1;
                         shown.truncate(n);
-                        let (w2, h2) = ui.render(&shown, false, false);
+                        let Some((w2, h2, p2)) =
+                            ui.render(&shown, false, false, self.scale, &self.style)
+                        else {
+                            return self.hide();
+                        };
                         rw = w2;
                         rh = h2;
-                    }
-                    if rw <= 0 || rh <= 0 {
-                        return self.hide();
+                        pixels = p2;
                     }
                     if trace {
                         eprintln!("xime-dbus: [popup] slint 渲染 {rw}x{rh}（上限 {max_w}）");
                     }
-                    self.pixels = ui.out().to_vec();
-                    w = rw;
-                    h = rh;
+                    Some((rw, rh, pixels))
                 }
             }
+            None => None,
+        };
+        match rendered {
+            Some((rw, rh, px)) => {
+                if rw <= 0 || rh <= 0 {
+                    return self.hide();
+                }
+                self.pixels = px;
+                w = rw;
+                h = rh;
+            }
+            // --legacy-ui、Slint 初始化失败或渲染线程退出：退回手写 Canvas
             None => {
                 let mut canvas = Canvas::new(w, h);
                 popup::paint(&mut canvas, &shown, &self.style, mode);
