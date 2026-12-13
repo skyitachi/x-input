@@ -19,17 +19,18 @@ mod keymap;
 mod layer_popup;
 mod ngram;
 mod popup;
-mod proto;
 mod render;
 mod session;
 mod settings;
-mod shm;
 mod single_instance;
 mod ui_slint;
 mod wayland;
-mod wire;
 mod x11_popup;
 mod zh;
+
+// 底层 Wayland 模块已迁入 xime-wl；这里桥接回 crate 根，保持主包内既有
+// `crate::wire` / `crate::proto` / `crate::shm` 引用零改动。
+pub(crate) use xime_wl::{proto, shm, wire};
 
 use wayland::Xime;
 

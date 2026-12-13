@@ -4,6 +4,10 @@ version = "0.4.0"
 edition = "2021"
 description = "Wayland 原生中文输入法（纯 Rust）"
 
+[workspace]
+members = [".", "crates/xime-wl"]
+resolver = "2"
+
 [features]
 default = []
 # 将 46MB data/*.bin 直接 include_bytes! 内嵌进可执行文件（单文件便携构建用）。
@@ -12,6 +16,8 @@ embed-data = []
 
 [dependencies]
 libc = "0.2"
+# Wayland wire / 协议 / SHM 的公共底层封装，独立 crate 便于单测与复用。
+xime-wl = { path = "crates/xime-wl" }
 # DBus 前端用；只在 --dbus 路径上被引用，Wayland 路径不受影响。
 # 选 zbus 而非手写：静态链接后仅 +1.4M，而手写 DBus（认证 + 消息编解码 +
 # 数组/结构体对齐）约需 1400 行，出错代价高。

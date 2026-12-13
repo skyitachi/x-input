@@ -4643,7 +4643,15 @@ dependencies = [
  "slint-build",
  "tiny-skia",
  "x11rb",
+ "xime-wl",
  "zbus 6.3.0",
+]
+
+[[package]]
+name = "xime-wl"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
