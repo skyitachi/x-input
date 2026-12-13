@@ -416,7 +416,7 @@ pub struct AppRule {
 
 impl AppRule {
     /// 判断这条规则是否命中某个程序名。程序名先转小写并只取 basename。
-    pub(crate) fn matches(&self, program_lc: &str) -> bool {
+    pub fn matches(&self, program_lc: &str) -> bool {
         if let Some(prefix) = self.pattern.strip_suffix('*') {
             program_lc.starts_with(prefix)
         } else {
@@ -445,7 +445,7 @@ pub fn match_app(apps: &[AppRule], program: &str) -> Option<bool> {
     // 归一化统一走 app_name::normalize：四种来源（fcitx5 program / KWin 推送 /
     // Hyprland class / X11 WM_CLASS）给的形态不一样，规则匹配前必须先拉平，
     // 否则同一应用在不同桌面上要写不同规则。
-    let lc = crate::app_name::normalize(program);
+    let lc = crate::app_mode::normalize(program);
     if lc.is_empty() {
         return None;
     }
@@ -484,7 +484,7 @@ impl Default for Settings {
 
 impl Settings {
     /// 叠一份配置文件
-    pub(crate) fn apply(&mut self, ini: &Ini, base: &Path) {
+    pub fn apply(&mut self, ini: &Ini, base: &Path) {
         if let Some(v) = ini.get("xime", "layout") {
             if let Some(l) = Layout::parse(v) {
                 self.layout = l;

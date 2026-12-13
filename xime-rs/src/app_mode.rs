@@ -29,10 +29,30 @@ pub fn path() -> Option<PathBuf> {
     base_dir().map(|d| d.join("app-modes.tsv"))
 }
 
-/// 把程序名规整成存储键。与 `[apps]` 规则匹配共用 `app_name::normalize`，
+/// 把应用名规整成 `[apps]` 规则的匹配键，也让日志统一好读。
+///
+/// 四种来源给的形态不一样：KWin 的 `resourceClass` 是 `konsole`；GNOME 的
+/// `get_gtk_application_id()` 可能是 `org.gnome.Nautilus`；Hyprland 的 `class`
+/// 是 `kitty`；X11 的 `WM_CLASS` 是 `xterm\0XTerm\0`。统一成：
+/// 取 basename → 去 `.desktop` 后缀 → 取反向域名的最后一段 → 转小写。
+///
+/// `org.gnome.Nautilus` → `nautilus`，`/usr/bin/Konsole` → `konsole`，
+/// `code-insiders` → `code-insiders`（没有点，原样保留）。
+pub fn normalize(raw: &str) -> String {
+    let base = raw.rsplit('/').next().unwrap_or(raw).trim();
+    let base = base.strip_suffix(".desktop").unwrap_or(base);
+    // 反向域名只取最后一段：org.gnome.Nautilus -> Nautilus
+    let tail = match base.rsplit_once('.') {
+        Some((head, tail)) if !head.is_empty() && !tail.is_empty() => tail,
+        _ => base,
+    };
+    tail.to_ascii_lowercase()
+}
+
+/// 把程序名规整成存储键。与 `[apps]` 规则匹配共用 `normalize`，
 /// 保证「同一应用在不同桌面/不同前端上报的形态不同」不会存成两条记忆。
 fn key(program: &str) -> String {
-    crate::app_name::normalize(program)
+    normalize(program)
 }
 
 /// 读整表。文件不存在 / 解析失败都当作空表——记忆是锦上添花，读不到就退回默认。

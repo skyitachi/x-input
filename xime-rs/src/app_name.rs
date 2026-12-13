@@ -53,25 +53,10 @@ impl Source {
     }
 }
 
-/// 把应用名规整成 `[apps]` 规则的匹配键，也让日志统一好读。
-///
-/// 四种来源给的形态不一样：KWin 的 `resourceClass` 是 `konsole`；GNOME 的
-/// `get_gtk_application_id()` 可能是 `org.gnome.Nautilus`；Hyprland 的 `class`
-/// 是 `kitty`；X11 的 `WM_CLASS` 是 `xterm\0XTerm\0`。统一成：
-/// 取 basename → 去 `.desktop` 后缀 → 取反向域名的最后一段 → 转小写。
-///
-/// `org.gnome.Nautilus` → `nautilus`，`/usr/bin/Konsole` → `konsole`，
-/// `code-insiders` → `code-insiders`（没有点，原样保留）。
-pub fn normalize(raw: &str) -> String {
-    let base = raw.rsplit('/').next().unwrap_or(raw).trim();
-    let base = base.strip_suffix(".desktop").unwrap_or(base);
-    // 反向域名只取最后一段：org.gnome.Nautilus -> Nautilus
-    let tail = match base.rsplit_once('.') {
-        Some((head, tail)) if !head.is_empty() && !tail.is_empty() => tail,
-        _ => base,
-    };
-    tail.to_ascii_lowercase()
-}
+/// 应用名规整已下沉到 `xime_core::app_mode::normalize`：`app_mode` / `config`
+/// 都要用它，而它们不能反向依赖带 D-Bus / X11 的外壳模块。这里保留 re-export，
+/// 主包内既有调用点与单测零改动。
+pub use crate::app_mode::normalize;
 
 #[derive(Default)]
 struct Cache {
