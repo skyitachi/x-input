@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::ngram;
 use crate::dict;
-use crate::fuzzy::{self, FUZZY_PENALTY, REPAIR_PENALTY};
+use crate::fuzzy::{self, TypoKind, TypoTag};
 use crate::zh::{self, Variant};
 
 pub const MAX_INPUT: usize = 32;
@@ -73,6 +73,8 @@ struct Edge {
     val_id: u32,
     /// log10 P1(该词)。同一候选词在所有路径上相同，放边上算一次
     uni: f32,
+    /// 来自近似匹配时的来源元数据；字面匹配为 None
+    typo: Option<TypoTag>,
 }
 
 /// 进程级共享的解码器工作区与语言模型直映缓存。
@@ -85,7 +87,7 @@ struct Edge {
 struct Decoder {
     /// 每个输入位置上的 N 条最优路径。跨次重算复用，避免每次按键都重新分配。
     /// 后两维是末词与倒数第二词的 val_id（句首为 u32::MAX 哨兵），供三元查询。
-    paths: Vec<Vec<(f32, String, u32, u32)>>,
+    paths: Vec<Vec<(f32, String, u32, u32, Option<TypoTag>)>>,
     /// 当前位置的出边缓冲，复用
     edges: Vec<Edge>,
     /// 词库查表结果缓冲，复用
@@ -125,6 +127,7 @@ impl Decoder {
         variant: Variant,
         cands: &mut Vec<String>,
         cost: &mut Vec<f32>,
+        origins: &mut Option<Box<Vec<Option<TypoTag>>>>,
     ) {
         let len = input.len();
         // 输入恰好是一个完整音节（`ni`、`shi`、`liang`）时必然是单字，放宽候选上限。
@@ -139,6 +142,7 @@ impl Decoder {
         };
         let hits_cap = if single { HITS_SINGLE } else { HITS };
         let best_cap = if single { BEST_SINGLE } else { BEST };
+        let suppressed = crate::learning::is_typo_suppressed(input);
 
         // 复用路径表：容量在多次重算之间保留，避免每键都重新分配 len+1 个 Vec
         if self.paths.len() < len + 1 {
@@ -147,14 +151,14 @@ impl Decoder {
         for p in self.paths.iter_mut().take(len + 1) {
             p.clear();
         }
-        self.paths[0].push((0.0, String::new(), u32::MAX, u32::MAX));
+        self.paths[0].push((0.0, String::new(), u32::MAX, u32::MAX, None));
 
         // 前向 N-best：所有边都从已到达的位置向右延伸，按 i 递增扫描即拓扑序
         for i in 0..len {
             if self.paths[i].is_empty() {
                 continue;
             }
-            self.collect_edges(input, i, hits_cap, variant);
+            self.collect_edges(input, i, hits_cap, variant, single, suppressed);
             if self.edges.is_empty() {
                 continue;
             }
@@ -164,18 +168,33 @@ impl Decoder {
             let cur = &left[i];
             let cache = &mut self.cost_cache;
             let mask = cache.len() - 1;
-            for (pcost, ptext, plast, psecond) in cur.iter() {
+            for (pcost, ptext, plast, psecond, ptypo) in cur.iter() {
                 // 同一上下文对所有出边只预热一次
                 let ctx = ngram::Ctx::prepare(*psecond, *plast);
                 for e in self.edges.iter() {
                     let slot = &mut right[e.to - (i + 1)];
                     let c = ctx_cost(cache, mask, &ctx, *psecond, *plast, e.val_id, e.uni);
-                    push_path(slot, best_cap, ptext, e.val, pcost + e.cost + CTX_WEIGHT * c, e.val_id, *plast);
+                    push_path(
+                        slot,
+                        best_cap,
+                        ptext,
+                        e.val,
+                        pcost + e.cost + CTX_WEIGHT * c,
+                        e.val_id,
+                        *plast,
+                        (*ptypo).or(e.typo),
+                    );
                 }
             }
         }
 
-        for (c, t, _, _) in self.paths[len].iter() {
+        let has_typo = self.paths[len].iter().any(|entry| entry.4.is_some());
+        let mut origin_vec: Vec<Option<TypoTag>> = if has_typo {
+            Vec::with_capacity(self.paths[len].len())
+        } else {
+            Vec::new()
+        };
+        for (c, t, _, _, typo) in self.paths[len].iter() {
             if cands.len() >= CAND_MAX {
                 break;
             }
@@ -194,11 +213,27 @@ impl Decoder {
             }
             cands.push(text);
             cost.push(*c);
+            if has_typo {
+                origin_vec.push(*typo);
+            }
         }
+        *origins = if has_typo && !origin_vec.is_empty() {
+            Some(Box::new(origin_vec))
+        } else {
+            None
+        };
     }
 
     /// 枚举从位置 i 出发的所有边，写入复用的 edges 缓冲
-    fn collect_edges(&mut self, input: &str, i: usize, hits_cap: usize, variant: Variant) {
+    fn collect_edges(
+        &mut self,
+        input: &str,
+        i: usize,
+        hits_cap: usize,
+        variant: Variant,
+        single: bool,
+        suppressed: bool,
+    ) {
         self.edges.clear();
         let len = input.len();
         let rem = len - i;
@@ -216,6 +251,7 @@ impl Decoder {
                     val: h.val,
                     val_id: h.val_id,
                     uni: ngram::uni_log10(h.val_id),
+                    typo: None,
                 });
             }
         }
@@ -231,6 +267,7 @@ impl Decoder {
                     val: h.val,
                     val_id: h.val_id,
                     uni: ngram::uni_log10(h.val_id),
+                    typo: None,
                 });
             }
         }
@@ -247,6 +284,7 @@ impl Decoder {
                     val: h.val,
                     val_id: h.val_id,
                     uni: ngram::uni_log10(h.val_id),
+                    typo: None,
                 });
             }
         }
@@ -257,7 +295,7 @@ impl Decoder {
         // 或者坏尾确实不是任何音节的前缀（用户不是「还在打字」，是真打错了）。
         // 所以正常输入——停在完整音节 `ni` 或半截音节 `zhon`——一行都不多跑。
         // 命中的词带 FUZZY_PENALTY，精确匹配永远排在前面。
-        if rem >= 2 {
+        if rem >= 2 && !suppressed {
             let sub = &input[i..];
             let mut syl = std::mem::replace(&mut self.syl, [0usize; MAX_INPUT + 1]);
             let sp = fuzzy::split(sub, &mut syl);
@@ -265,36 +303,74 @@ impl Decoder {
             let mut fbuf = std::mem::take(&mut self.fbuf);
             let mut fbuf2 = std::mem::take(&mut self.fbuf2);
             let edges = &mut self.edges;
-            // 模糊音是「口音」，修复是「猜」，两者惩罚不同（见 fuzzy.rs 的常量）。
-            let pen = if sp.bad.is_none() { FUZZY_PENALTY } else { REPAIR_PENALTY };
-            // 修复后的串长度可能与输入不同（漏打/多打一个字母），但都消费掉
-            // 整个剩余输入，所以 to 恒为 len，不能按 v.len() 算。
-            let mut push = |v: &str| {
-                dict::exact_into(v, HITS, variant, &mut hits);
-                for h in &hits {
-                    edges.push(Edge {
-                        to: len,
-                        cost: word_cost(h.freq) + pen,
-                        val: h.val,
-                        val_id: h.val_id,
-                        uni: ngram::uni_log10(h.val_id),
-                    });
+            crate::learning::with_typo_reader(|reader| {
+                // 修复后的串长度可能与输入不同（漏打/多打一个字母），但都消费掉
+                // 整个剩余输入，所以 to 恒为 len，不能按 v.len() 算。
+                let mut push = |v: &str,
+                                local_start: usize,
+                                local_end: usize,
+                                intended_idx: u16,
+                                kind: TypoKind| {
+                    let Some(intended) = fuzzy::syllable_str(intended_idx) else {
+                        return;
+                    };
+                    let Some(typed) = sub.get(local_start..local_end) else {
+                        return;
+                    };
+                    let allow_discount = !single && (kind.is_fuzzy() || typed.len() >= 3);
+                    let Some(pen) = reader.penalty(kind, typed, intended, allow_discount) else {
+                        return;
+                    };
+                    dict::exact_into(v, HITS, variant, &mut hits);
+                    for h in &hits {
+                        edges.push(Edge {
+                            to: len,
+                            cost: word_cost(h.freq) + pen,
+                            val: h.val,
+                            val_id: h.val_id,
+                            uni: ngram::uni_log10(h.val_id),
+                            typo: Some(TypoTag {
+                                typed_start: (i + local_start) as u8,
+                                typed_end: (i + local_end) as u8,
+                                intended_idx,
+                                kind,
+                            }),
+                        });
+                    }
+                };
+                match sp.bad {
+                    // 整串都是合法音节：每个音节试一次等长的声母/韵母替换
+                    None => fuzzy::for_each_variant_with_meta(
+                        sub,
+                        &syl,
+                        sp.n,
+                        &mut fbuf,
+                        &mut fbuf2,
+                        &mut push,
+                    ),
+                    // 坏尾不像任何音节：整段当拼写错去修
+                    Some(bad) if !fuzzy::is_syllable_prefix(&sub[bad..]) => {
+                        fuzzy::for_each_repair_with_meta(
+                            sub,
+                            bad,
+                            &mut fbuf,
+                            &mut fbuf2,
+                            &mut push,
+                        )
+                    }
+                    // 坏尾是音节前缀（像是还在打），但并回上一音节后就不像了：
+                    // 说明是上一音节打错，而不是正在输入（nihap -> ni|ha|p -> nihao）
+                    Some(_) if sp.n > 0 => fuzzy::for_each_tail_repair_with_meta(
+                        sub,
+                        &syl,
+                        sp.n,
+                        &mut fbuf,
+                        &mut fbuf2,
+                        &mut push,
+                    ),
+                    _ => {}
                 }
-            };
-            match sp.bad {
-                // 整串都是合法音节：每个音节试一次等长的声母/韵母替换
-                None => fuzzy::for_each_variant(sub, &syl, sp.n, &mut fbuf, &mut fbuf2, &mut push),
-                // 坏尾不像任何音节：整段当拼写错去修
-                Some(bad) if !fuzzy::is_syllable_prefix(&sub[bad..]) => {
-                    fuzzy::for_each_repair(sub, bad, &mut fbuf, &mut fbuf2, &mut push)
-                }
-                // 坏尾是音节前缀（像是还在打），但并回上一音节后就不像了：
-                // 说明是上一音节打错，而不是正在输入（nihap -> ni|ha|p -> nihao）
-                Some(_) if sp.n > 0 => {
-                    fuzzy::for_each_tail_repair(sub, &syl, sp.n, &mut fbuf, &mut fbuf2, &mut push)
-                }
-                _ => {}
-            }
+            });
             self.syl = syl;
             self.hits = hits;
             self.fbuf = fbuf;
@@ -317,6 +393,8 @@ pub struct Engine {
     pub cost: Vec<f32>,
     /// 输出形态：简体（默认）/ 繁体
     pub variant: Variant,
+    /// 与 cands 对齐的来源元数据；没有近似候选时为 None（零分配）。
+    origins: Option<Box<Vec<Option<TypoTag>>>>,
 }
 
 impl Engine {
@@ -327,7 +405,48 @@ impl Engine {
             cands: Vec::new(),
             cost: Vec::new(),
             variant: Variant::Hans,
+            origins: None,
         }
+    }
+
+    /// 第 idx 个候选的近似匹配来源；字面候选返回 None。
+    pub fn origin(&self, idx: usize) -> Option<TypoTag> {
+        self.origins
+            .as_deref()
+            .and_then(|v| v.get(idx).copied().flatten())
+    }
+
+    /// 当前候选里是否至少有一条来自错拼/模糊音。
+    pub fn has_typo_candidate(&self) -> bool {
+        self.origins
+            .as_deref()
+            .is_some_and(|v| v.iter().any(|o| o.is_some()))
+    }
+
+    /// 把第 idx 个候选对应的规范拼音（修复后的拼音串）还给调用方；
+    /// 字面候选或元数据缺失时返回原输入。
+    pub fn repaired_key(&self, idx: usize) -> std::borrow::Cow<'_, str> {
+        let Some(tag) = self.origin(idx) else {
+            return std::borrow::Cow::Borrowed(&self.input);
+        };
+        let Some(intended) = fuzzy::syllable_str(tag.intended_idx) else {
+            return std::borrow::Cow::Borrowed(&self.input);
+        };
+        let start = tag.typed_start as usize;
+        let end = tag.typed_end as usize;
+        if start > end || end > self.input.len() {
+            return std::borrow::Cow::Borrowed(&self.input);
+        }
+        let mut out = String::with_capacity(self.input.len() + intended.len());
+        out.push_str(&self.input[..start]);
+        out.push_str(intended);
+        out.push_str(&self.input[end..]);
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// 整个输入是否恰好是一个合法音节（用于单音节错拼护栏）。
+    pub fn is_single_syllable(&self) -> bool {
+        fuzzy::is_single_syllable_input(&self.input)
     }
 
     /// 切换输出形态，并立即按新形态重算当前候选
@@ -346,6 +465,7 @@ impl Engine {
         self.preedit.clear();
         self.cands.clear();
         self.cost.clear();
+        self.origins = None;
     }
 
     pub fn active(&self) -> bool {
@@ -386,6 +506,7 @@ impl Engine {
         self.cands.clear();
         self.cost.clear();
         self.preedit.clear();
+        self.origins = None;
         if self.input.is_empty() {
             return;
         }
@@ -402,14 +523,25 @@ impl Engine {
 
         {
             let mut dec = Decoder::global().lock().unwrap_or_else(|e| e.into_inner());
-            dec.decode(&self.input, self.variant, &mut self.cands, &mut self.cost);
+            dec.decode(
+                &self.input,
+                self.variant,
+                &mut self.cands,
+                &mut self.cost,
+                &mut self.origins,
+            );
         }
 
         // 历史提频：把常上屏的词往前挪一点。必须放在 emoji 插入之前——
         // emoji 用的是 1e6 的哨兵代价，不参与这套按 log10 算的排序。
         // 加成上限 MAX_BOOST=0.35，而词频差一个数量级是 1.0，所以它只能
         // 在「本来就不相上下」的候选之间翻个面，压不过词库的人工提频。
-        crate::history::rerank(&mut self.cands, &mut self.cost);
+        crate::learning::rerank_with_origins(
+            &self.input,
+            &mut self.cands,
+            &mut self.cost,
+            &mut self.origins,
+        );
 
         // 拼音命中的 emoji 插在第一页末尾。插队位置固定在 EMOJI_SLOT，
         // 而不是直接 append：词候选动辄二三十条，append 等于把它们埋到第
@@ -424,6 +556,9 @@ impl Engine {
                 self.cands.insert(slot, s);
                 // 代价给个远大于词的值：翻页/排序时永远排在词后面
                 self.cost.insert(slot, 1e6);
+                if let Some(origins) = self.origins.as_deref_mut() {
+                    origins.insert(slot, None);
+                }
                 slot += 1;
             }
         }
@@ -464,13 +599,14 @@ fn word_cost(freq: u32) -> f32 {
 /// 先按代价剪枝再拼接文本：绝大多数 (路径, 边) 组合进不了前 6 名，
 /// 省掉这些拼接是热路径上最大的一笔开销。
 fn push_path(
-    list: &mut Vec<(f32, String, u32, u32)>,
+    list: &mut Vec<(f32, String, u32, u32, Option<TypoTag>)>,
     cap: usize,
     a: &str,
     b: &str,
     cost: f32,
     val_id: u32,
     second: u32,
+    typo: Option<TypoTag>,
 ) {
     if list.len() >= cap && cost >= list[list.len() - 1].0 {
         return;
@@ -480,14 +616,20 @@ fn push_path(
     text.push_str(b);
     // 按 (text, 末词, 倒数第二词) 去重：同一 text 不同切分（整词 vs 逐字）
     // 后续上下文不同，必须都保留，否则三元的上下文区分会被 text 去重吃掉。
-    if list.iter().any(|(_, t, v, v2)| t == &text && *v == val_id && *v2 == second) {
+    if list
+        .iter()
+        .any(|(_, t, v, v2, _)| t == &text && *v == val_id && *v2 == second)
+    {
         return;
     }
     if list.len() >= cap {
         list.pop();
     }
-    let idx = list.iter().position(|(c, _, _, _)| cost < *c).unwrap_or(list.len());
-    list.insert(idx, (cost, text, val_id, second));
+    let idx = list
+        .iter()
+        .position(|(c, _, _, _, _)| cost < *c)
+        .unwrap_or(list.len());
+    list.insert(idx, (cost, text, val_id, second, typo));
 }
 
 /// 解析 "u4f60" 形式的码位直输
@@ -877,5 +1019,29 @@ mod tests {
         }
         assert_eq!(a.cands[0], "你好");
         assert_eq!(b.cands[0], "頭髮");
+    }
+
+    #[test]
+    fn typo_candidate_exposes_origin_and_repaired_key() {
+        crate::dict::init();
+        let mut e = Engine::new();
+        for ch in "nihap".chars() {
+            e.push_char(ch);
+        }
+        assert!(e.has_typo_candidate());
+        let idx = (0..e.cands.len())
+            .find(|&i| e.origin(i).is_some())
+            .expect("nihap 应产出纠错候选");
+        let tag = e.origin(idx).unwrap();
+        assert_eq!(tag.kind, fuzzy::TypoKind::Neighbor);
+        assert_eq!(fuzzy::syllable_str(tag.intended_idx), Some("hao"));
+        assert_eq!(e.repaired_key(idx), "nihao");
+        assert!(!e.is_single_syllable());
+
+        let mut single = Engine::new();
+        for ch in "si".chars() {
+            single.push_char(ch);
+        }
+        assert!(single.is_single_syllable());
     }
 }

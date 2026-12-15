@@ -28,8 +28,8 @@ use zbus::Connection;
 use crate::en;
 use crate::engine::Engine;
 use crate::session::{
-    CtxInner, FCITX_LAYOUT_HORIZONTAL, Global, IM_EN, IM_ZH, Outcome, PAGE_SIZE, Snapshot, pick,
-    snapshot,
+    CtxInner, FCITX_LAYOUT_HORIZONTAL, Global, IM_EN, IM_ZH, Outcome, PAGE_SIZE, Snapshot, pick_engine,
+    pick_for, snapshot,
 };
 use crate::session::PopupSink;
 use crate::zh::Variant;
@@ -438,7 +438,9 @@ impl InputContext {
             };
             // 客户端给的是「当前页内序号」，不是全局序号
             let zh_idx = st.page * PAGE_SIZE + index.max(0) as usize;
-            let t = pick(zh_idx, &st.engine.cands).or_else(|| pick(index.max(0) as usize, &st.en.cands));
+            let en_key = st.en.raw();
+            let t = pick_engine(&st.engine, zh_idx)
+                .or_else(|| pick_for(&en_key, index.max(0) as usize, &st.en.cands));
             if t.is_some() {
                 st.reset_all();
             }

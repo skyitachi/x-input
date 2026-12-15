@@ -13,7 +13,7 @@ pub mod en;
 pub mod engine;
 pub mod font;
 pub mod fuzzy;
-pub mod history;
+pub mod learning;
 pub mod im_state;
 pub mod keymap;
 pub mod ngram;
