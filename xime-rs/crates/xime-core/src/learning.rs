@@ -22,9 +22,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::fuzzy::{self, TypoKind, TypoTag};
 
 /// 日志格式版本头（第一行）
 const JOURNAL_HEADER: &str = "# xime-learning v1";
@@ -58,6 +60,88 @@ const PERSONAL_MAX_BOOST: f32 = 0.12;
 /// 通过日志添加的用户词默认权重（高于内置词，与 dict.txt 一致）
 pub const DEFAULT_USER_WEIGHT: u32 = 1_000_000;
 
+// ---- 错拼学习（Typo Learning）常量 ----
+/// 错拼习惯比临时选词稳定：30 天半衰期。
+const TYPO_HALF_LIFE_SECS: f64 = 30.0 * 24.0 * 60.0 * 60.0;
+/// 1 次拒绝抵消 2 次接受（宁可少纠、绝不错纠）。
+const TYPO_REJECT_WEIGHT: f32 = 2.0;
+const TYPO_FUZZY_FLOOR: f32 = 1.0;
+const TYPO_REPAIR_FLOOR: f32 = 2.6;
+const TYPO_FUZZY_MAX_DISCOUNT: f32 = 1.0;
+const TYPO_REPAIR_MAX_DISCOUNT: f32 = 1.4;
+const TYPO_FUZZY_MAX_SURCHARGE: f32 = 1.5;
+const TYPO_REPAIR_MAX_SURCHARGE: f32 = 2.0;
+/// 原样上屏抑制：只提交过 1 次时有效 90 天。
+const SUPPRESS_SINGLE_TTL_SECS: u64 = 90 * 24 * 60 * 60;
+const TYPO_MAX_COUNT: u16 = 1000;
+const MAX_TYPO_ENTRIES: usize = 1024;
+const MAX_SUPPRESS_ENTRIES: usize = 1024;
+const MAX_TYPO_INPUT: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypoMode {
+    On = 0,
+    Shadow = 1,
+    Off = 2,
+}
+
+const TYPO_MODE_UNSET: u8 = 255;
+static TYPO_MODE: AtomicU8 = AtomicU8::new(TYPO_MODE_UNSET);
+static HAS_TYPO_STATE: AtomicBool = AtomicBool::new(false);
+
+fn parse_typo_mode(s: Option<&str>) -> TypoMode {
+    match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off") | Some("0") | Some("false") | Some("no") => TypoMode::Off,
+        Some("shadow") => TypoMode::Shadow,
+        _ => TypoMode::On,
+    }
+}
+
+fn typo_mode() -> TypoMode {
+    let v = TYPO_MODE.load(Ordering::Relaxed);
+    let raw = if v == TYPO_MODE_UNSET {
+        let env = std::env::var("XIME_TYPO_LEARNING").ok();
+        let mode = parse_typo_mode(env.as_deref());
+        TYPO_MODE.store(mode as u8, Ordering::Relaxed);
+        mode
+    } else {
+        match v {
+            0 => TypoMode::On,
+            1 => TypoMode::Shadow,
+            _ => TypoMode::Off,
+        }
+    };
+    raw
+}
+
+/// 仅供评估器/测试使用：覆盖错拼学习模式；`None` 恢复按环境变量重新读取。
+#[doc(hidden)]
+pub fn eval_set_typo_mode(mode: Option<&str>) {
+    match mode {
+        None => TYPO_MODE.store(TYPO_MODE_UNSET, Ordering::Relaxed),
+        Some(v) => TYPO_MODE.store(parse_typo_mode(Some(v)) as u8, Ordering::Relaxed),
+    }
+}
+
+fn refresh_typo_flag(st: &State) {
+    HAS_TYPO_STATE.store(!st.typo.is_empty(), Ordering::Relaxed);
+}
+
+/// 用户对错拼反馈的显式事件（只在上屏路径产生）。
+#[derive(Clone, Copy, Debug)]
+pub enum TypoFeedback<'a> {
+    Accept {
+        kind: TypoKind,
+        typed: &'a str,
+        intended: &'a str,
+    },
+    Reject {
+        kind: TypoKind,
+        typed: &'a str,
+        intended: &'a str,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct PickStat {
     count: u32,
@@ -78,6 +162,243 @@ struct PickCtx {
     ts: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TypoStat {
+    accepted: u16,
+    rejected: u16,
+    last: u64,
+    kind: TypoKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SuppressStat {
+    commits: u16,
+    last: u64,
+}
+
+#[derive(Default)]
+struct TypoState {
+    /// typed -> intended -> 接受/拒绝统计
+    pairs: HashMap<String, HashMap<String, TypoStat>>,
+    /// 整串输入 -> 原样上屏抑制统计
+    suppressed: HashMap<String, SuppressStat>,
+    pair_count: usize,
+}
+
+impl TypoState {
+    fn is_empty(&self) -> bool {
+        self.pairs.is_empty() && self.suppressed.is_empty()
+    }
+
+    fn sat_count(v: u32) -> u16 {
+        v.min(u32::from(u16::MAX)).min(u32::from(TYPO_MAX_COUNT)) as u16
+    }
+
+    fn evict_pair(&mut self, keep: Option<(&str, &str)>) -> bool {
+        let mut victim: Option<(u32, u64, String, String)> = None;
+        for (typed, inner) in &self.pairs {
+            for (intended, stat) in inner {
+                if keep == Some((typed.as_str(), intended.as_str())) {
+                    continue;
+                }
+                let key = (
+                    u32::from(stat.accepted) + u32::from(stat.rejected),
+                    stat.last,
+                );
+                let better = match &victim {
+                    None => true,
+                    Some((vcount, vlast, vt, vi)) => {
+                        key < (*vcount, *vlast)
+                            || (key == (*vcount, *vlast)
+                                && (typed.as_str(), intended.as_str()) < (vt.as_str(), vi.as_str()))
+                    }
+                };
+                if better {
+                    victim = Some((key.0, key.1, typed.clone(), intended.clone()));
+                }
+            }
+        }
+        let Some((_, _, typed, intended)) = victim else {
+            return false;
+        };
+        if let Some(inner) = self.pairs.get_mut(&typed) {
+            inner.remove(&intended);
+            if inner.is_empty() {
+                self.pairs.remove(&typed);
+            }
+        }
+        self.pair_count = self.pair_count.saturating_sub(1);
+        true
+    }
+
+    fn ensure_pair_capacity(&mut self, keep: (&str, &str)) {
+        while self.pair_count >= MAX_TYPO_ENTRIES {
+            if !self.evict_pair(Some(keep)) {
+                break;
+            }
+        }
+    }
+
+    fn apply_accept(&mut self, ts: u64, kind: TypoKind, typed: &str, intended: &str) -> bool {
+        if !fuzzy::is_valid_typo_pair(kind, typed, intended) {
+            return false;
+        }
+        if let Some(stat) = self.pairs.get_mut(typed).and_then(|m| m.get_mut(intended)) {
+            stat.accepted = stat.accepted.saturating_add(1).min(TYPO_MAX_COUNT);
+            stat.last = stat.last.max(ts);
+            stat.kind = kind;
+            return true;
+        }
+        self.ensure_pair_capacity((typed, intended));
+        self.pairs.entry(typed.to_string()).or_default().insert(
+            intended.to_string(),
+            TypoStat {
+                accepted: 1,
+                rejected: 0,
+                last: ts,
+                kind,
+            },
+        );
+        self.pair_count = self.pair_count.saturating_add(1);
+        true
+    }
+
+    fn apply_reject(&mut self, ts: u64, kind: TypoKind, typed: &str, intended: &str) -> bool {
+        if !fuzzy::is_valid_typo_pair(kind, typed, intended) {
+            return false;
+        }
+        if let Some(stat) = self.pairs.get_mut(typed).and_then(|m| m.get_mut(intended)) {
+            stat.rejected = stat.rejected.saturating_add(1).min(TYPO_MAX_COUNT);
+            stat.last = stat.last.max(ts);
+            stat.kind = kind;
+            return true;
+        }
+        self.ensure_pair_capacity((typed, intended));
+        self.pairs.entry(typed.to_string()).or_default().insert(
+            intended.to_string(),
+            TypoStat {
+                accepted: 0,
+                rejected: 1,
+                last: ts,
+                kind,
+            },
+        );
+        self.pair_count = self.pair_count.saturating_add(1);
+        true
+    }
+
+    fn apply_pair_snapshot(
+        &mut self,
+        last: u64,
+        accepted: u16,
+        rejected: u16,
+        kind: TypoKind,
+        typed: &str,
+        intended: &str,
+    ) -> bool {
+        if accepted == 0 && rejected == 0 {
+            return false;
+        }
+        if !fuzzy::is_valid_typo_pair(kind, typed, intended) {
+            return false;
+        }
+        if !self
+            .pairs
+            .get(typed)
+            .is_some_and(|inner| inner.contains_key(intended))
+        {
+            self.ensure_pair_capacity((typed, intended));
+            self.pair_count = self.pair_count.saturating_add(1);
+        }
+        self.pairs.entry(typed.to_string()).or_default().insert(
+            intended.to_string(),
+            TypoStat {
+                accepted: accepted.min(TYPO_MAX_COUNT),
+                rejected: rejected.min(TYPO_MAX_COUNT),
+                last,
+                kind,
+            },
+        );
+        true
+    }
+
+    fn apply_suppress(&mut self, ts: u64, input: &str) -> bool {
+        if !valid_suppress_input(input) {
+            return false;
+        }
+        if !self.suppressed.contains_key(input) {
+            self.ensure_suppress_capacity(input);
+            self.suppressed.insert(
+                input.to_string(),
+                SuppressStat {
+                    commits: 1,
+                    last: ts,
+                },
+            );
+        } else if let Some(stat) = self.suppressed.get_mut(input) {
+            stat.commits = stat.commits.saturating_add(1).min(TYPO_MAX_COUNT);
+            stat.last = stat.last.max(ts);
+        }
+        true
+    }
+
+    fn apply_suppress_snapshot(&mut self, last: u64, commits: u16, input: &str) -> bool {
+        if commits == 0 || !valid_suppress_input(input) {
+            return false;
+        }
+        self.suppressed.insert(
+            input.to_string(),
+            SuppressStat {
+                commits: commits.min(TYPO_MAX_COUNT),
+                last,
+            },
+        );
+        true
+    }
+
+    fn apply_unsuppress(&mut self, input: &str) -> bool {
+        self.suppressed.remove(input).is_some()
+    }
+
+    fn ensure_suppress_capacity(&mut self, keep: &str) {
+        while self.suppressed.len() >= MAX_SUPPRESS_ENTRIES {
+            let mut victim: Option<(u16, u64, String)> = None;
+            for (input, stat) in &self.suppressed {
+                if input == keep {
+                    continue;
+                }
+                let key = (stat.commits, stat.last);
+                let better = match &victim {
+                    None => true,
+                    Some((vc, vl, vi)) => {
+                        key < (*vc, *vl) || (key == (*vc, *vl) && input.as_str() < vi.as_str())
+                    }
+                };
+                if better {
+                    victim = Some((key.0, key.1, input.clone()));
+                }
+            }
+            let Some((_, _, input)) = victim else {
+                break;
+            };
+            self.suppressed.remove(&input);
+        }
+    }
+
+    fn is_suppressed(&self, input: &str, now: u64) -> bool {
+        let Some(stat) = self.suppressed.get(input) else {
+            return false;
+        };
+        stat.commits >= 2 || now.saturating_sub(stat.last) <= SUPPRESS_SINGLE_TTL_SECS
+    }
+}
+
+fn valid_suppress_input(input: &str) -> bool {
+    input.len() >= 2
+        && input.len() <= MAX_TYPO_INPUT
+        && input.bytes().all(|b| b.is_ascii_lowercase())
+}
+
 struct State {
     /// 文本 → 选中次数/最近时间（用于候选提频，与原 history 兼容）
     picks: HashMap<String, PickStat>,
@@ -89,6 +410,8 @@ struct State {
     trigrams: HashMap<String, HashMap<String, HashMap<String, u32>>>,
     /// 连续选词对（保留在日志供后续成词/联想使用）
     pairs: HashMap<(String, String, String, String), u32>,
+    /// 错拼学习状态（与选词统计严格隔离）
+    typo: TypoState,
     /// 最近一次选词（用于热路径个人上下文）
     last: Option<PickCtx>,
     /// 上上次选词（同一连续链内）
@@ -105,6 +428,7 @@ impl Default for State {
             bigrams: HashMap::new(),
             trigrams: HashMap::new(),
             pairs: HashMap::new(),
+            typo: TypoState::default(),
             last: None,
             earlier: None,
             events: 0,
@@ -124,7 +448,10 @@ fn enabled() -> bool {
         let v = std::env::var("XIME_LEARNING")
             .or_else(|_| std::env::var("XIME_HISTORY"))
             .ok();
-        !matches!(v.as_deref(), Some("0") | Some("off") | Some("false") | Some("no"))
+        !matches!(
+            v.as_deref(),
+            Some("0") | Some("off") | Some("false") | Some("no")
+        )
     })
 }
 
@@ -166,7 +493,13 @@ fn now() -> u64 {
 
 fn clean_field(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if c == '\t' || c == '\n' || c == '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -206,7 +539,9 @@ fn parse_u32(s: &str) -> Option<u32> {
 
 impl State {
     fn apply_pick(&mut self, ts: u64, key: &str, text: &str) {
-        let Some((key, text)) = normalize_pick(key, text) else { return };
+        let Some((key, text)) = normalize_pick(key, text) else {
+            return;
+        };
         if !self.picks.contains_key(&text) && self.picks.len() >= MAX_ENTRIES {
             if let Some(k) = self
                 .picks
@@ -325,7 +660,10 @@ impl State {
             }
             "U" if parts.len() >= 4 => {
                 if let Some(ts) = parse_u64(parts[1]) {
-                    let weight = parts.get(4).and_then(|s| parse_u32(s)).unwrap_or(DEFAULT_USER_WEIGHT);
+                    let weight = parts
+                        .get(4)
+                        .and_then(|s| parse_u32(s))
+                        .unwrap_or(DEFAULT_USER_WEIGHT);
                     self.apply_user_upsert(ts, parts[2], parts[3], weight);
                 }
             }
@@ -352,7 +690,11 @@ impl State {
             }
             "T" if parts.len() >= 5 => {
                 if let Some(count) = parse_u32(parts[1]) {
-                    if count > 0 && !parts[2].is_empty() && !parts[3].is_empty() && !parts[4].is_empty() {
+                    if count > 0
+                        && !parts[2].is_empty()
+                        && !parts[3].is_empty()
+                        && !parts[4].is_empty()
+                    {
                         let e = self
                             .trigrams
                             .entry(parts[2].to_string())
@@ -377,6 +719,68 @@ impl State {
                         let e = self.pairs.entry(k).or_insert(0);
                         *e = e.saturating_add(count);
                     }
+                }
+            }
+            "Y" | "N" if parts.len() >= 5 => {
+                let accepted = parts[0] == "Y";
+                let kind = if parts[2].len() == 1 {
+                    parts[2].chars().next().and_then(TypoKind::from_code)
+                } else {
+                    None
+                };
+                if let (Some(ts), Some(kind)) = (parse_u64(parts[1]), kind) {
+                    let ok = if accepted {
+                        self.typo.apply_accept(ts, kind, parts[3], parts[4])
+                    } else {
+                        self.typo.apply_reject(ts, kind, parts[3], parts[4])
+                    };
+                    if ok {
+                        self.events = self.events.saturating_add(1);
+                    }
+                }
+            }
+            "S" if parts.len() >= 3 => {
+                if let Some(ts) = parse_u64(parts[1]) {
+                    if self.typo.apply_suppress(ts, parts[2]) {
+                        self.events = self.events.saturating_add(1);
+                    }
+                }
+            }
+            "X" if parts.len() >= 3 => {
+                if parse_u64(parts[1]).is_some() && valid_suppress_input(parts[2]) {
+                    self.typo.apply_unsuppress(parts[2]);
+                    self.events = self.events.saturating_add(1);
+                }
+            }
+            "W" if parts.len() >= 7 => {
+                let kind = if parts[4].len() == 1 {
+                    parts[4].chars().next().and_then(TypoKind::from_code)
+                } else {
+                    None
+                };
+                if let (Some(last), Some(accepted), Some(rejected), Some(kind)) = (
+                    parse_u64(parts[1]),
+                    parse_u32(parts[2]),
+                    parse_u32(parts[3]),
+                    kind,
+                ) {
+                    self.typo.apply_pair_snapshot(
+                        last,
+                        TypoState::sat_count(accepted),
+                        TypoState::sat_count(rejected),
+                        kind,
+                        parts[5],
+                        parts[6],
+                    );
+                }
+            }
+            "Z" if parts.len() >= 4 => {
+                if let (Some(last), Some(commits)) = (parse_u64(parts[1]), parse_u32(parts[2])) {
+                    self.typo.apply_suppress_snapshot(
+                        last,
+                        TypoState::sat_count(commits),
+                        parts[3],
+                    );
                 }
             }
             _ => {}
@@ -477,6 +881,36 @@ fn snapshot_lines(st: &State) -> String {
             out.push_str(&format!("U\t{}\t{key}\t{}\t{}\n", e.last, e.val, e.weight));
         }
     }
+
+    let mut typo_pairs: Vec<(&String, &String, &TypoStat)> = Vec::new();
+    for (typed, inner) in &st.typo.pairs {
+        for (intended, stat) in inner {
+            if stat.accepted > 0 || stat.rejected > 0 {
+                typo_pairs.push((typed, intended, stat));
+            }
+        }
+    }
+    typo_pairs.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)));
+    for (typed, intended, stat) in typo_pairs {
+        out.push_str(&format!(
+            "W\t{}\t{}\t{}\t{}\t{typed}\t{intended}\n",
+            stat.last,
+            stat.accepted,
+            stat.rejected,
+            stat.kind.code()
+        ));
+    }
+
+    let mut suppressed: Vec<(&String, &SuppressStat)> = st
+        .typo
+        .suppressed
+        .iter()
+        .filter(|(_, stat)| stat.commits > 0)
+        .collect();
+    suppressed.sort_by(|a, b| a.0.cmp(b.0));
+    for (input, stat) in suppressed {
+        out.push_str(&format!("Z\t{}\t{}\t{input}\n", stat.last, stat.commits));
+    }
     out
 }
 
@@ -551,6 +985,11 @@ pub fn init() -> usize {
             let _ = STORE.set(RwLock::new(st));
         }
     }
+    if let Some(store) = STORE.get() {
+        if let Ok(g) = store.read() {
+            refresh_typo_flag(&g);
+        }
+    }
     n
 }
 
@@ -567,6 +1006,7 @@ pub fn eval_set_now(now: Option<u64>) {
 pub fn eval_reload() -> usize {
     let st = with_lock(load_from_disk_locked);
     let n = st.picks.len();
+    let has_typo = !st.typo.is_empty();
     match STORE.get() {
         Some(store) => {
             let mut g = store.write().unwrap_or_else(|e| e.into_inner());
@@ -576,10 +1016,11 @@ pub fn eval_reload() -> usize {
             let _ = STORE.set(RwLock::new(st));
         }
     }
+    HAS_TYPO_STATE.store(has_typo, Ordering::Relaxed);
     n
 }
 
-fn append_line_and_maybe_compact(line: &str, need_compact: bool) {
+fn append_payload_and_maybe_compact(payload: &str, need_compact: bool) {
     let Some(p) = path() else { return };
     let compacted = with_lock(|| {
         if let Some(d) = p.parent() {
@@ -589,12 +1030,12 @@ fn append_line_and_maybe_compact(line: &str, need_compact: bool) {
         let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&p) else {
             return false;
         };
-        let payload = if need_header {
-            format!("{JOURNAL_HEADER}\n{line}\n")
+        let body = if need_header {
+            format!("{JOURNAL_HEADER}\n{payload}")
         } else {
-            format!("{line}\n")
+            payload.to_string()
         };
-        if f.write_all(payload.as_bytes()).is_err() {
+        if f.write_all(body.as_bytes()).is_err() {
             return false;
         }
         if need_compact {
@@ -617,25 +1058,103 @@ fn append_line_and_maybe_compact(line: &str, need_compact: bool) {
     }
 }
 
+fn validate_feedback(fb: TypoFeedback<'_>) -> Option<(bool, TypoKind, &str, &str)> {
+    match fb {
+        TypoFeedback::Accept {
+            kind,
+            typed,
+            intended,
+        } => fuzzy::is_valid_typo_pair(kind, typed, intended)
+            .then_some((true, kind, typed, intended)),
+        TypoFeedback::Reject {
+            kind,
+            typed,
+            intended,
+        } => fuzzy::is_valid_typo_pair(kind, typed, intended)
+            .then_some((false, kind, typed, intended)),
+    }
+}
+
 /// 记录一次候选选词（key 为当时的拼音串，可空）。
 pub fn record_pick(key: &str, text: &str) {
+    record_pick_with_typo(key, text, None);
+}
+
+/// 记录一次中文选词，并在同一次加锁/追加写里带上错拼反馈事件。
+/// 错拼事件与 `P` 共用一次 `write_all`，多进程并发时不会交错成半行。
+pub fn record_pick_with_typo(key: &str, text: &str, typo: Option<TypoFeedback<'_>>) {
     if !enabled() {
         return;
     }
     let Some(store) = STORE.get() else { return };
-    let Some((key, text)) = normalize_pick(key, text) else { return };
+    let Some((key, text)) = normalize_pick(key, text) else {
+        return;
+    };
     let ts = now();
-    let need_compact = {
+    let feedback = match typo {
+        Some(fb) if typo_mode() != TypoMode::Off => validate_feedback(fb),
+        _ => None,
+    };
+    let (need_compact, applied) = {
         let mut g = match store.write() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
         g.apply_pick(ts, &key, &text);
         g.events = g.events.saturating_add(1);
+        let mut applied = false;
+        if let Some((accepted, kind, typed, intended)) = feedback {
+            applied = if accepted {
+                g.typo.apply_accept(ts, kind, typed, intended)
+            } else {
+                g.typo.apply_reject(ts, kind, typed, intended)
+            };
+            if applied {
+                g.events = g.events.saturating_add(1);
+            }
+        }
+        (g.events >= COMPACT_AT, applied)
+    };
+    if applied {
+        HAS_TYPO_STATE.store(true, Ordering::Relaxed);
+    }
+    let mut payload = format!("P\t{ts}\t{key}\t{text}\n");
+    if applied {
+        if let Some((accepted, kind, typed, intended)) = feedback {
+            payload.push_str(&format!(
+                "{}\t{ts}\t{}\t{typed}\t{intended}\n",
+                if accepted { "Y" } else { "N" },
+                kind.code()
+            ));
+        }
+    }
+    append_payload_and_maybe_compact(&payload, need_compact);
+}
+
+/// 记录一次原样上屏抑制（S 事件）。只在存在纠错候选时由 session 调用。
+pub fn record_typo_suppress(input: &str) {
+    if !enabled() || typo_mode() == TypoMode::Off {
+        return;
+    }
+    if !valid_suppress_input(input) {
+        return;
+    }
+    let Some(store) = STORE.get() else { return };
+    let ts = now();
+    let need_compact = {
+        let mut g = match store.write() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if !g.typo.apply_suppress(ts, input) {
+            return;
+        }
+        g.events = g.events.saturating_add(1);
         g.events >= COMPACT_AT
     };
-    let line = format!("P\t{ts}\t{key}\t{text}");
-    append_line_and_maybe_compact(&line, need_compact);
+    HAS_TYPO_STATE.store(true, Ordering::Relaxed);
+    let payload = format!("S\t{ts}\t{input}\n");
+    append_payload_and_maybe_compact(&payload, need_compact);
 }
 
 /// 写入/更新一个用户词（U 事件）。返回是否实际接受了该操作。
@@ -646,7 +1165,7 @@ pub fn record_user_word(key: &str, text: &str, weight: u32) -> bool {
         return false;
     }
     let ts = now();
-    let line = format!("U\t{ts}\t{key}\t{text}\t{}", weight.max(1));
+    let payload = format!("U\t{ts}\t{key}\t{text}\t{}\n", weight.max(1));
     if let Some(store) = STORE.get() {
         let mut g = match store.write() {
             Ok(g) => g,
@@ -654,7 +1173,7 @@ pub fn record_user_word(key: &str, text: &str, weight: u32) -> bool {
         };
         g.apply_user_upsert(ts, &key, &text, weight.max(1));
     }
-    append_line_and_maybe_compact(&line, false);
+    append_payload_and_maybe_compact(&payload, false);
     true
 }
 
@@ -678,8 +1197,8 @@ pub fn delete_user_word(key: &str, text: &str) -> bool {
             .is_some_and(|list| list.iter().any(|e| e.val == text));
         g.apply_user_delete(&key, &text);
     }
-    let line = format!("D\t{ts}\t{key}\t{text}");
-    append_line_and_maybe_compact(&line, false);
+    let payload = format!("D\t{ts}\t{key}\t{text}\n");
+    append_payload_and_maybe_compact(&payload, false);
     existed
 }
 
@@ -714,6 +1233,117 @@ pub fn user_words_prefix(p: &str, max_extra: usize, mut f: impl FnMut(&'static s
     }
 }
 
+fn typo_decay(last: u64, now: u64) -> f32 {
+    if last == 0 {
+        return 1.0;
+    }
+    let age = now.saturating_sub(last);
+    (0.5_f64.powf(age as f64 / TYPO_HALF_LIFE_SECS)) as f32
+}
+
+/// 解码期错拼查询视图：整次近似枚举只持一次读锁。
+pub struct TypoReader<'a> {
+    state: Option<&'a TypoState>,
+    now: u64,
+}
+
+impl TypoReader<'_> {
+    /// 返回该错拼变体的当前惩罚；`None` 表示该变体已被用户连续拒绝，应跳过。
+    pub fn penalty(
+        &self,
+        kind: TypoKind,
+        typed: &str,
+        intended: &str,
+        allow_discount: bool,
+    ) -> Option<f32> {
+        let base = kind.base_penalty();
+        // 双字母修复恒用静态价，保护 nh/zg 这类简拼。
+        if !kind.is_fuzzy() && typed.len() < 3 {
+            return Some(base);
+        }
+        let Some(state) = self.state else {
+            return Some(base);
+        };
+        let Some(stat) = state.pairs.get(typed).and_then(|m| m.get(intended)) else {
+            return Some(base);
+        };
+        if stat.kind != kind {
+            return Some(base);
+        }
+        let decay = typo_decay(stat.last, self.now);
+        let a_eff = f32::from(stat.accepted) * decay;
+        let r_eff = f32::from(stat.rejected) * decay;
+        if r_eff >= 3.0 && a_eff < 0.5 {
+            return None;
+        }
+        if a_eff > TYPO_REJECT_WEIGHT * r_eff {
+            if !allow_discount {
+                return Some(base);
+            }
+            let net = a_eff - TYPO_REJECT_WEIGHT * r_eff;
+            let ratio = ((1.0 + net).ln() / 3.0).min(1.0);
+            let (max_discount, floor) = if kind.is_fuzzy() {
+                (TYPO_FUZZY_MAX_DISCOUNT, TYPO_FUZZY_FLOOR)
+            } else {
+                (TYPO_REPAIR_MAX_DISCOUNT, TYPO_REPAIR_FLOOR)
+            };
+            return Some((base - max_discount * ratio).max(floor));
+        }
+        if r_eff > 0.0 {
+            let excess = TYPO_REJECT_WEIGHT * r_eff - a_eff;
+            if excess > 0.0 {
+                let ratio = ((1.0 + excess).ln() / 2.0).min(1.0);
+                let max_surcharge = if kind.is_fuzzy() {
+                    TYPO_FUZZY_MAX_SURCHARGE
+                } else {
+                    TYPO_REPAIR_MAX_SURCHARGE
+                };
+                return Some(base + max_surcharge * ratio);
+            }
+        }
+        Some(base)
+    }
+
+    pub fn suppressed(&self, input: &str) -> bool {
+        self.state
+            .is_some_and(|state| state.is_suppressed(input, self.now))
+    }
+}
+
+/// 当前输入串是否被用户原样上屏抑制（仅 On 模式生效，影子模式只记账）。
+pub fn is_typo_suppressed(input: &str) -> bool {
+    if typo_mode() != TypoMode::On || !HAS_TYPO_STATE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(store) = STORE.get() else {
+        return false;
+    };
+    let g = match store.read() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    g.typo.is_suppressed(input, now())
+}
+
+/// 在只持一次读锁的情况下查询错拼惩罚；无状态时走零锁快路径。
+pub fn with_typo_reader<R>(f: impl FnOnce(&TypoReader<'_>) -> R) -> R {
+    let now = now();
+    if typo_mode() != TypoMode::On || !HAS_TYPO_STATE.load(Ordering::Relaxed) {
+        return f(&TypoReader { state: None, now });
+    }
+    let Some(store) = STORE.get() else {
+        return f(&TypoReader { state: None, now });
+    };
+    let g = match store.read() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    f(&TypoReader {
+        state: Some(&g.typo),
+        now,
+    })
+}
+
 fn recency_factor(last: u64, now: u64) -> f32 {
     let age = now.saturating_sub(last);
     (0.5_f64.powf(age as f64 / RECENCY_HALF_LIFE_SECS)) as f32
@@ -745,11 +1375,26 @@ fn personal_boost(count: u32) -> f32 {
 }
 
 fn rerank_with(state: &State, cands: &mut Vec<String>, cost: &mut Vec<f32>, now: u64) {
+    rerank_with_origins_inner(state, cands, cost, None, now);
+}
+
+fn rerank_with_origins_inner(
+    state: &State,
+    cands: &mut Vec<String>,
+    cost: &mut Vec<f32>,
+    mut origins: Option<&mut [Option<TypoTag>]>,
+    now: u64,
+) {
     if cands.len() < 2
         || cands.len() != cost.len()
         || (state.picks.is_empty() && state.bigrams.is_empty() && state.trigrams.is_empty())
     {
         return;
+    }
+    if let Some(slice) = origins.as_deref() {
+        if slice.len() != cands.len() {
+            origins = None;
+        }
     }
     let active = state
         .last
@@ -761,7 +1406,7 @@ fn rerank_with(state: &State, cands: &mut Vec<String>, cost: &mut Vec<f32>, now:
             .as_ref()
             .filter(|e| lp.ts.saturating_sub(e.ts) <= PICK_GAP_SECS)
     });
-    let mut order: Vec<(f32, usize)> = Vec::with_capacity(cands.len());
+    let mut adjusted: Vec<f32> = Vec::with_capacity(cands.len());
     let mut changed = false;
     for (i, c) in cands.iter().enumerate() {
         let mut b = state
@@ -794,20 +1439,49 @@ fn rerank_with(state: &State, cands: &mut Vec<String>, cost: &mut Vec<f32>, now:
         if b > 0.0 {
             changed = true;
         }
-        order.push((cost[i] - b, i));
+        adjusted.push(cost[i] - b);
     }
     if !changed {
         return;
     }
+    // 字面首选保护：重排前 cands[0] 是字面候选时，错误拼候选不得借历史提频越到它前面。
+    if let Some(slice) = origins.as_deref() {
+        if slice.first().is_some_and(|o| o.is_none()) {
+            let bound = adjusted[0] + 1e-4;
+            for (i, adj) in adjusted.iter_mut().enumerate() {
+                if slice.get(i).is_some_and(|o| o.is_some()) && *adj < bound {
+                    *adj = bound;
+                }
+            }
+        }
+    }
+    let mut order: Vec<(f32, usize)> = adjusted
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (v, i))
+        .collect();
     order.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut old: Vec<Option<String>> = std::mem::take(cands).into_iter().map(Some).collect();
     let old_cost = std::mem::take(cost);
+    let old_orig: Vec<Option<TypoTag>> = origins
+        .as_deref()
+        .map(|slice| slice.iter().copied().collect())
+        .unwrap_or_default();
     cands.reserve(old.len());
     cost.reserve(old_cost.len());
+    let mut new_orig: Vec<Option<TypoTag>> = Vec::with_capacity(old_cost.len());
     for (v, i) in order {
         if let Some(s) = old[i].take() {
             cands.push(s);
             cost.push(v);
+            if origins.is_some() {
+                new_orig.push(old_orig.get(i).copied().flatten());
+            }
+        }
+    }
+    if let Some(slice) = origins.as_deref_mut() {
+        for (dst, src) in slice.iter_mut().zip(new_orig) {
+            *dst = src;
         }
     }
 }
@@ -823,6 +1497,25 @@ pub fn rerank(_key: &str, cands: &mut Vec<String>, cost: &mut Vec<f32>) {
         Err(e) => e.into_inner(),
     };
     rerank_with(&g, cands, cost, now());
+}
+
+/// 与 [`rerank`] 相同，同时保持候选来源元数据与候选对齐，并启用字面首选保护护栏。
+pub fn rerank_with_origins(
+    _key: &str,
+    cands: &mut Vec<String>,
+    cost: &mut Vec<f32>,
+    origins: &mut Option<Box<Vec<Option<TypoTag>>>>,
+) {
+    if cands.len() < 2 {
+        return;
+    }
+    let Some(store) = STORE.get() else { return };
+    let g = match store.read() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let slice = origins.as_deref_mut().map(|v| v.as_mut_slice());
+    rerank_with_origins_inner(&g, cands, cost, slice, now());
 }
 
 /// 次数最高的 n 条，供 `xime --history` 查看。返回 (文本, 次数, 最近时间)。
@@ -850,7 +1543,9 @@ pub fn top(n: usize) -> Vec<(String, u32, u64)> {
 
 /// 学习日志摘要：(用户词条数, 个人 bigram 条数, 个人 trigram 条数)。
 pub fn summary() -> (usize, usize, usize) {
-    let Some(store) = STORE.get() else { return (0, 0, 0) };
+    let Some(store) = STORE.get() else {
+        return (0, 0, 0);
+    };
     let g = match store.read() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
@@ -865,11 +1560,26 @@ pub fn summary() -> (usize, usize, usize) {
     (uw, bg, tg)
 }
 
+/// 错拼学习摘要：(错拼对数, 抑制条目数)。
+pub fn typo_summary() -> (usize, usize) {
+    let Some(store) = STORE.get() else {
+        return (0, 0);
+    };
+    let g = match store.read() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    (g.typo.pair_count, g.typo.suppressed.len())
+}
+
 /// 清空学习日志与内存态，成功返回 true。
 pub fn clear() -> bool {
     let mut ok = true;
     with_lock(|| {
-        for p in [path(), legacy_path(), migrated_path()].into_iter().flatten() {
+        for p in [path(), legacy_path(), migrated_path()]
+            .into_iter()
+            .flatten()
+        {
             match fs::remove_file(&p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -882,7 +1592,54 @@ pub fn clear() -> bool {
             *g = State::default();
         }
     }
+    HAS_TYPO_STATE.store(false, Ordering::Relaxed);
     ok
+}
+
+/// 只清空错拼学习与抑制数据，保留选词提频、个人 n-gram 与用户词。
+pub fn clear_typos() -> bool {
+    let mut ok = true;
+    with_lock(|| {
+        let mut st = load_from_disk_locked();
+        st.typo = TypoState::default();
+        let Some(p) = path() else {
+            ok = false;
+            return;
+        };
+        if p.is_file() && write_snapshot_atomic(&p, &snapshot_lines(&st)).is_err() {
+            ok = false;
+        }
+    });
+    if let Some(store) = STORE.get() {
+        if let Ok(mut g) = store.write() {
+            g.typo = TypoState::default();
+        }
+    }
+    HAS_TYPO_STATE.store(false, Ordering::Relaxed);
+    ok
+}
+
+/// 为某个整串输入写入解除抑制墓碑（X 事件）。返回是否记录了有效输入。
+pub fn unsuppress_typo(input: &str) -> bool {
+    if !valid_suppress_input(input) {
+        return false;
+    }
+    let Some(store) = STORE.get() else {
+        return false;
+    };
+    let ts = now();
+    let remaining = {
+        let mut g = match store.write() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.typo.apply_unsuppress(input);
+        !g.typo.is_empty()
+    };
+    HAS_TYPO_STATE.store(remaining, Ordering::Relaxed);
+    let payload = format!("X\t{ts}\t{input}\n");
+    append_payload_and_maybe_compact(&payload, false);
+    true
 }
 
 #[cfg(test)]
@@ -917,8 +1674,7 @@ mod tests {
         let two_weeks = boost_of(10, NOW - 14 * day, NOW);
         let month = boost_of(10, NOW - 30 * day, NOW);
         assert!(fresh > week && week > two_weeks && two_weeks > month);
-        let expected_week =
-            ((5.0_f32 + 1.0).log10() * BOOST_PER_LOG) + RECENT_BONUS * 0.5;
+        let expected_week = ((5.0_f32 + 1.0).log10() * BOOST_PER_LOG) + RECENT_BONUS * 0.5;
         assert!((week - expected_week).abs() < 1e-5);
         assert!((boost_of(10, NOW + 1000, NOW) - fresh).abs() < 1e-6);
         assert!(boost_of(10, 0, NOW) > 0.0);
@@ -946,7 +1702,15 @@ P\t1200\thao\t好
         // 间隔 191s 超过 10s，不建立 你 -> 好 的转移
         assert!(st.bigrams.get("你").and_then(|m| m.get("好")).is_none());
         assert_eq!(st.events, 4);
-        assert_eq!(st.pairs.get(&("nihao".into(), "你好".into(), "shijie".into(), "世界".into())), Some(&1));
+        assert_eq!(
+            st.pairs.get(&(
+                "nihao".into(),
+                "你好".into(),
+                "shijie".into(),
+                "世界".into()
+            )),
+            Some(&1)
+        );
     }
 
     #[test]
@@ -961,7 +1725,11 @@ P\t1200\thao\t好
         let reparsed = replay_lines(snap.lines());
         assert_eq!(snapshot_lines(&reparsed), snap);
         assert_eq!(
-            reparsed.user_words.get("shijie").and_then(|l| l.first()).map(|e| e.weight),
+            reparsed
+                .user_words
+                .get("shijie")
+                .and_then(|l| l.first())
+                .map(|e| e.weight),
             Some(555)
         );
         assert_eq!(reparsed.picks.get("利好").map(|e| e.count), Some(40));
@@ -985,15 +1753,24 @@ D\t4\tni\t妮
     #[test]
     fn legacy_history_parser_reads_both_formats() {
         let st = parse_legacy_history("1700000000\t你好\n1700000001\t你好\n7\t1700000002\t世界\n");
-        assert_eq!(st.picks.get("你好").map(|e| (e.count, e.last)), Some((2, 1_700_000_001)));
-        assert_eq!(st.picks.get("世界").map(|e| (e.count, e.last)), Some((7, 1_700_000_002)));
+        assert_eq!(
+            st.picks.get("你好").map(|e| (e.count, e.last)),
+            Some((2, 1_700_000_001))
+        );
+        assert_eq!(
+            st.picks.get("世界").map(|e| (e.count, e.last)),
+            Some((7, 1_700_000_002))
+        );
     }
 
     #[test]
     fn rerank_promotes_frequent_word() {
         let mut st = State::default();
         st.picks.insert("我们".to_string(), entry(40));
-        let mut cands: Vec<String> = ["他们", "我们", "你们"].iter().map(|s| s.to_string()).collect();
+        let mut cands: Vec<String> = ["他们", "我们", "你们"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let mut cost = vec![1.00, 1.10, 1.20];
         rerank_with(&st, &mut cands, &mut cost, NOW);
         assert_eq!(cands[0], "我们", "常打的词应该被提到第一");
@@ -1024,7 +1801,8 @@ D\t4\tni\t妮
     fn rerank_prefers_recently_selected_on_tie() {
         let day = 24 * 60 * 60;
         let mut st = State::default();
-        st.picks.insert("旧".to_string(), entry_at(20, NOW - 30 * day));
+        st.picks
+            .insert("旧".to_string(), entry_at(20, NOW - 30 * day));
         st.picks.insert("新".to_string(), entry_at(20, NOW));
         let mut cands: Vec<String> = ["旧", "新"].iter().map(|s| s.to_string()).collect();
         let mut cost = vec![1.0, 1.0];
@@ -1036,7 +1814,8 @@ D\t4\tni\t妮
     fn rerank_old_frequent_still_beats_single_recent_selection() {
         let day = 24 * 60 * 60;
         let mut st = State::default();
-        st.picks.insert("高频".to_string(), entry_at(100, NOW - 30 * day));
+        st.picks
+            .insert("高频".to_string(), entry_at(100, NOW - 30 * day));
         st.picks.insert("刚选".to_string(), entry_at(1, NOW));
         let mut cands: Vec<String> = ["刚选", "高频"].iter().map(|s| s.to_string()).collect();
         let mut cost = vec![1.0, 1.0];
@@ -1060,7 +1839,11 @@ D\t4\tni\t妮
     #[test]
     fn personal_bigram_boosts_next_word_only_when_recent() {
         let mut st = State::default();
-        st.last = Some(PickCtx { key: "wo".into(), text: "我".into(), ts: NOW });
+        st.last = Some(PickCtx {
+            key: "wo".into(),
+            text: "我".into(),
+            ts: NOW,
+        });
         st.add_bigram("我", "想");
         let mut cands: Vec<String> = ["你", "想"].iter().map(|s| s.to_string()).collect();
         let mut cost = vec![1.0, 1.0];
@@ -1076,12 +1859,223 @@ D\t4\tni\t妮
     #[test]
     fn personal_trigram_boosts_expected_next_word() {
         let mut st = State::default();
-        st.earlier = Some(PickCtx { key: "wo".into(), text: "我".into(), ts: NOW - 1 });
-        st.last = Some(PickCtx { key: "xiang".into(), text: "想".into(), ts: NOW });
+        st.earlier = Some(PickCtx {
+            key: "wo".into(),
+            text: "我".into(),
+            ts: NOW - 1,
+        });
+        st.last = Some(PickCtx {
+            key: "xiang".into(),
+            text: "想".into(),
+            ts: NOW,
+        });
         st.add_trigram("我", "想", "去");
         let mut cands: Vec<String> = ["你", "去"].iter().map(|s| s.to_string()).collect();
         let mut cost = vec![1.0, 1.0];
         rerank_with(&st, &mut cands, &mut cost, NOW + 1);
         assert_eq!(cands[0], "去");
+    }
+
+    #[test]
+    fn typo_penalty_rewards_accept_and_enforces_floors() {
+        let mut st = State::default();
+        for _ in 0..100 {
+            assert!(st.typo.apply_accept(NOW, TypoKind::Fuzzy, "si", "shi"));
+            assert!(st.typo.apply_accept(NOW, TypoKind::Neighbor, "hap", "hao"));
+        }
+        let reader = TypoReader {
+            state: Some(&st.typo),
+            now: NOW,
+        };
+        let fuzzy = reader.penalty(TypoKind::Fuzzy, "si", "shi", true).unwrap();
+        let repair = reader
+            .penalty(TypoKind::Neighbor, "hap", "hao", true)
+            .unwrap();
+        assert!((fuzzy - TYPO_FUZZY_FLOOR).abs() < 1e-5, "{fuzzy}");
+        assert!((repair - TYPO_REPAIR_FLOOR).abs() < 1e-5, "{repair}");
+        assert!(repair > fuzzy);
+    }
+
+    #[test]
+    fn typo_reject_blocks_variant_and_surcharges() {
+        let mut st = State::default();
+        for _ in 0..3 {
+            assert!(st.typo.apply_reject(NOW, TypoKind::Fuzzy, "si", "shi"));
+        }
+        let reader = TypoReader {
+            state: Some(&st.typo),
+            now: NOW,
+        };
+        assert_eq!(
+            reader.penalty(TypoKind::Fuzzy, "si", "shi", true),
+            None,
+            "连续拒绝且无接受时应跳过该变体"
+        );
+
+        let mut st = State::default();
+        assert!(st.typo.apply_reject(NOW, TypoKind::Fuzzy, "si", "shi"));
+        let reader = TypoReader {
+            state: Some(&st.typo),
+            now: NOW,
+        };
+        let pen = reader.penalty(TypoKind::Fuzzy, "si", "shi", true).unwrap();
+        assert!(
+            pen > crate::fuzzy::FUZZY_PENALTY && pen <= 3.5 + 1e-5,
+            "{pen}"
+        );
+    }
+
+    #[test]
+    fn typo_penalty_decays_over_time() {
+        let day = 24 * 60 * 60;
+        let mut fresh = State::default();
+        let mut old = State::default();
+        for _ in 0..10 {
+            fresh.typo.apply_accept(NOW, TypoKind::Fuzzy, "si", "shi");
+            old.typo
+                .apply_accept(NOW - 30 * day, TypoKind::Fuzzy, "si", "shi");
+        }
+        let fresh_pen = TypoReader {
+            state: Some(&fresh.typo),
+            now: NOW,
+        }
+        .penalty(TypoKind::Fuzzy, "si", "shi", true)
+        .unwrap();
+        let old_pen = TypoReader {
+            state: Some(&old.typo),
+            now: NOW,
+        }
+        .penalty(TypoKind::Fuzzy, "si", "shi", true)
+        .unwrap();
+        assert!(
+            old_pen > fresh_pen,
+            "30 天后折扣应衰减：{old_pen} vs {fresh_pen}"
+        );
+        assert!(old_pen < crate::fuzzy::FUZZY_PENALTY + 1e-5);
+    }
+
+    #[test]
+    fn single_syllable_blocks_discount_but_not_reject_surcharge() {
+        let mut st = State::default();
+        for _ in 0..50 {
+            st.typo.apply_accept(NOW, TypoKind::Fuzzy, "si", "shi");
+        }
+        let reader = TypoReader {
+            state: Some(&st.typo),
+            now: NOW,
+        };
+        assert!(
+            (reader.penalty(TypoKind::Fuzzy, "si", "shi", false).unwrap()
+                - crate::fuzzy::FUZZY_PENALTY)
+                .abs()
+                < 1e-5
+        );
+
+        let mut rej = State::default();
+        rej.typo.apply_reject(NOW, TypoKind::Fuzzy, "si", "shi");
+        let reader = TypoReader {
+            state: Some(&rej.typo),
+            now: NOW,
+        };
+        assert!(
+            reader.penalty(TypoKind::Fuzzy, "si", "shi", false).unwrap()
+                > crate::fuzzy::FUZZY_PENALTY
+        );
+    }
+
+    #[test]
+    fn typo_suppression_ttl_and_persistence() {
+        let day = 24 * 60 * 60;
+        let mut st = State::default();
+        assert!(st.typo.apply_suppress(NOW - 89 * day, "shabg"));
+        assert!(st.typo.is_suppressed("shabg", NOW));
+        assert!(st.typo.apply_unsuppress("shabg"));
+        assert!(!st.typo.is_suppressed("shabg", NOW));
+
+        let mut old = State::default();
+        assert!(old.typo.apply_suppress(NOW - 91 * day, "shabg"));
+        assert!(!old.typo.is_suppressed("shabg", NOW));
+
+        let mut twice = State::default();
+        assert!(twice.typo.apply_suppress(NOW - 200 * day, "shabg"));
+        assert!(twice.typo.apply_suppress(NOW - 200 * day, "shabg"));
+        assert!(twice.typo.is_suppressed("shabg", NOW), ">=2 次抑制持久生效");
+    }
+
+    #[test]
+    fn typo_snapshot_roundtrip_is_stable() {
+        let mut st = State::default();
+        assert!(st.typo.apply_accept(NOW, TypoKind::Fuzzy, "si", "shi"));
+        assert!(st.typo.apply_reject(NOW, TypoKind::Neighbor, "hap", "hao"));
+        assert!(st.typo.apply_suppress(NOW, "shabg"));
+        let snap = snapshot_lines(&st);
+        assert!(snap.contains("\nW\t"), "{snap}");
+        assert!(snap.contains("\nZ\t"), "{snap}");
+        let reparsed = replay_lines(snap.lines());
+        assert_eq!(snapshot_lines(&reparsed), snap);
+        let pair = reparsed
+            .typo
+            .pairs
+            .get("si")
+            .and_then(|m| m.get("shi"))
+            .copied()
+            .unwrap();
+        assert_eq!((pair.accepted, pair.rejected), (1, 0));
+        assert!(reparsed.typo.is_suppressed("shabg", NOW));
+    }
+
+    #[test]
+    fn typo_capacity_evicts_old_weakest_but_keeps_new() {
+        let mut st = State::default();
+        for i in 0..MAX_TYPO_ENTRIES {
+            let typed = format!("t{i}");
+            let intended = format!("i{i}");
+            st.typo.pairs.entry(typed).or_default().insert(
+                intended,
+                TypoStat {
+                    accepted: 1,
+                    rejected: 0,
+                    last: i as u64,
+                    kind: TypoKind::Fuzzy,
+                },
+            );
+            st.typo.pair_count += 1;
+        }
+        assert!(st.typo.apply_accept(NOW, TypoKind::Fuzzy, "si", "shi"));
+        assert_eq!(st.typo.pair_count, MAX_TYPO_ENTRIES);
+        assert!(st
+            .typo
+            .pairs
+            .get("si")
+            .is_some_and(|m| m.contains_key("shi")));
+        assert!(!st.typo.pairs.contains_key("t0"), "最旧最弱项应被淘汰");
+    }
+
+    #[test]
+    fn rerank_origins_protects_literal_top() {
+        let mut st = State::default();
+        st.picks.insert(
+            "呢号".to_string(),
+            PickStat {
+                count: 100,
+                last: NOW,
+            },
+        );
+        let tag = TypoTag {
+            typed_start: 0,
+            typed_end: 2,
+            intended_idx: crate::fuzzy::syllable_index("shi").unwrap(),
+            kind: TypoKind::Fuzzy,
+        };
+        let mut cands = vec!["你好".to_string(), "呢号".to_string()];
+        let mut cost = vec![5.0, 5.2];
+        let mut origins = Some(Box::new(vec![None, Some(tag)]));
+        let slice = origins.as_deref_mut().map(|v| v.as_mut_slice());
+        rerank_with_origins_inner(&st, &mut cands, &mut cost, slice, NOW);
+        assert_eq!(cands[0], "你好", "字面首选不能被错拼候选借提频反超");
+        assert_eq!(cands[1], "呢号");
+        assert_eq!(origins.as_ref().unwrap()[0], None);
+        assert_eq!(origins.as_ref().unwrap()[1], Some(tag));
+        assert!(cost[1] >= cost[0] + 1e-4 - 1e-6);
     }
 }

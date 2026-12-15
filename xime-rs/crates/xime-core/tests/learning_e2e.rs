@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use xime_core::engine::Engine;
 use xime_core::learning;
 use xime_core::session::{self, CtxInner, Global, KS_SPACE};
 use xime_core::zh::Variant;
@@ -64,6 +65,7 @@ fn worker_command(state_dir: &Path, case: &str, envs: &[(&str, &str)]) -> Comman
         .arg("--nocapture")
         .env_remove("XIME_LEARNING")
         .env_remove("XIME_HISTORY")
+        .env_remove("XIME_TYPO_LEARNING")
         .env("XDG_STATE_HOME", state_dir)
         .env("XIME_E2E_CASE", case);
     for (k, v) in envs {
@@ -113,8 +115,22 @@ fn e2e_worker() {
         "verify_compact" => worker_verify_compact(),
         "off" => worker_off(),
         "sensitive" => worker_sensitive(),
+        "typo_accept" => worker_typo_accept(),
+        "typo_reject" => worker_typo_reject(),
+        "typo_suppress" => worker_typo_suppress(),
+        "typo_verify_pairs" => worker_typo_verify_pairs(),
+        "typo_off" => worker_typo_off(),
+        "typo_shadow" => worker_typo_shadow(),
         other => panic!("未知 e2e case: {other}"),
     }
+}
+
+fn engine_for(input: &str) -> Engine {
+    let mut engine = Engine::new();
+    for ch in input.chars() {
+        engine.push_char(ch);
+    }
+    engine
 }
 
 fn worker_init() {
@@ -217,6 +233,111 @@ fn worker_sensitive() {
             .any(|(word, count, _)| word == "你好" && *count == 1),
         "普通上下文应记录选词: {top:?}"
     );
+}
+
+fn worker_typo_accept() {
+    learning::init();
+    let engine = engine_for("nihap");
+    assert!(engine.has_typo_candidate(), "nihap 应产出纠错候选");
+    let idx = (0..engine.cands.len())
+        .find(|&i| engine.origin(i).is_some())
+        .expect("应找到纠错候选");
+    let repaired = engine.repaired_key(idx).into_owned();
+    let picked = session::pick_engine(&engine, idx).expect("能选中纠错候选");
+    assert_eq!(picked, engine.cands[idx]);
+    assert_eq!(repaired, "nihao", "nihap 修复后的规范拼音应为 nihao");
+    assert_eq!(learning::typo_summary().0, 1);
+    let top = learning::top(usize::MAX);
+    assert!(
+        top.iter()
+            .any(|(word, count, _)| word == &picked && *count == 1),
+        "选词也应写入 P: {top:?}"
+    );
+    let journal = fs::read_to_string(learning::path().unwrap()).unwrap();
+    let p_line = journal
+        .lines()
+        .find(|line| line.starts_with("P\t"))
+        .expect("应有 P 行");
+    let parts: Vec<&str> = p_line.split('\t').collect();
+    assert_eq!(parts[2], repaired, "P 应记录修复后的规范拼音: {p_line}");
+    assert_ne!(parts[2], "nihap");
+    assert!(journal.lines().any(|line| line.starts_with("Y\t")));
+}
+
+fn worker_typo_reject() {
+    learning::init();
+    let engine = engine_for("sijian");
+    assert!(engine.origin(0).is_some(), "sijian 首位应是模糊音候选");
+    let idx = (1..engine.cands.len())
+        .find(|&i| engine.origin(i).is_none())
+        .expect("应能找到字面候选");
+    let picked = session::pick_engine(&engine, idx).expect("能选中字面候选");
+    assert_eq!(picked, engine.cands[idx]);
+    assert_eq!(learning::typo_summary().0, 1);
+    let top = learning::top(usize::MAX);
+    assert!(top.iter().any(|(word, _, _)| word == &picked));
+    let journal = fs::read_to_string(learning::path().unwrap()).unwrap();
+    let p_line = journal
+        .lines()
+        .find(|line| line.starts_with("P\t"))
+        .expect("应有 P 行");
+    let parts: Vec<&str> = p_line.split('\t').collect();
+    assert_eq!(parts[2], "sijian", "选字面候选时 P 保留原输入");
+    assert!(journal.lines().any(|line| line.starts_with("N\t")));
+    assert!(!journal.lines().any(|line| line.starts_with("Y\t")));
+}
+
+fn worker_typo_suppress() {
+    learning::init();
+    let engine = engine_for("shabg");
+    assert!(engine.has_typo_candidate());
+    let text = session::raw_commit_engine(&engine);
+    assert_eq!(text, "shabg");
+    assert_eq!(learning::typo_summary().1, 1);
+    let again = engine_for("shabg");
+    assert!(
+        !again.has_typo_candidate(),
+        "原样上屏抑制后不应再注入纠错边"
+    );
+    let journal = fs::read_to_string(learning::path().unwrap()).unwrap();
+    assert!(journal.lines().any(|line| line.starts_with("S\t")));
+    assert!(!journal.lines().any(|line| line.starts_with("P\t")));
+}
+
+fn worker_typo_verify_pairs() {
+    let loaded = learning::init();
+    assert_eq!(loaded, 1);
+    assert_eq!(learning::typo_summary().0, 1);
+}
+
+fn worker_typo_off() {
+    learning::init();
+    let engine = engine_for("nihap");
+    let idx = (0..engine.cands.len())
+        .find(|&i| engine.origin(i).is_some())
+        .expect("应找到纠错候选");
+    assert!(session::pick_engine(&engine, idx).is_some());
+    let suppress = engine_for("shabg");
+    assert!(suppress.has_typo_candidate());
+    let _ = session::raw_commit_engine(&suppress);
+    assert_eq!(learning::typo_summary(), (0, 0));
+    let journal = fs::read_to_string(learning::path().unwrap()).unwrap();
+    assert!(journal.lines().any(|line| line.starts_with("P\t")));
+    assert!(journal.lines().all(|line| {
+        !line.starts_with("Y\t") && !line.starts_with("N\t") && !line.starts_with("S\t")
+    }));
+}
+
+fn worker_typo_shadow() {
+    learning::init();
+    let engine = engine_for("shabg");
+    assert!(engine.has_typo_candidate());
+    let _ = session::raw_commit_engine(&engine);
+    assert_eq!(learning::typo_summary().1, 1);
+    let again = engine_for("shabg");
+    assert!(again.has_typo_candidate(), "影子模式只记账，不应让抑制生效");
+    let journal = fs::read_to_string(learning::path().unwrap()).unwrap();
+    assert!(journal.lines().any(|line| line.starts_with("S\t")));
 }
 
 #[test]
@@ -384,4 +505,81 @@ fn sensitive_context_never_records() {
         "只应记录退出密码框后的那一次上屏: {journal}"
     );
     assert!(p_lines[0].ends_with("\tnihao\t你好"), "{:?}", p_lines[0]);
+}
+
+#[test]
+fn typo_accept_records_y_and_persists() {
+    let tmp = TempDir::new("typo_accept");
+    run_worker(
+        tmp.path(),
+        "typo_accept",
+        &[],
+        "typo_accept_records_y_and_persists",
+    );
+    let journal = fs::read_to_string(tmp.journal()).unwrap();
+    assert!(journal.lines().any(|l| l.starts_with("P\t")), "{journal}");
+    assert!(
+        journal.lines().any(|l| l.starts_with("Y\t")),
+        "确认错拼应写 Y: {journal}"
+    );
+    assert!(
+        journal.contains("\tn\thap\thao\n"),
+        "Y 应记录固定点对: {journal}"
+    );
+    run_worker(
+        tmp.path(),
+        "typo_verify_pairs",
+        &[],
+        "typo_accept_records_y_and_persists(verify)",
+    );
+}
+
+#[test]
+fn typo_reject_records_n_for_top_correction() {
+    let tmp = TempDir::new("typo_reject");
+    run_worker(
+        tmp.path(),
+        "typo_reject",
+        &[],
+        "typo_reject_records_n_for_top_correction",
+    );
+    let journal = fs::read_to_string(tmp.journal()).unwrap();
+    assert!(journal.lines().any(|l| l.starts_with("N\t")), "{journal}");
+    assert!(!journal.lines().any(|l| l.starts_with("Y\t")), "{journal}");
+}
+
+#[test]
+fn typo_suppress_blocks_future_corrections() {
+    let tmp = TempDir::new("typo_suppress");
+    run_worker(
+        tmp.path(),
+        "typo_suppress",
+        &[],
+        "typo_suppress_blocks_future_corrections",
+    );
+    let journal = fs::read_to_string(tmp.journal()).unwrap();
+    assert!(journal.contains("\tS\t") || journal.lines().any(|l| l.starts_with("S\t")));
+    assert!(!journal.lines().any(|l| l.starts_with("P\t")), "{journal}");
+}
+
+#[test]
+fn typo_learning_off_records_p_only() {
+    let tmp = TempDir::new("typo_off");
+    run_worker(
+        tmp.path(),
+        "typo_off",
+        &[("XIME_TYPO_LEARNING", "off")],
+        "typo_learning_off_records_p_only",
+    );
+}
+
+#[test]
+fn typo_learning_shadow_records_without_decoding_effect() {
+    let tmp = TempDir::new("typo_shadow");
+    run_worker(
+        tmp.path(),
+        "typo_shadow",
+        &[("XIME_TYPO_LEARNING", "shadow")],
+        "typo_learning_shadow_records_without_decoding_effect",
+    );
 }

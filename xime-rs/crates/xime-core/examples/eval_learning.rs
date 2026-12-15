@@ -28,12 +28,13 @@ eval_learning — xime 学习日志效果评估
 
 语料格式（TSV，忽略空行与 # 注释）:
   static: pinyin<TAB>target
-  online: dt_seconds<TAB>pinyin<TAB>target
-    dt_seconds 是距上一次选词的秒数；首行同样累加到基准时钟上。
+  online: dt_seconds<TAB>pinyin<TAB>target[<TAB>action]
+    dt_seconds 是距上一次操作的秒数；首行同样累加到基准时钟上。
+    action 可选 pick（默认）/ raw（原样提交 pinyin，target 可为 -）/ check（只查询不写）。
 
 选项:
   --mode MODE      static: 同进程对比空基线 vs 指定 learning.tsv
-                   online: 按 stream 顺序模拟「查询 -> 选中 -> 记录」在线学习
+                   online: 按 stream 顺序模拟「查询 -> 选中/原样提交 -> 记录」在线学习
   --corpus FILE    static 语料
   --journal FILE   static 要对比的 learning.tsv（只读复制到临时目录）
   --stream FILE    online 事件流
@@ -41,8 +42,8 @@ eval_learning — xime 学习日志效果评估
   -h, --help       显示本帮助
 
 输出:
-  static: Top-1/Top-5/MRR、重排改善/退化、Top-1 受损样例、重放与解码 P50/P95
-  online: 全部/首次/重复事件的 Top-1/Top-5/MRR、平均排名、选词写入 P50/P95
+  static: Top-1/Top-5/MRR、重排改善/退化、Top-1 受损样例、错拼/抑制条数、重放与解码 P50/P95
+  online: 全部/首次/重复/clean/错拼首次/错拼重复/抑制复查统计、选词写入 P50/P95
 "
     );
     process::exit(0);
@@ -170,7 +171,21 @@ fn read_corpus(path: &Path) -> Vec<(String, String)> {
     out
 }
 
-fn read_stream(path: &Path) -> Vec<(u64, String, String)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamAction {
+    Pick,
+    Raw,
+    Check,
+}
+
+struct StreamEvent {
+    dt: u64,
+    pinyin: String,
+    target: String,
+    action: StreamAction,
+}
+
+fn read_stream(path: &Path) -> Vec<StreamEvent> {
     let text = read_text(path);
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -182,7 +197,7 @@ fn read_stream(path: &Path) -> Vec<(u64, String, String)> {
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() < 3 {
             die(format!(
-                "{}:{} 格式应为 dt_seconds<TAB>pinyin<TAB>target: {line:?}",
+                "{}:{} 格式应为 dt_seconds<TAB>pinyin<TAB>target[<TAB>action]: {line:?}",
                 path.display(),
                 idx + 1
             ));
@@ -200,18 +215,37 @@ fn read_stream(path: &Path) -> Vec<(u64, String, String)> {
                 idx + 1
             ));
         }
-        out.push((dt, pinyin.to_string(), target.to_string()));
+        let action = match parts.get(3).map(|s| s.trim()).unwrap_or("pick") {
+            "" | "pick" => StreamAction::Pick,
+            "raw" => StreamAction::Raw,
+            "check" => StreamAction::Check,
+            other => die(format!(
+                "{}:{} 未知 action: {other}（支持 pick/raw/check）",
+                path.display(),
+                idx + 1
+            )),
+        };
+        out.push(StreamEvent {
+            dt,
+            pinyin: pinyin.to_string(),
+            target: target.to_string(),
+            action,
+        });
     }
     out
 }
 
-fn candidates(pinyin: &str) -> Vec<String> {
+fn engine_for(pinyin: &str) -> Engine {
     let mut engine = Engine::new();
     engine.set_variant(Variant::Hans);
     for ch in pinyin.chars() {
         engine.push_char(ch);
     }
-    engine.cands
+    engine
+}
+
+fn candidates(pinyin: &str) -> Vec<String> {
+    engine_for(pinyin).cands
 }
 
 fn rank_of(cands: &[String], target: &str) -> usize {
@@ -304,12 +338,14 @@ fn run_static(corpus_path: &Path, journal_path: &Path, now: Option<u64>) {
 
     dict::init();
     learning::eval_set_now(Some(base_now));
+    learning::eval_set_typo_mode(Some("on"));
 
     // 基线：空状态目录。
     env::set_var("XDG_STATE_HOME", &base_state);
     let t0 = Instant::now();
     let base_distinct = learning::eval_reload();
     let base_replay_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (base_typo_pairs, base_suppressed) = learning::typo_summary();
     // 先热身一次解码器（加载语言模型等一次性开销），不计入语料计时。
     let _ = candidates("nihao");
 
@@ -332,6 +368,7 @@ fn run_static(corpus_path: &Path, journal_path: &Path, now: Option<u64>) {
     let t0 = Instant::now();
     let learn_distinct = learning::eval_reload();
     let learn_replay_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (learn_typo_pairs, learn_suppressed) = learning::typo_summary();
 
     let mut learn_stats = RankStats::default();
     let mut learn_ranks = Vec::with_capacity(corpus.len());
@@ -392,8 +429,15 @@ fn run_static(corpus_path: &Path, journal_path: &Path, now: Option<u64>) {
         journal_path.display(),
         base_now
     );
+    let base_p95 = percentile_ms(&base_lat, 0.95);
+    let learn_p95 = percentile_ms(&learn_lat, 0.95);
+    let p95_delta_pct = if base_p95 > 0.0 {
+        (learn_p95 - base_p95) / base_p95 * 100.0
+    } else {
+        0.0
+    };
     println!(
-        "baseline: top1={}/{} ({:.1}%)  top5={}/{} ({:.1}%)  MRR={:.3}  replay={:.2}ms  decode_p50={:.3}ms  p95={:.3}ms  picks={}",
+        "baseline: top1={}/{} ({:.1}%)  top5={}/{} ({:.1}%)  MRR={:.3}  replay={:.2}ms  decode_p50={:.3}ms  p95={:.3}ms  picks={}  typos={} suppressed={}",
         base_stats.top1,
         base_stats.total,
         base_stats.top1_pct(),
@@ -403,11 +447,13 @@ fn run_static(corpus_path: &Path, journal_path: &Path, now: Option<u64>) {
         base_stats.mrr(),
         base_replay_ms,
         percentile_ms(&base_lat, 0.50),
-        percentile_ms(&base_lat, 0.95),
-        base_distinct
+        base_p95,
+        base_distinct,
+        base_typo_pairs,
+        base_suppressed
     );
     println!(
-        "learned : top1={}/{} ({:.1}%)  top5={}/{} ({:.1}%)  MRR={:.3}  replay={:.2}ms  decode_p50={:.3}ms  p95={:.3}ms  picks={}",
+        "learned : top1={}/{} ({:.1}%)  top5={}/{} ({:.1}%)  MRR={:.3}  replay={:.2}ms  decode_p50={:.3}ms  p95={:.3}ms  picks={}  typos={} suppressed={}",
         learn_stats.top1,
         learn_stats.total,
         learn_stats.top1_pct(),
@@ -417,8 +463,10 @@ fn run_static(corpus_path: &Path, journal_path: &Path, now: Option<u64>) {
         learn_stats.mrr(),
         learn_replay_ms,
         percentile_ms(&learn_lat, 0.50),
-        percentile_ms(&learn_lat, 0.95),
-        learn_distinct
+        learn_p95,
+        learn_distinct,
+        learn_typo_pairs,
+        learn_suppressed
     );
     println!(
         "delta   : top1={:+.1}pp  top5={:+.1}pp  MRR={:+.3}  improved={}  regressed={}  top1_gained={}  top1_damaged={}",
@@ -429,6 +477,10 @@ fn run_static(corpus_path: &Path, journal_path: &Path, now: Option<u64>) {
         regressed,
         top1_gained,
         top1_damaged
+    );
+    println!(
+        "typo    : typo_top1_gained={}  literal_top1_damaged={}  decode_p95_delta={:+.1}%",
+        top1_gained, top1_damaged, p95_delta_pct
     );
     for line in damaged_examples {
         println!("  top1_damaged: {line}");
@@ -443,8 +495,10 @@ fn run_online(stream_path: &Path, now: Option<u64>) {
     // 在线模式要模拟记录，先清掉可能从宿主继承的关闭开关，并隔离状态目录。
     env::remove_var("XIME_LEARNING");
     env::remove_var("XIME_HISTORY");
+    env::remove_var("XIME_TYPO_LEARNING");
     env::set_var("XDG_STATE_HOME", tmp.path());
     learning::eval_set_now(Some(base_now));
+    learning::eval_set_typo_mode(Some("on"));
     learning::eval_reload();
     dict::init();
     // 热身解码器，避免把一次性加载算进第一个事件或写入延迟。
@@ -454,31 +508,61 @@ fn run_online(stream_path: &Path, now: Option<u64>) {
     let mut all = RankStats::default();
     let mut first = RankStats::default();
     let mut repeat = RankStats::default();
+    let mut clean = RankStats::default();
+    let mut typo_first = RankStats::default();
+    let mut typo_repeat = RankStats::default();
+    let mut check_stats = RankStats::default();
     let mut ranks = Vec::with_capacity(events.len());
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut misses = 0usize;
+    let mut raw_actions = 0usize;
     let mut pick_lat = Vec::with_capacity(events.len());
 
-    for (dt, pinyin, target) in &events {
-        clock = clock.saturating_add(*dt);
+    for event in &events {
+        clock = clock.saturating_add(event.dt);
         learning::eval_set_now(Some(clock));
 
-        let cands = candidates(pinyin);
-        let rank = rank_of(&cands, target);
+        if event.action == StreamAction::Raw {
+            let engine = engine_for(&event.pinyin);
+            let t0 = Instant::now();
+            let committed = session::raw_commit_engine(&engine);
+            pick_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(committed, event.pinyin);
+            raw_actions += 1;
+            continue;
+        }
+
+        let engine = engine_for(&event.pinyin);
+        let rank = rank_of(&engine.cands, &event.target);
+        if event.action == StreamAction::Check {
+            check_stats.add(rank);
+            continue;
+        }
+
         all.add(rank);
         ranks.push(rank);
-        let is_first = seen.insert((pinyin.clone(), target.clone()));
+        let is_first = seen.insert((event.pinyin.clone(), event.target.clone()));
         if is_first {
             first.add(rank);
         } else {
             repeat.add(rank);
         }
 
-        if let Some(idx) = cands.iter().position(|cand| cand == target) {
+        if let Some(idx) = engine.cands.iter().position(|cand| cand == &event.target) {
+            let is_typo = engine.origin(idx).is_some();
+            if is_typo {
+                if is_first {
+                    typo_first.add(rank);
+                } else {
+                    typo_repeat.add(rank);
+                }
+            } else {
+                clean.add(rank);
+            }
             let t0 = Instant::now();
-            let picked = session::pick_for(pinyin, idx, &cands);
+            let picked = session::pick_engine(&engine, idx);
             pick_lat.push(t0.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(picked.as_deref(), Some(target.as_str()));
+            assert_eq!(picked.as_deref(), Some(event.target.as_str()));
         } else {
             misses += 1;
         }
@@ -496,8 +580,9 @@ fn run_online(stream_path: &Path, now: Option<u64>) {
 
     println!("== online evaluation ==");
     println!(
-        "events: {}  stream: {}  now: {}  misses: {}  journal_lines: {}",
+        "events: {}  raw_actions: {}  stream: {}  now: {}  misses: {}  journal_lines: {}",
         events.len(),
+        raw_actions,
         stream_path.display(),
         base_now,
         misses,
@@ -527,6 +612,34 @@ fn run_online(stream_path: &Path, now: Option<u64>) {
         repeat.total,
         repeat.top1_pct(),
         repeat.mrr()
+    );
+    println!(
+        "clean   : top1={}/{} ({:.1}%)  MRR={:.3}",
+        clean.top1,
+        clean.total,
+        clean.top1_pct(),
+        clean.mrr()
+    );
+    println!(
+        "typo_1st: top1={}/{} ({:.1}%)  MRR={:.3}",
+        typo_first.top1,
+        typo_first.total,
+        typo_first.top1_pct(),
+        typo_first.mrr()
+    );
+    println!(
+        "typo_rep: top1={}/{} ({:.1}%)  MRR={:.3}",
+        typo_repeat.top1,
+        typo_repeat.total,
+        typo_repeat.top1_pct(),
+        typo_repeat.mrr()
+    );
+    println!(
+        "check   : top1={}/{} ({:.1}%)  MRR={:.3}",
+        check_stats.top1,
+        check_stats.total,
+        check_stats.top1_pct(),
+        check_stats.mrr()
     );
     println!(
         "pick_ms : p50={:.3}ms  p95={:.3}ms  (n={})",

@@ -68,9 +68,218 @@ pub const FUZZY_PENALTY: f32 = 2.0;
 /// 「你」（3.6+pen）压过简拼的「你好」（4.8+2.0），把用户的正常输入改坏。
 pub const REPAIR_PENALTY: f32 = 4.0;
 
+/// 近似匹配合法的类型，供错拼学习日志与调价分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypoKind {
+    /// 方言模糊音（`sijian` -> `shijian`）
+    Fuzzy = 0,
+    /// 相邻字母颠倒（`sahng` -> `shang`）
+    Transpose = 1,
+    /// QWERTY 邻键替换（`hap` -> `hao`）
+    Neighbor = 2,
+    /// 非邻键单字母替换
+    Substitute = 3,
+    /// 漏打/多打一个字母
+    InsertDel = 4,
+}
+
+impl Default for TypoKind {
+    fn default() -> Self {
+        TypoKind::Fuzzy
+    }
+}
+
+impl TypoKind {
+    pub fn code(self) -> char {
+        match self {
+            TypoKind::Fuzzy => 'f',
+            TypoKind::Transpose => 't',
+            TypoKind::Neighbor => 'n',
+            TypoKind::Substitute => 's',
+            TypoKind::InsertDel => 'i',
+        }
+    }
+
+    pub fn from_code(c: char) -> Option<TypoKind> {
+        Some(match c {
+            'f' => TypoKind::Fuzzy,
+            't' => TypoKind::Transpose,
+            'n' => TypoKind::Neighbor,
+            's' => TypoKind::Substitute,
+            'i' => TypoKind::InsertDel,
+            _ => return None,
+        })
+    }
+
+    pub fn is_fuzzy(self) -> bool {
+        matches!(self, TypoKind::Fuzzy)
+    }
+
+    pub fn base_penalty(self) -> f32 {
+        if self.is_fuzzy() {
+            FUZZY_PENALTY
+        } else {
+            REPAIR_PENALTY
+        }
+    }
+}
+
+/// 候选的来源元数据：它来自哪个错拼片段、修复成了哪个合法音节。
+/// 偏移量相对整个 `Engine::input`，输入上限 32 字节，u8 足够。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypoTag {
+    pub typed_start: u8,
+    pub typed_end: u8,
+    pub intended_idx: u16,
+    pub kind: TypoKind,
+}
+
 #[inline]
 pub fn is_syllable(s: &str) -> bool {
     SYLLABLES.binary_search(&s).is_ok()
+}
+
+/// 音节在静态表中的下标（稳定，不依赖构建顺序）。
+pub fn syllable_index(s: &str) -> Option<u16> {
+    SYLLABLES.binary_search(&s).ok().map(|i| i as u16)
+}
+
+pub fn syllable_str(idx: u16) -> Option<&'static str> {
+    SYLLABLES.get(idx as usize).copied()
+}
+
+/// 整个输入是否恰好是一个完整音节（与 decoder 的单音节判定一致）。
+pub fn is_single_syllable_input(input: &str) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    let mut bounds = [0usize; 33];
+    let sp = split(input, &mut bounds);
+    sp.n == 1 && sp.bad.is_none()
+}
+
+fn key_pos(c: u8) -> Option<(i32, i32)> {
+    const ROWS: [&[u8]; 3] = [b"qwertyuiop", b"asdfghjkl", b"zxcvbnm"];
+    for (r, row) in ROWS.iter().enumerate() {
+        if let Some(col) = row.iter().position(|x| *x == c) {
+            return Some((r as i32, col as i32));
+        }
+    }
+    None
+}
+
+/// 两个小写字母是否 QWERTY 邻键（同一行相邻，或相邻行前后一列内）。
+pub fn keys_adjacent(a: u8, b: u8) -> bool {
+    if a == b {
+        return false;
+    }
+    let (Some((ra, ca)), Some((rb, cb))) = (key_pos(a), key_pos(b)) else {
+        return false;
+    };
+    if ra == rb {
+        (ca - cb).abs() == 1
+    } else if (ra - rb).abs() == 1 {
+        (ca - cb).abs() <= 1
+    } else {
+        false
+    }
+}
+
+fn all_ascii_lower(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn hamming_one(a: &str, b: &str) -> Option<usize> {
+    if a.len() != b.len() {
+        return None;
+    }
+    let mut pos = None;
+    for (i, (x, y)) in a.bytes().zip(b.bytes()).enumerate() {
+        if x != y {
+            if pos.is_some() {
+                return None;
+            }
+            pos = Some(i);
+        }
+    }
+    pos
+}
+
+fn adjacently_swapped(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let Some(i) = ab.iter().zip(bb).position(|(x, y)| x != y) else {
+        return false;
+    };
+    if i + 1 >= ab.len() || ab[i] == ab[i + 1] {
+        return false;
+    }
+    let mut swapped = ab.to_vec();
+    swapped.swap(i, i + 1);
+    swapped == bb
+}
+
+fn single_insert_or_delete(a: &str, b: &str) -> bool {
+    let (longer, shorter) = if a.len() == b.len() + 1 {
+        (a.as_bytes(), b.as_bytes())
+    } else if b.len() == a.len() + 1 {
+        (b.as_bytes(), a.as_bytes())
+    } else {
+        return false;
+    };
+    let mut i = 0;
+    while i < shorter.len() && longer[i] == shorter[i] {
+        i += 1;
+    }
+    longer[i + 1..] == shorter[i..]
+}
+
+/// 校验一条错拼映射是否合法，防止日志注入任意映射。
+/// - `Fuzzy`：`typed` 与 `intended` 都是合法音节，且确实是一处声母/韵母等价替换；
+/// - 其余修复类：`typed.len() >= 3`，`intended` 是合法音节，编辑距离恰为 1，
+///   且分类（颠倒 / 邻键 / 非邻键 / 增删）与编辑方式一致。
+pub fn is_valid_typo_pair(kind: TypoKind, typed: &str, intended: &str) -> bool {
+    if !all_ascii_lower(typed) || !all_ascii_lower(intended) || typed == intended {
+        return false;
+    }
+    if intended.len() > MAX_SYL || typed.len() > MAX_SYL || syllable_index(intended).is_none() {
+        return false;
+    }
+    if kind.is_fuzzy() {
+        if typed.len() < 2 || !is_syllable(typed) {
+            return false;
+        }
+        let mut tmp = String::new();
+        let mut ok = false;
+        syllable_variants(typed, &mut tmp, &mut |v| {
+            if v == intended {
+                ok = true;
+            }
+        });
+        return ok;
+    }
+    if typed.len() < 3 {
+        return false;
+    }
+    match kind {
+        TypoKind::Transpose => adjacently_swapped(typed, intended),
+        TypoKind::Neighbor | TypoKind::Substitute => {
+            let Some(pos) = hamming_one(typed, intended) else {
+                return false;
+            };
+            let a = typed.as_bytes()[pos];
+            let b = intended.as_bytes()[pos];
+            if kind == TypoKind::Neighbor {
+                keys_adjacent(a, b)
+            } else {
+                !keys_adjacent(a, b)
+            }
+        }
+        TypoKind::InsertDel => single_insert_or_delete(typed, intended),
+        TypoKind::Fuzzy => unreachable!(),
+    }
 }
 
 /// `s` 是否是某个合法音节的前缀——用来区分「用户还没打完」（`nih` 里的 `h`）
@@ -197,6 +406,18 @@ pub fn for_each_variant(
     buf: &mut String,
     f: &mut impl FnMut(&str),
 ) {
+    for_each_variant_with_meta(s, bounds, n, tmp, buf, &mut |v, _, _, _, _| f(v));
+}
+
+/// 同 [`for_each_variant`]，额外回调被替换片段在整串中的位置与目标音节下标。
+pub fn for_each_variant_with_meta(
+    s: &str,
+    bounds: &[usize; 33],
+    n: usize,
+    tmp: &mut String,
+    buf: &mut String,
+    f: &mut impl FnMut(&str, usize, usize, u16, TypoKind),
+) {
     for k in 0..n {
         let start = if k == 0 { 0 } else { bounds[k] };
         let end = bounds[k + 1];
@@ -204,11 +425,12 @@ pub fn for_each_variant(
         let tail = &s[end..];
         let syl = &s[start..end];
         syllable_variants(syl, tmp, &mut |v| {
+            let Some(idx) = syllable_index(v) else { return };
             buf.clear();
             buf.push_str(head);
             buf.push_str(v);
             buf.push_str(tail);
-            f(buf);
+            f(buf, start, end, idx, TypoKind::Fuzzy);
         });
     }
 }
@@ -225,7 +447,18 @@ pub fn for_each_repair(
     buf: &mut String,
     f: &mut impl FnMut(&str),
 ) {
-    for_each_fix(&s[..bad], &s[bad..], false, tmp, buf, f);
+    for_each_repair_with_meta(s, bad, tmp, buf, &mut |v, _, _, _, _| f(v));
+}
+
+/// 同 [`for_each_repair`]，额外回调被替换片段的位置与目标音节下标。
+pub fn for_each_repair_with_meta(
+    s: &str,
+    bad: usize,
+    tmp: &mut String,
+    buf: &mut String,
+    f: &mut impl FnMut(&str, usize, usize, u16, TypoKind),
+) {
+    for_each_fix_with_meta(&s[..bad], &s[bad..], false, bad, tmp, buf, f);
 }
 
 /// 切分成功、但末尾留了残余时的修复：把残余并回上一个音节再找编辑距离 1。
@@ -242,6 +475,18 @@ pub fn for_each_tail_repair(
     buf: &mut String,
     f: &mut impl FnMut(&str),
 ) {
+    for_each_tail_repair_with_meta(s, bounds, n, tmp, buf, &mut |v, _, _, _, _| f(v));
+}
+
+/// 同 [`for_each_tail_repair`]，额外回调被替换片段的位置与目标音节下标。
+pub fn for_each_tail_repair_with_meta(
+    s: &str,
+    bounds: &[usize; 33],
+    n: usize,
+    tmp: &mut String,
+    buf: &mut String,
+    f: &mut impl FnMut(&str, usize, usize, u16, TypoKind),
+) {
     if n == 0 {
         return;
     }
@@ -255,7 +500,7 @@ pub fn for_each_tail_repair(
     if is_syllable_prefix(merged) {
         return;
     }
-    for_each_fix(&s[..start], merged, true, tmp, buf, f);
+    for_each_fix_with_meta(&s[..start], merged, true, start, tmp, buf, f);
 }
 
 /// 用编辑距离 1 的合法音节替换 `tail`，拼上 `head` 后回调。
@@ -263,23 +508,29 @@ pub fn for_each_tail_repair(
 /// `same_len` 为真时只做等长替换（不接受漏打/多打）。用于「残余看起来像还在
 /// 打字」的场景：`nih` 的残余 `h` 是合法前缀，此时若允许删字母，`nih` 会被修成
 /// `ni`→「你」，压过本该出现的「你好」。等长替换只承认「打错了一个键」。
-fn for_each_fix(
+fn for_each_fix_with_meta(
     head: &str,
     tail: &str,
     same_len: bool,
+    base_offset: usize,
     tmp: &mut String,
     buf: &mut String,
-    f: &mut impl FnMut(&str),
+    f: &mut impl FnMut(&str, usize, usize, u16, TypoKind),
 ) {
     if tail.is_empty() || tail.len() > MAX_SYL {
         return;
     }
     let b = tail.as_bytes();
-    let mut emit = |fixed: &str| {
+    let typed_start = base_offset;
+    let typed_end = base_offset + tail.len();
+    let mut emit = |fixed: &str, kind: TypoKind| {
+        let Some(idx) = syllable_index(fixed) else {
+            return;
+        };
         buf.clear();
         buf.push_str(head);
         buf.push_str(fixed);
-        f(buf);
+        f(buf, typed_start, typed_end, idx, kind);
     };
     // 替换一个字母
     for i in 0..b.len() {
@@ -292,7 +543,12 @@ fn for_each_fix(
             tmp.push(c as char);
             tmp.push_str(&tail[i + 1..]);
             if is_syllable(tmp) {
-                emit(tmp);
+                let kind = if keys_adjacent(b[i], c) {
+                    TypoKind::Neighbor
+                } else {
+                    TypoKind::Substitute
+                };
+                emit(tmp, kind);
             }
         }
     }
@@ -305,7 +561,7 @@ fn for_each_fix(
                 tmp.push(c as char);
                 tmp.push_str(&tail[i..]);
                 if is_syllable(tmp) {
-                    emit(tmp);
+                    emit(tmp, TypoKind::InsertDel);
                 }
             }
         }
@@ -316,7 +572,7 @@ fn for_each_fix(
         tmp.push_str(&tail[..i]);
         tmp.push_str(&tail[i + 1..]);
         if is_syllable(tmp) {
-            emit(tmp);
+            emit(tmp, TypoKind::InsertDel);
         }
     }
     // 相邻两个字母颠倒
@@ -330,7 +586,7 @@ fn for_each_fix(
         tmp.push(b[i] as char);
         tmp.push_str(&tail[i + 2..]);
         if is_syllable(tmp) {
-            emit(tmp);
+            emit(tmp, TypoKind::Transpose);
         }
     }
 }
@@ -433,5 +689,112 @@ mod tests {
         for s in ["zhuang", "chuang", "shuang", "er", "yo", "m"] {
             assert!(is_syllable(s), "缺音节 {s}");
         }
+    }
+
+    #[test]
+    fn syllable_index_roundtrip() {
+        assert!(SYLLABLES.len() > 400);
+        for (i, s) in SYLLABLES.iter().enumerate() {
+            let idx = syllable_index(s).expect("表内音节应有下标");
+            assert_eq!(idx as usize, i);
+            assert_eq!(syllable_str(idx), Some(*s));
+        }
+        assert_eq!(syllable_index("not-a-syllable"), None);
+    }
+
+    #[test]
+    fn meta_functions_report_typo_kind_and_offsets() {
+        let mut tmp = String::new();
+        let mut buf = String::new();
+
+        let mut bounds = [0usize; 33];
+        let sp = split("sijian", &mut bounds);
+        let mut found = None;
+        for_each_variant_with_meta(
+            "sijian",
+            &bounds,
+            sp.n,
+            &mut tmp,
+            &mut buf,
+            &mut |fixed, start, end, idx, kind| {
+                if fixed == "shijian" {
+                    found = Some((start, end, syllable_str(idx).unwrap(), kind));
+                }
+            },
+        );
+        assert_eq!(found, Some((0, 2, "shi", TypoKind::Fuzzy)));
+
+        let mut sp = split("nihap", &mut bounds);
+        let mut found = None;
+        for_each_tail_repair_with_meta(
+            "nihap",
+            &bounds,
+            sp.n,
+            &mut tmp,
+            &mut buf,
+            &mut |fixed, start, end, idx, kind| {
+                if fixed == "nihao" {
+                    found = Some((start, end, syllable_str(idx).unwrap(), kind));
+                }
+            },
+        );
+        assert_eq!(found, Some((2, 5, "hao", TypoKind::Neighbor)));
+
+        let mut found = None;
+        for_each_repair_with_meta(
+            "nihap",
+            2,
+            &mut tmp,
+            &mut buf,
+            &mut |fixed, start, end, idx, kind| {
+                if fixed == "nihao" {
+                    found = Some((start, end, syllable_str(idx).unwrap(), kind));
+                }
+            },
+        );
+        assert_eq!(found, Some((2, 5, "hao", TypoKind::Neighbor)));
+
+        sp = split("sahng", &mut bounds);
+        let mut found = None;
+        for_each_tail_repair_with_meta(
+            "sahng",
+            &bounds,
+            sp.n,
+            &mut tmp,
+            &mut buf,
+            &mut |fixed, start, end, idx, kind| {
+                if fixed == "shang" {
+                    found = Some((start, end, syllable_str(idx).unwrap(), kind));
+                }
+            },
+        );
+        assert_eq!(found, Some((0, 5, "shang", TypoKind::Transpose)));
+    }
+
+    #[test]
+    fn typo_pair_validation_accepts_known_and_rejects_garbage() {
+        assert!(is_valid_typo_pair(TypoKind::Fuzzy, "si", "shi"));
+        assert!(!is_valid_typo_pair(TypoKind::Fuzzy, "si", "zi"));
+        assert!(is_valid_typo_pair(TypoKind::Neighbor, "hap", "hao"));
+        assert!(!is_valid_typo_pair(TypoKind::Neighbor, "hap", "han"));
+        assert!(is_valid_typo_pair(TypoKind::Substitute, "hap", "han"));
+        assert!(is_valid_typo_pair(TypoKind::Transpose, "sahng", "shang"));
+        assert!(is_valid_typo_pair(TypoKind::InsertDel, "hng", "hang"));
+
+        // 双字母修复、非音节目标、相同串、脏字符一律拒绝
+        assert!(!is_valid_typo_pair(TypoKind::Neighbor, "nh", "ni"));
+        assert!(!is_valid_typo_pair(TypoKind::Neighbor, "hxp", "hao"));
+        assert!(!is_valid_typo_pair(TypoKind::Neighbor, "hao", "hao"));
+        assert!(!is_valid_typo_pair(TypoKind::Neighbor, "hAp", "hao"));
+        assert!(!is_valid_typo_pair(TypoKind::Fuzzy, "si", "sh1"));
+    }
+
+    #[test]
+    fn single_syllable_detection_matches_engine_rule() {
+        assert!(is_single_syllable_input("si"));
+        assert!(is_single_syllable_input("zhong"));
+        assert!(!is_single_syllable_input("nihao"));
+        assert!(!is_single_syllable_input("zhon"));
+        assert!(!is_single_syllable_input(""));
     }
 }

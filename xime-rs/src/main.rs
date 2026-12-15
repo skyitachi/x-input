@@ -323,6 +323,33 @@ fn main() {
         );
         return;
     }
+    if args.iter().any(|a| a == "--clear-typos") {
+        learning::init();
+        let ok = learning::clear_typos();
+        println!(
+            "{}",
+            if ok {
+                "错拼学习与抑制记录已清空"
+            } else {
+                "清空失败：没有可写的状态目录"
+            }
+        );
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--unsuppress-typo") {
+        let Some(input) = args.get(i + 1) else {
+            eprintln!("xime: --unsuppress-typo 需要输入串");
+            std::process::exit(2);
+        };
+        learning::init();
+        if learning::unsuppress_typo(input) {
+            println!("已写入解除抑制墓碑：{input}");
+        } else {
+            eprintln!("写入失败：输入串必须为 2~32 位小写拼音");
+            std::process::exit(2);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--history") {
         learning::init();
         let all = learning::top(usize::MAX);
@@ -332,26 +359,28 @@ fn main() {
         }
         if all.is_empty() {
             println!("  （还没有记录。上屏几个词再看。）");
-            return;
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        for (i, (text, count, last)) in all.iter().take(20).enumerate() {
-            let days = now.saturating_sub(*last) / 86_400;
-            let when = if days == 0 {
-                "今天".to_string()
-            } else {
-                format!("{days} 天前")
-            };
-            println!("{:>2}. {:>6} 次  {when:<8} {text}", i + 1, count);
-        }
-        if all.len() > 20 {
-            println!("  …… 另有 {} 条", all.len() - 20);
+        } else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            for (i, (text, count, last)) in all.iter().take(20).enumerate() {
+                let days = now.saturating_sub(*last) / 86_400;
+                let when = if days == 0 {
+                    "今天".to_string()
+                } else {
+                    format!("{days} 天前")
+                };
+                println!("{:>2}. {:>6} 次  {when:<8} {text}", i + 1, count);
+            }
+            if all.len() > 20 {
+                println!("  …… 另有 {} 条", all.len() - 20);
+            }
         }
         let (uw, bg, tg) = learning::summary();
+        let (typo_pairs, typo_suppressed) = learning::typo_summary();
         println!("用户词 {uw} 条，个人 bigram {bg} 条，个人 trigram {tg} 条");
+        println!("错拼对 {typo_pairs} 条，原样抑制 {typo_suppressed} 条");
         return;
     }
 
