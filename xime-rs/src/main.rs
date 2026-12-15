@@ -12,7 +12,7 @@ mod x11_popup;
 
 // 核心引擎已迁入 xime-core；桥接回 crate 根，保持主包内既有 `crate::*` 引用零改动。
 pub(crate) use xime_core::{
-    app_mode, config, data, dict, emoji, emoji_vec, en, engine, font, history, keymap, popup, render,
+    app_mode, config, data, dict, emoji, emoji_vec, en, engine, font, keymap, learning, popup, render,
     session, zh,
 };
 
@@ -267,13 +267,56 @@ fn main() {
         app_hooks::uninstall();
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--add-word") {
+        let Some(key) = args.get(i + 1) else {
+            eprintln!("xime: --add-word 需要 KEY 和 VALUE");
+            std::process::exit(2);
+        };
+        let Some(value) = args.get(i + 2) else {
+            eprintln!("xime: --add-word 需要 KEY 和 VALUE");
+            std::process::exit(2);
+        };
+        let weight = args
+            .get(i + 3)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(learning::DEFAULT_USER_WEIGHT);
+        learning::init();
+        if learning::record_user_word(key, value, weight) {
+            println!("已写入用户词：{key} -> {value}（权重 {weight}）");
+        } else {
+            eprintln!("写入失败：KEY 必须是小写拼音，VALUE 不能为空");
+            std::process::exit(2);
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--del-word") {
+        let Some(key) = args.get(i + 1) else {
+            eprintln!("xime: --del-word 需要 KEY 和 VALUE");
+            std::process::exit(2);
+        };
+        let Some(value) = args.get(i + 2) else {
+            eprintln!("xime: --del-word 需要 KEY 和 VALUE");
+            std::process::exit(2);
+        };
+        learning::init();
+        let existed = learning::delete_user_word(key, value);
+        println!(
+            "{}",
+            if existed {
+                format!("已删除用户词：{key} -> {value}")
+            } else {
+                format!("日志里没有该用户词（仍已记录删除墓碑）：{key} -> {value}")
+            }
+        );
+        return;
+    }
     if args.iter().any(|a| a == "--clear-history") {
-        history::init();
-        let ok = history::clear();
+        learning::init();
+        let ok = learning::clear();
         println!(
             "{}",
             if ok {
-                "上屏历史已清空"
+                "学习日志已清空"
             } else {
                 "清空失败：没有可写的状态目录"
             }
@@ -281,11 +324,11 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--history") {
-        history::init();
-        let all = history::top(usize::MAX);
-        match history::path() {
-            Some(p) => println!("上屏历史 {}（{} 条）", p.display(), all.len()),
-            None => println!("上屏历史（找不到 XDG_STATE_HOME / HOME）"),
+        learning::init();
+        let all = learning::top(usize::MAX);
+        match learning::path() {
+            Some(p) => println!("学习日志 {}（{} 条选词）", p.display(), all.len()),
+            None => println!("学习日志（找不到 XDG_STATE_HOME / HOME）"),
         }
         if all.is_empty() {
             println!("  （还没有记录。上屏几个词再看。）");
@@ -307,11 +350,13 @@ fn main() {
         if all.len() > 20 {
             println!("  …… 另有 {} 条", all.len() - 20);
         }
+        let (uw, bg, tg) = learning::summary();
+        println!("用户词 {uw} 条，个人 bigram {bg} 条，个人 trigram {tg} 条");
         return;
     }
 
-    // 两个前端都要加载历史：Wayland 侧供候选提频，DBus 侧同理。
-    history::init();
+    // 两个前端都要加载学习日志：Wayland 侧供候选提频/个人上下文，DBus 侧同理。
+    learning::init();
 
     if args.iter().any(|a| a == "--bench") {
         cli::bench(variant);

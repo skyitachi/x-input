@@ -409,7 +409,7 @@ impl Engine {
         // emoji 用的是 1e6 的哨兵代价，不参与这套按 log10 算的排序。
         // 加成上限 MAX_BOOST=0.35，而词频差一个数量级是 1.0，所以它只能
         // 在「本来就不相上下」的候选之间翻个面，压不过词库的人工提频。
-        crate::history::rerank(&mut self.cands, &mut self.cost);
+        crate::learning::rerank(&self.input, &mut self.cands, &mut self.cost);
 
         // 拼音命中的 emoji 插在第一页末尾。插队位置固定在 EMOJI_SLOT，
         // 而不是直接 append：词候选动辄二三十条，append 等于把它们埋到第

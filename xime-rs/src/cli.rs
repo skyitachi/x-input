@@ -60,6 +60,8 @@ pub(crate) fn usage() {
     println!("                      Firefox / Chromium 只认 IBus；需要 ibus-daemon 在跑");
     println!("  --query 拼音        打印该拼音串的候选与解码代价（调参用）");
     println!("  --render-test PATH [拼音] [页码]  把候选窗渲染成 BMP（可用 --popup/--theme 预览各形态）");
+    println!("  --add-word KEY VALUE [WEIGHT]  写入用户词到学习日志（KEY 为不带声调的拼音）");
+    println!("  --del-word KEY VALUE           从学习日志删除用户词");
     println!("  --ui-probe PATH [拼音] [scale] [页码]  用 Slint 软件渲染器画候选条写 BMP（可指定缩放/页码）");
     println!("  --osd-probe PATH [标签] [scale]  同上，画中英切换提示（默认「EN」）");
     println!("  --popup-x11-test [x,y] ['候选|候选']  把 X11 自绘候选窗贴到指定位置亮 8 秒（不接 DBus）");

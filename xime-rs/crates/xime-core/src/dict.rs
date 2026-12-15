@@ -318,6 +318,10 @@ pub fn exact_into(p: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>) {
             push_hit(out, cap, Hit { val: u.val, freq: u.freq, key_len: plen, keep: true, val_id: u32::MAX });
         }
     }
+    // 学习日志里的用户词（journal U/D 与回放结果）；词形是 intern 的 'static
+    crate::learning::user_words_exact(p, |val, freq, key_len| {
+        push_hit(out, cap, Hit { val, freq, key_len, keep: true, val_id: u32::MAX });
+    });
 }
 
 /// 前缀查表（复用调用方缓冲）
@@ -359,6 +363,9 @@ pub fn prefix_into(p: &str, max_extra: usize, cap: usize, variant: Variant, out:
             push_hit(out, cap, Hit { val: u.val, freq: u.freq, key_len: kl, keep: true, val_id: u32::MAX });
         }
     }
+    crate::learning::user_words_prefix(p, max_extra, |val, freq, key_len| {
+        push_hit(out, cap, Hit { val, freq, key_len, keep: true, val_id: u32::MAX });
+    });
 }
 
 /// 简拼（复用调用方缓冲）

@@ -631,7 +631,7 @@ pub fn key_zh_with(
         match keyval {
             // 空格：提交当前页首候选
             KS_SPACE => {
-                let text = pick(st.page * page_size, &st.engine.cands)
+                let text = pick_for(&st.engine.input, st.page * page_size, &st.engine.cands)
                     .unwrap_or_else(|| st.engine.input.clone());
                 st.engine.reset();
                 st.page = 0;
@@ -646,7 +646,7 @@ pub fn key_zh_with(
                 let text = if enter_raw {
                     st.engine.input.clone()
                 } else {
-                    pick(st.page * page_size, &st.engine.cands)
+                    pick_for(&st.engine.input, st.page * page_size, &st.engine.cands)
                         .unwrap_or_else(|| st.engine.input.clone())
                 };
                 st.engine.reset();
@@ -700,7 +700,7 @@ pub fn key_zh_with(
                 let in_page = (keyval - 0x31) as usize;
                 let idx = st.page * page_size + in_page;
                 if in_page < page_size {
-                    if let Some(w) = pick(idx, &st.engine.cands) {
+                    if let Some(w) = pick_for(&st.engine.input, idx, &st.engine.cands) {
                         st.engine.reset();
                         st.page = 0;
                         return Outcome {
@@ -733,7 +733,7 @@ pub fn key_zh_with(
     // 这里不会被误判成标点。
     if let Some(p) = punct_of(keyval) {
         let cand = if composing {
-            pick(st.page * page_size, &st.engine.cands)
+            pick_for(&st.engine.input, st.page * page_size, &st.engine.cands)
                 .unwrap_or_else(|| st.engine.input.clone())
         } else {
             String::new()
@@ -801,7 +801,8 @@ pub fn key_en_with(st: &mut CtxInner, keyval: u32, state: u32, cap: usize) -> Ou
             0x31..=0x39 => {
                 let idx = (keyval - 0x31) as usize;
                 if idx < cap {
-                    if let Some(w) = pick(idx, &st.en.cands) {
+                    let key = st.en.raw();
+                    if let Some(w) = pick_for(&key, idx, &st.en.cands) {
                         st.en.reset();
                         st.page = 0;
                         return Outcome {
@@ -841,7 +842,7 @@ pub fn commit_current(st: &mut CtxInner, chinese: bool, page_size: usize) -> Opt
         } else {
             None
         }
-    } else if let Some(s) = pick(st.page * page_size, &st.engine.cands) {
+    } else if let Some(s) = pick_for(&st.engine.input, st.page * page_size, &st.engine.cands) {
         Some(s)
     } else if st.engine.active() {
         Some(st.engine.input.clone())
@@ -855,11 +856,14 @@ pub fn commit_current(st: &mut CtxInner, chinese: bool, page_size: usize) -> Opt
 }
 
 pub fn pick(idx: usize, cands: &[String]) -> Option<String> {
+    pick_for("", idx, cands)
+}
+
+/// 带拼音上下文的选词：所有上屏路径都收敛在这里，写一条学习日志。
+/// 放在这里而不是各调用点：漏一个调用点就是「某些词永远学不到」。
+pub fn pick_for(key: &str, idx: usize, cands: &[String]) -> Option<String> {
     let w = cands.get(idx)?.clone();
-    // 所有上屏路径（空格/数字键/回车/DBus 选词）都收敛在这里，记一次历史。
-    // 放在 pick 而不是各调用点：漏一个调用点就是「某些词永远学不到」，
-    // 这种 bug 不会报错，只会让人怀疑「怎么总是不按我习惯排」。
-    crate::history::record(&w);
+    crate::learning::record_pick(key, &w);
     Some(w)
 }
 
@@ -916,7 +920,7 @@ fn commit_upper(st: &mut CtxInner, c: char) -> Outcome {
 
 pub fn commit_upper_with(st: &mut CtxInner, c: char, page_size: usize) -> Outcome {
     let head = if st.engine.active() {
-        pick(st.page * page_size, &st.engine.cands).unwrap_or_else(|| st.engine.input.clone())
+        pick_for(&st.engine.input, st.page * page_size, &st.engine.cands).unwrap_or_else(|| st.engine.input.clone())
     } else {
         String::new()
     };
