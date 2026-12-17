@@ -118,6 +118,7 @@ fn e2e_worker() {
         "typo_accept" => worker_typo_accept(),
         "typo_reject" => worker_typo_reject(),
         "typo_suppress" => worker_typo_suppress(),
+        "typo_suppress_twice" => worker_typo_suppress_twice(),
         "typo_verify_pairs" => worker_typo_verify_pairs(),
         "typo_off" => worker_typo_off(),
         "typo_shadow" => worker_typo_shadow(),
@@ -306,6 +307,51 @@ fn worker_typo_suppress() {
     let journal = fs::read_to_string(learning::path().unwrap()).unwrap();
     assert!(journal.lines().any(|line| line.starts_with("S\t")));
     assert!(!journal.lines().any(|line| line.starts_with("P\t")));
+}
+
+fn worker_typo_suppress_twice() {
+    learning::init();
+    let first = engine_for("shabg");
+    assert!(first.has_typo_candidate(), "首次输入应有纠错候选");
+    assert_eq!(session::raw_commit_engine(&first), "shabg");
+
+    let second = engine_for("shabg");
+    assert!(
+        !second.has_typo_candidate(),
+        "第一次原样提交后纠错候选应被抑制"
+    );
+    assert_eq!(session::raw_commit_engine(&second), "shabg");
+
+    let journal = fs::read_to_string(learning::path().unwrap()).unwrap();
+    let s_lines = journal
+        .lines()
+        .filter(|line| line.starts_with("S\t"))
+        .count();
+    assert_eq!(
+        s_lines, 2,
+        "第二次原样提交也应写 S 以累计抑制次数: {journal}"
+    );
+
+    // 两次原样提交后即使过了单次 TTL（90 天），重放日志仍应保持抑制。
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    learning::eval_set_now(Some(base + 200 * 86_400));
+    learning::eval_reload();
+    assert!(
+        learning::is_typo_suppressed("shabg"),
+        "≥2 次原样提交应在 200 天后仍保持抑制"
+    );
+    assert!(
+        !engine_for("shabg").has_typo_candidate(),
+        "重放后 shabg 不应再产生纠错候选"
+    );
+    // 未抑制的邻近输入不受影响
+    assert!(
+        engine_for("lanfang").has_typo_candidate(),
+        "其他输入仍应正常产生纠错候选"
+    );
 }
 
 fn worker_typo_verify_pairs() {
@@ -644,6 +690,26 @@ fn typo_suppress_blocks_future_corrections() {
     let journal = fs::read_to_string(tmp.journal()).unwrap();
     assert!(journal.contains("\tS\t") || journal.lines().any(|l| l.starts_with("S\t")));
     assert!(!journal.lines().any(|l| l.starts_with("P\t")), "{journal}");
+}
+
+#[test]
+fn typo_suppress_twice_becomes_permanent() {
+    let tmp = TempDir::new("typo_suppress_twice");
+    run_worker(
+        tmp.path(),
+        "typo_suppress_twice",
+        &[],
+        "typo_suppress_twice_becomes_permanent",
+    );
+    let journal = fs::read_to_string(tmp.journal()).unwrap();
+    assert_eq!(
+        journal
+            .lines()
+            .filter(|line| line.starts_with("S\t"))
+            .count(),
+        2,
+        "{journal}"
+    );
 }
 
 #[test]
