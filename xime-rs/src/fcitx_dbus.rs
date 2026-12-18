@@ -556,7 +556,17 @@ impl InputContext {
                         snap.sel
                     );
                 }
-                popup.show(rect, &snap.cands, snap.sel, mode);
+                let frame = crate::popup::CandidateFrame {
+                    preedit: snap.preedit.clone(),
+                    cands: snap.cands.clone(),
+                    selected: snap.sel,
+                    page_index: snap.page,
+                    page_count: snap.page_count,
+                    has_prev: snap.has_prev,
+                    has_next: snap.has_next,
+                    mode,
+                };
+                popup.show_frame(rect, &frame);
             }
             return;
         }

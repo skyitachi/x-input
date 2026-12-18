@@ -99,7 +99,24 @@ pub const MODE_OSD_MS: u64 = 900;
 /// 自绘候选窗的后端。DBus 前端在 Wayland 会话下用 layer-shell overlay，
 /// X11 会话下用 override-redirect 窗口——两者接口一致，由启动时探测决定用哪个。
 pub trait PopupSink: Send + Sync {
-    fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: crate::popup::Mode);
+    /// 显示一帧统一候选/提示帧（含拼音首行与分页信息）
+    fn show_frame(&self, rect: (i32, i32, i32, i32), frame: &crate::popup::CandidateFrame);
+
+    /// 旧接口默认转发：把「候选 + 选中项 + 模式」组装成最小 CandidateFrame。
+    fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: crate::popup::Mode) {
+        let frame = crate::popup::CandidateFrame {
+            preedit: String::new(),
+            cands: cands.to_vec(),
+            selected: sel,
+            page_index: 0,
+            page_count: 1,
+            has_prev: false,
+            has_next: false,
+            mode,
+        };
+        self.show_frame(rect, &frame);
+    }
+
     fn hide(&self);
     /// 后端标识，写进日志与 `--status`，排查「候选窗到底由谁画」
     fn backend(&self) -> &'static str;
@@ -528,6 +545,10 @@ pub struct Snapshot {
     pub sel: usize,
     pub has_prev: bool,
     pub has_next: bool,
+    /// 当前页码（从 0 开始）
+    pub page: usize,
+    /// 总页数（至少 1）
+    pub page_count: usize,
 }
 
 impl Snapshot {
@@ -538,6 +559,8 @@ impl Snapshot {
             sel: 0,
             has_prev: false,
             has_next: false,
+            page: 0,
+            page_count: 1,
         }
     }
 }
@@ -929,24 +952,38 @@ pub fn snapshot(st: &CtxInner) -> Snapshot {
 }
 
 pub fn snapshot_with(st: &CtxInner, page_size: usize) -> Snapshot {
+    let page_size = page_size.max(1);
     if st.engine.active() {
         let total = st.engine.cands.len();
         let (start, end) = page_range(total, st.page, page_size);
+        let page_count = total.div_ceil(page_size).max(1);
+        // 拼音优先取引擎的 preedit（异常情况下为空则回退 input）
+        let preedit = if !st.engine.preedit.is_empty() {
+            st.engine.preedit.clone()
+        } else {
+            st.engine.input.clone()
+        };
         return Snapshot {
-            preedit: st.engine.input.clone(),
+            preedit,
             cands: st.engine.cands[start..end].to_vec(),
             sel: 0,
             has_prev: st.page > 0,
             has_next: end < total,
+            page: st.page,
+            page_count,
         };
     }
     if st.en.active() {
+        let total = st.en.cands.len();
+        let page_count = total.div_ceil(page_size).max(1);
         return Snapshot {
             preedit: st.en.preedit().to_string(),
             cands: st.en.cands.clone(),
             sel: 0,
             has_prev: false,
             has_next: false,
+            page: 0,
+            page_count,
         };
     }
     Snapshot::empty()
@@ -1178,7 +1215,7 @@ mod tests {
     struct FakeSink(AtomicUsize);
 
     impl PopupSink for FakeSink {
-        fn show(&self, _r: (i32, i32, i32, i32), _c: &[String], _s: usize, _m: crate::popup::Mode) {}
+        fn show_frame(&self, _r: (i32, i32, i32, i32), _f: &crate::popup::CandidateFrame) {}
         fn hide(&self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
@@ -1236,9 +1273,9 @@ mod tests {
     }
 
     impl PopupSink for RecSink {
-        fn show(&self, _r: (i32, i32, i32, i32), _c: &[String], _s: usize, m: crate::popup::Mode) {
+        fn show_frame(&self, _r: (i32, i32, i32, i32), f: &crate::popup::CandidateFrame) {
             self.shows.fetch_add(1, Ordering::SeqCst);
-            if m == crate::popup::Mode::Osd {
+            if f.mode == crate::popup::Mode::Osd {
                 self.osd_shows.fetch_add(1, Ordering::SeqCst);
             }
         }

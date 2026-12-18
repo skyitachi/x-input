@@ -34,9 +34,9 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::protocol::Event;
 
 use crate::config::{self, ConfigStore};
-use crate::popup::{self, Mode, Style};
+use crate::popup::{self, CandidateFrame, Mode, ShadowInsets, Style};
 use crate::render::Canvas;
-use crate::ui_slint::SharedSlint;
+use crate::ui_slint::{shadow_window_pos_scaled, SharedSlint};
 
 /// 候选条与光标行的间距：2px 时中文字形的下伸部分会被候选条压住，
 /// 详情见 `layer_popup::GAP` 的注释。
@@ -57,9 +57,7 @@ enum Cmd {
     Show {
         /// 光标矩形（根窗口坐标）：x, y, w, h
         rect: (i32, i32, i32, i32),
-        cands: Vec<String>,
-        sel: usize,
-        mode: Mode,
+        frame: CandidateFrame,
     },
     Hide,
 }
@@ -105,8 +103,20 @@ impl Popup {
         ))
     }
 
+    /// 显示一帧统一候选/提示帧。
+    pub fn show_frame(&self, rect: (i32, i32, i32, i32), frame: &CandidateFrame) {
+        let _ = self.tx.send(Cmd::Show { rect, frame: frame.clone() });
+    }
+
+    /// 兼容旧探针/调用方的候选显示入口。
     pub fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
-        let _ = self.tx.send(Cmd::Show { rect, cands: cands.to_vec(), sel, mode });
+        let frame = CandidateFrame {
+            cands: cands.to_vec(),
+            selected: sel,
+            mode,
+            ..CandidateFrame::default()
+        };
+        self.show_frame(rect, &frame);
     }
 
     pub fn hide(&self) {
@@ -115,8 +125,8 @@ impl Popup {
 }
 
 impl crate::session::PopupSink for Popup {
-    fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
-        Popup::show(self, rect, cands, sel, mode);
+    fn show_frame(&self, rect: (i32, i32, i32, i32), frame: &CandidateFrame) {
+        Popup::show_frame(self, rect, frame);
     }
 
     fn hide(&self) {
@@ -268,8 +278,8 @@ impl Win {
                 }
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Cmd::Show { rect, cands, sel, mode }) => {
-                    let _ = self.show(rect, cands, sel, mode);
+                Ok(Cmd::Show { rect, frame }) => {
+                    let _ = self.show(rect, frame);
                 }
                 Ok(Cmd::Hide) => {
                     let _ = self.hide();
@@ -283,23 +293,26 @@ impl Win {
     fn show(
         &mut self,
         rect: (i32, i32, i32, i32),
-        cands: Vec<String>,
-        sel: usize,
-        mode: Mode,
+        frame: CandidateFrame,
     ) -> Result<(), String> {
-        if cands.is_empty() {
+        if frame.cands.is_empty() {
             return self.hide();
         }
         self.config.maybe_reload();
         let style = self.config.style();
         let trace = std::env::var_os("XIME_POPUP_TRACE").is_some();
         // 屏幕装不下就少显示几条：从尾部砍，但保证选中项一定在
-        let mut shown: Vec<String> = cands.iter().take(MAX_ITEMS).cloned().collect();
-        let (mut w, mut h) = self.measure(&shown, mode, &style);
+        let mut shown = frame;
+        if shown.cands.len() > MAX_ITEMS {
+            shown.cands.truncate(MAX_ITEMS);
+            shown.selected = shown.selected.min(MAX_ITEMS - 1);
+        }
+        let mode = shown.mode;
+        let (mut w, mut h) = self.measure(&shown, &style);
         let max_w = self.screen_w - EDGE * 2;
-        while shown.len() > 1 && w > max_w && shown.len() > sel + 1 {
-            shown.pop();
-            let (nw, nh) = self.measure(&shown, mode, &style);
+        while shown.cands.len() > 1 && w > max_w && shown.cands.len() > shown.selected + 1 {
+            shown.cands.pop();
+            let (nw, nh) = self.measure(&shown, &style);
             w = nw;
             h = nh;
         }
@@ -308,39 +321,48 @@ impl Win {
         }
 
         // 两条路径都产出 ARGB8888 的像素数组，尺寸也都在这里最终确定。
+        let mut insets = ShadowInsets::ZERO;
         let rendered = match self.ui.as_ref() {
             Some(ui) => {
                 // 切换提示走 .slint 的 osd 分支，不参与下面那轮「按真实宽度砍候选」：
                 // 提示只有一个标签，砍无可砍。
                 if mode == Mode::Osd {
-                    ui.render_osd(
-                        shown.first().map(String::as_str).unwrap_or(""),
+                    match ui.render_osd(
+                        shown.cands.first().map(String::as_str).unwrap_or(""),
                         self.scale,
                         &style,
-                    )
+                    ) {
+                        Some((rw, rh, pixels, shadow)) => {
+                            insets = shadow;
+                            Some((rw, rh, pixels))
+                        }
+                        None => None,
+                    }
                 } else {
                     // 上面那轮裁剪用的是 Canvas 度量（atlas 18px 定宽），Slint 走系统字体、
                     // 还可能带 scale，实际宽度与估算并不一致——2x 下 6 条长候选实测画到
                     // 3236px，比 2560 的屏幕还宽，右侧直接被推出屏外。所以画完必须按**真实**
                     // 宽度再裁一次：从尾部丢候选重画，保证选中项还在。
-                    let mut n = shown.len();
-                    let Some((mut rw, mut rh, mut pixels)) =
-                        ui.render(&shown, false, false, self.scale, &style)
+                    let mut n = shown.cands.len();
+                    let Some((mut rw, mut rh, mut pixels, mut shadow)) =
+                        ui.render_frame(&shown, self.scale, &style)
                     else {
                         return self.hide();
                     };
-                    while rw > max_w && n > 1 && n > sel + 1 {
+                    while rw > max_w && n > 1 && n > shown.selected + 1 {
                         n -= 1;
-                        shown.truncate(n);
-                        let Some((w2, h2, p2)) =
-                            ui.render(&shown, false, false, self.scale, &style)
+                        shown.cands.truncate(n);
+                        let Some((w2, h2, p2, s2)) =
+                            ui.render_frame(&shown, self.scale, &style)
                         else {
                             return self.hide();
                         };
                         rw = w2;
                         rh = h2;
                         pixels = p2;
+                        shadow = s2;
                     }
+                    insets = shadow;
                     if trace {
                         eprintln!("xime-dbus: [popup] slint 渲染 {rw}x{rh}（上限 {max_w}）");
                     }
@@ -361,8 +383,9 @@ impl Win {
             // --legacy-ui、Slint 初始化失败或渲染线程退出：退回手写 Canvas
             None => {
                 let mut canvas = Canvas::new(w, h);
-                popup::paint(&mut canvas, &shown, &style, mode);
+                popup::paint(&mut canvas, &shown.cands, &style, mode);
                 self.pixels = canvas.px;
+                insets = ShadowInsets::ZERO;
             }
         }
         self.size = (w as u16, h as u16);
@@ -375,8 +398,10 @@ impl Win {
             // 光标贴着屏幕底部：翻到光标上方
             y = cy - h - GAP;
         }
-        x = x.clamp(0, (self.screen_w - w).max(0));
-        y = y.clamp(0, (self.screen_h - h).max(0));
+        // 阴影缓冲左上角多出 (left, top) 留白：坐标向左上补偿让卡片本体贴齐光标
+        let (wx, wy) = shadow_window_pos_scaled(x, y, insets, self.scale);
+        x = wx.clamp(0, (self.screen_w - w).max(0));
+        y = wy.clamp(0, (self.screen_h - h).max(0));
 
         self.conn
             .configure_window(
@@ -406,16 +431,16 @@ impl Win {
         Ok(())
     }
 
-    fn measure(&self, cands: &[String], mode: Mode, style: &Style) -> (i32, i32) {
+    fn measure(&self, frame: &CandidateFrame, style: &Style) -> (i32, i32) {
         let probe = Canvas::new(1, 1);
-        if mode == Mode::Osd {
+        if frame.mode == Mode::Osd {
             return popup::measure_osd(
                 &probe,
-                cands.first().map(String::as_str).unwrap_or(""),
+                frame.cands.first().map(String::as_str).unwrap_or(""),
                 style,
             );
         }
-        popup::measure(&probe, cands, style)
+        popup::measure(&probe, &frame.cands, style)
     }
 
     /// 把 `pixels` 送上屏。按 `max_request_bytes` 分横条投递，避免请求超长

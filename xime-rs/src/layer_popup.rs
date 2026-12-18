@@ -25,10 +25,10 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{self, ConfigStore};
-use crate::popup::{self, Mode, Style};
+use crate::popup::{self, CandidateFrame, Mode, ShadowInsets, Style};
 use crate::proto;
 use crate::render::Canvas;
-use crate::ui_slint::SharedSlint;
+use crate::ui_slint::{shadow_window_pos, SharedSlint};
 use crate::wire::{Conn, Incoming, DISPLAY_ID};
 
 /// 候选条与光标行之间的垂直间距。
@@ -43,8 +43,6 @@ const GAP: i32 = 6;
 /// 有的客户端（GTK/Chromium 那条路）上报 `h=1` 甚至 `0`，若直接拿来做
 /// 「光标底边」，候选条会正好落在字行上。不足一行时按一行算。
 const MIN_CURSOR_H: i32 = 16;
-/// 一条横排最多展示几条
-const MAX_ITEMS: usize = 9;
 /// 与屏幕边缘至少留这么多
 const EDGE: i32 = 8;
 /// 命名空间：`hyprctl layers` / `swaymsg -t get_tree` 里能一眼认出是谁
@@ -58,9 +56,7 @@ enum Cmd {
     Show {
         /// 光标矩形（全局坐标）：x, y, w, h
         rect: (i32, i32, i32, i32),
-        cands: Vec<String>,
-        sel: usize,
-        mode: Mode,
+        frame: CandidateFrame,
     },
     Hide,
 }
@@ -137,8 +133,20 @@ impl Popup {
         ))
     }
 
+    /// 显示一帧统一候选/提示帧。
+    pub fn show_frame(&self, rect: (i32, i32, i32, i32), frame: &CandidateFrame) {
+        let _ = self.tx.send(Cmd::Show { rect, frame: frame.clone() });
+    }
+
+    /// 兼容旧探针/调用方的候选显示入口。
     pub fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
-        let _ = self.tx.send(Cmd::Show { rect, cands: cands.to_vec(), sel, mode });
+        let frame = CandidateFrame {
+            cands: cands.to_vec(),
+            selected: sel,
+            mode,
+            ..CandidateFrame::default()
+        };
+        self.show_frame(rect, &frame);
     }
 
     pub fn hide(&self) {
@@ -147,8 +155,8 @@ impl Popup {
 }
 
 impl crate::session::PopupSink for Popup {
-    fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
-        Popup::show(self, rect, cands, sel, mode);
+    fn show_frame(&self, rect: (i32, i32, i32, i32), frame: &CandidateFrame) {
+        Popup::show_frame(self, rect, frame);
     }
 
     fn hide(&self) {
@@ -360,8 +368,8 @@ impl Win {
                 }
             }
             match rx.recv_timeout(Duration::from_millis(1)) {
-                Ok(Cmd::Show { rect, cands, sel, mode }) => {
-                    if let Err(e) = self.show(rect, cands, sel, mode) {
+                Ok(Cmd::Show { rect, frame }) => {
+                    if let Err(e) = self.show(rect, frame) {
                         eprintln!("xime-dbus: layer 候选窗显示失败: {e}");
                     }
                 }
@@ -459,14 +467,8 @@ impl Win {
         Ok(())
     }
 
-    fn show(
-        &mut self,
-        rect: (i32, i32, i32, i32),
-        cands: Vec<String>,
-        sel: usize,
-        mode: Mode,
-    ) -> Result<(), String> {
-        if cands.is_empty() {
+    fn show(&mut self, rect: (i32, i32, i32, i32), frame: CandidateFrame) -> Result<(), String> {
+        if frame.cands.is_empty() {
             return self.hide();
         }
         let out_idx = self.pick_output(rect);
@@ -475,14 +477,15 @@ impl Win {
         let max_w = (out.w.max(1) - EDGE * 2) * scale;
 
         // 屏幕装不下就少显示几条：从尾部砍，但保证选中项一定在
-        let mut shown: Vec<String> = cands.iter().take(MAX_ITEMS).cloned().collect();
-        let (mut pw, mut ph, mut pixels) = self.render(&shown, scale, mode);
-        while shown.len() > 1 && pw > max_w && shown.len() > sel + 1 {
-            shown.pop();
-            let r = self.render(&shown, scale, mode);
+        let mut shown = frame;
+        let (mut pw, mut ph, mut pixels, mut insets) = self.render(&shown, scale);
+        while shown.cands.len() > 1 && pw > max_w && shown.cands.len() > shown.selected + 1 {
+            shown.cands.pop();
+            let r = self.render(&shown, scale);
             pw = r.0;
             ph = r.1;
             pixels = r.2;
+            insets = r.3;
         }
         if pw <= 0 || ph <= 0 {
             return self.hide();
@@ -491,7 +494,7 @@ impl Win {
         let lh = ((ph + scale - 1) / scale).max(1);
         if std::env::var_os("XIME_DIAG_UI").is_some() {
             eprintln!(
-                "xime-dbus: [diag] layer show rect={rect:?} out={}x{}@{},{} scale={scale} px={pw}x{ph} logical={lw}x{lh}",
+                "xime-dbus: [diag] layer show rect={rect:?} out={}x{}@{},{} scale={scale} px={pw}x{ph} logical={lw}x{lh} insets={insets:?}",
                 out.w, out.h, out.x, out.y
             );
         }
@@ -506,8 +509,10 @@ impl Win {
         if y + lh > out.h - EDGE {
             y = ly - lh - GAP; // 光标贴着底部：翻到上方
         }
-        x = x.clamp(0, (out.w - lw).max(0));
-        y = y.clamp(0, (out.h - lh).max(0));
+        // 阴影缓冲左上角多出 (left, top) 留白：窗口坐标向左上补偿让卡片本体贴齐
+        let (wx, wy) = shadow_window_pos(x, y, insets);
+        x = wx.clamp(0, (out.w - lw).max(0));
+        y = wy.clamp(0, (out.h - lh).max(0));
 
         self.ensure_surface(out_idx, lw, lh)?;
         self.pending = Some(Frame { x, y, lw, lh, pw, ph, scale, pixels });
@@ -642,40 +647,44 @@ impl Win {
         out.scale.max(1)
     }
 
-    /// 画一帧，返回（物理宽、物理高、ARGB8888 像素）
-    fn render(&mut self, shown: &[String], scale: i32, mode: Mode) -> (i32, i32, Vec<u32>) {
+    /// 画一帧，返回（物理宽、物理高、ARGB8888 像素、阴影逻辑留白）
+    fn render(
+        &mut self,
+        frame: &CandidateFrame,
+        scale: i32,
+    ) -> (i32, i32, Vec<u32>, ShadowInsets) {
         self.config.maybe_reload();
         let style = self.config.style();
         if let Some(ui) = self.ui.as_ref() {
             // 切换提示走 .slint 的 osd 分支：单标签、无序号。
             // scale 随请求携带，换屏后由共享渲染线程自行切换，不需要重建渲染器。
-            let rendered = if mode == Mode::Osd {
+            let rendered = if frame.mode == Mode::Osd {
                 ui.render_osd(
-                    shown.first().map(String::as_str).unwrap_or(""),
+                    frame.cands.first().map(String::as_str).unwrap_or(""),
                     scale as f32,
                     &style,
                 )
             } else {
-                ui.render(shown, false, false, scale as f32, &style)
+                ui.render_frame(frame, scale as f32, &style)
             };
-            if let Some((w, h, pixels)) = rendered {
-                return (w, h, pixels);
+            if let Some(r) = rendered {
+                return r;
             }
         }
         // --legacy-ui、Slint 初始化失败或渲染线程退出：退回手写 Canvas
         let probe = Canvas::new(1, 1);
-        let text = shown.first().map(String::as_str).unwrap_or("");
-        let (w, h) = if mode == Mode::Osd {
+        let text = frame.cands.first().map(String::as_str).unwrap_or("");
+        let (w, h) = if frame.mode == Mode::Osd {
             popup::measure_osd(&probe, text, &style)
         } else {
-            popup::measure(&probe, shown, &style)
+            popup::measure(&probe, &frame.cands, &style)
         };
         if w <= 0 || h <= 0 {
-            return (0, 0, Vec::new());
+            return (0, 0, Vec::new(), ShadowInsets::ZERO);
         }
         let mut c = Canvas::new(w, h);
-        popup::paint(&mut c, shown, &style, mode);
-        (w, h, c.px)
+        popup::paint(&mut c, &frame.cands, &style, frame.mode);
+        (w, h, c.px, ShadowInsets::ZERO)
     }
 
     fn ensure_surface(&mut self, out_idx: usize, lw: i32, lh: i32) -> Result<(), String> {

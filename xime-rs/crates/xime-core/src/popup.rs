@@ -76,6 +76,63 @@ pub enum Mode {
     Osd,
 }
 
+/// 外阴影在像素缓冲四周额外留出的逻辑像素包围带。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl ShadowInsets {
+    pub const ZERO: ShadowInsets = ShadowInsets { left: 0, top: 0, right: 0, bottom: 0 };
+}
+
+/// 统一渲染帧：候选窗与切换提示共用同一套字段，贯通所有前端。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateFrame {
+    /// 首行拼音（中文态取引擎 preedit，英文态取前缀补全串）
+    pub preedit: String,
+    /// 当前页候选（已按分页切片）
+    pub cands: Vec<String>,
+    /// 当前选中下标（页内下标）
+    pub selected: usize,
+    /// 当前页码（从 0 开始）
+    pub page_index: usize,
+    /// 总页数（至少 1）
+    pub page_count: usize,
+    pub has_prev: bool,
+    pub has_next: bool,
+    pub mode: Mode,
+}
+
+impl Default for CandidateFrame {
+    fn default() -> Self {
+        CandidateFrame {
+            preedit: String::new(),
+            cands: Vec::new(),
+            selected: 0,
+            page_index: 0,
+            page_count: 1,
+            has_prev: false,
+            has_next: false,
+            mode: Mode::Zh,
+        }
+    }
+}
+
+impl CandidateFrame {
+    /// 切换提示帧：只有一个标签，不分页。
+    pub fn osd(label: &str) -> CandidateFrame {
+        CandidateFrame {
+            cands: vec![label.to_string()],
+            mode: Mode::Osd,
+            ..CandidateFrame::default()
+        }
+    }
+}
+
 impl Default for Style {
     fn default() -> Self {
         Style {

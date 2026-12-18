@@ -727,7 +727,7 @@ pub(crate) fn osd_probe(path: &str, label: &str, scale: f32, style: &popup::Styl
             std::process::exit(1);
         }
     };
-    let (w, h) = ui.render_osd(label);
+    let (w, h, _, _) = ui.render_osd(label);
     if w <= 0 || h <= 0 {
         eprintln!("提示为空：{label:?}");
         std::process::exit(1);
