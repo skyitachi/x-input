@@ -20,4 +20,5 @@ pub mod ngram;
 pub mod popup;
 pub mod render;
 pub mod session;
+pub mod skin;
 pub mod zh;

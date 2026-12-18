@@ -728,10 +728,19 @@ pub fn resolve_theme(spec: &str) -> Option<Theme> {
         "dark" => return Some(Theme::dark()),
         _ => {}
     }
+    if let Some(id) = spec.strip_prefix("skin:") {
+        let manifest = crate::skin::load_skin_by_id(id)?;
+        return Some(manifest.to_theme(detect_system_dark()));
+    }
     if let Some(name) = spec.strip_prefix("fcitx:") {
         let p = find_fcitx(name)?;
         let ini = Ini::load(&p)?;
         return Some(Theme::from_fcitx(&ini, name));
+    }
+    // 直接指向皮肤文件（通常是 skin.toml）
+    if spec.ends_with(".toml") {
+        let manifest = crate::skin::load_skin_file(Path::new(spec))?;
+        return Some(manifest.to_theme(detect_system_dark()));
     }
     // 当成文件路径
     if spec.contains('/') || spec.ends_with(".conf") || spec.ends_with(".ini") {
@@ -752,7 +761,7 @@ pub fn resolve_theme(spec: &str) -> Option<Theme> {
             Theme::from_xime(&ini, &name)
         });
     }
-    // 当成名字：先找 xime 主题目录，再找 fcitx
+    // 当成名字：先找 xime 主题目录，再找皮肤包目录，最后找 fcitx
     if let Some(dir) = config_dir() {
         for ext in ["ini", "conf"] {
             let p = dir.join("themes").join(format!("{spec}.{ext}"));
@@ -765,6 +774,9 @@ pub fn resolve_theme(spec: &str) -> Option<Theme> {
                 });
             }
         }
+    }
+    if let Some(manifest) = crate::skin::load_skin_by_id(spec) {
+        return Some(manifest.to_theme(detect_system_dark()));
     }
     if let Some(p) = find_fcitx(spec) {
         let ini = Ini::load(&p)?;
