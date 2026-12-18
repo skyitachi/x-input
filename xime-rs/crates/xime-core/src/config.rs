@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::popup::{colors, Colors, Layout, Style};
+use crate::render::argb;
 
-/// 版面度量。默认值等于以前写死在 `popup.rs` 里的那组常量，
-/// 所以「不配任何东西」时渲染结果与旧版本逐字节相同。
+/// 版面度量。默认几何对齐 MSIME 候选卡片（CandidateChromeMetrics）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metrics {
     /// 面板左右内边距
@@ -43,6 +43,24 @@ pub struct Metrics {
     pub hl_pad_y: i32,
     /// 面板描边宽度（0 表示不描边）
     pub border_w: i32,
+    /// 正文字号（逻辑像素，10..=28）
+    pub font_size: i32,
+    /// 卡片底色与描边不透明度百分比（50..=100）
+    pub opacity: u8,
+    /// 候选窗最小宽度（0 表示不限制）
+    pub min_width: i32,
+    /// 是否显示首行（拼音 + 页码）
+    pub show_header: bool,
+    /// 首行内是否显示拼音
+    pub show_preedit: bool,
+    /// 首行右侧是否显示 `1 / N` 与翻页箭头
+    pub show_page_number: bool,
+    /// 选中项左侧是否显示 3px 竖条
+    pub show_selected_bar: bool,
+    /// 是否绘制柔和圆角外阴影
+    pub show_shadow: bool,
+    /// 序号是否带点（`1. 你好` vs `1 你好`）
+    pub number_with_dot: bool,
 }
 
 impl Default for Metrics {
@@ -54,9 +72,18 @@ impl Default for Metrics {
             item_gap: crate::popup::ITEM_GAP,
             row_gap: crate::popup::ROW_GAP,
             radius: crate::popup::RADIUS,
-            hl_radius: 7,
+            hl_radius: 6,
             hl_pad_y: 1,
             border_w: 1,
+            font_size: 15,
+            opacity: 100,
+            min_width: 0,
+            show_header: true,
+            show_preedit: true,
+            show_page_number: true,
+            show_selected_bar: false,
+            show_shadow: true,
+            number_with_dot: false,
         }
     }
 }
@@ -77,27 +104,122 @@ impl Default for Theme {
 }
 
 impl Theme {
-    pub fn light() -> Theme {
+    fn with_palette(name: &str, dark: bool, colors: Colors) -> Theme {
         Theme {
-            name: "light".into(),
-            dark: false,
-            colors: colors(false),
+            name: name.into(),
+            dark,
+            colors,
             metrics: Metrics::default(),
         }
     }
 
+    /// 跟随系统明暗的内置主题。
+    pub fn system() -> Theme {
+        let dark = detect_system_dark();
+        Theme::with_palette("system", dark, colors(dark))
+    }
+
+    /// 水杉（深色）。
+    pub fn shuishan() -> Theme {
+        let c = Colors {
+            bg: argb(255, 0x2A, 0x2B, 0x27),
+            border: argb(26, 255, 255, 255),
+            text: argb(255, 255, 255, 255),
+            number: argb(255, 0x9F, 0xB5, 0xA3),
+            accent: argb(255, 0x7F, 0xE0, 0x8E),
+            sel_bg: argb(36, 0x7F, 0xE0, 0x8E),
+            sel_text: argb(255, 0x7F, 0xE0, 0x8E),
+            sel_number: argb(255, 0x9F, 0xB5, 0xA3),
+            preedit: argb(255, 0x7F, 0xE0, 0x8E),
+            preedit_caret: argb(255, 0x7F, 0xE0, 0x8E),
+            selected_bar: argb(255, 0x7F, 0xE0, 0x8E),
+        };
+        Theme::with_palette("shuishan", true, c)
+    }
+
+    /// 浅色（MSIME 浅色内置）。
+    pub fn light() -> Theme {
+        let accent = argb(255, 0x00, 0x5F, 0xB8);
+        let c = Colors {
+            bg: argb(255, 255, 255, 255),
+            border: argb(31, 0, 0, 0),
+            text: argb(255, 0x1A, 0x1A, 0x1A),
+            number: argb(255, 0x6A, 0x6F, 0x76),
+            accent,
+            sel_bg: argb(36, 0x00, 0x5F, 0xB8),
+            sel_text: accent,
+            sel_number: argb(255, 0x6A, 0x6F, 0x76),
+            preedit: accent,
+            preedit_caret: accent,
+            selected_bar: accent,
+        };
+        Theme::with_palette("light", false, c)
+    }
+
+    /// 纸白（浅色）。
+    pub fn paper() -> Theme {
+        let accent = argb(255, 0x2C, 0x7A, 0x4B);
+        let c = Colors {
+            bg: argb(255, 0xF7, 0xF5, 0xF0),
+            border: argb(31, 0, 0, 0),
+            text: argb(255, 0x1A, 0x1E, 0x1B),
+            number: argb(255, 0x6E, 0x6A, 0x5E),
+            accent,
+            sel_bg: argb(36, 0x2C, 0x7A, 0x4B),
+            sel_text: accent,
+            sel_number: argb(255, 0x6E, 0x6A, 0x5E),
+            preedit: accent,
+            preedit_caret: accent,
+            selected_bar: accent,
+        };
+        Theme::with_palette("paper", false, c)
+    }
+
+    /// 夜青（深色）。
+    pub fn night() -> Theme {
+        let accent = argb(255, 0x4F, 0xD1, 0xC5);
+        let c = Colors {
+            bg: argb(255, 0x16, 0x26, 0x2F),
+            border: argb(26, 255, 255, 255),
+            text: argb(255, 0xE6, 0xF1, 0xF4),
+            number: argb(255, 0x86, 0xA6, 0xB0),
+            accent,
+            sel_bg: argb(36, 0x4F, 0xD1, 0xC5),
+            sel_text: accent,
+            sel_number: argb(255, 0x86, 0xA6, 0xB0),
+            preedit: accent,
+            preedit_caret: accent,
+            selected_bar: accent,
+        };
+        Theme::with_palette("night", true, c)
+    }
+
+    /// 墨（深色）。
+    pub fn ink() -> Theme {
+        let c = Colors {
+            bg: argb(255, 0x1A, 0x1A, 0x1A),
+            border: argb(26, 255, 255, 255),
+            text: argb(255, 0x9A, 0x9A, 0x9A),
+            number: argb(255, 0x9A, 0x9A, 0x9A),
+            accent: argb(255, 255, 255, 255),
+            sel_bg: argb(36, 255, 255, 255),
+            sel_text: argb(255, 255, 255, 255),
+            sel_number: argb(255, 0x9A, 0x9A, 0x9A),
+            preedit: argb(255, 255, 255, 255),
+            preedit_caret: argb(255, 255, 255, 255),
+            selected_bar: argb(255, 255, 255, 255),
+        };
+        Theme::with_palette("ink", true, c)
+    }
+
+    /// 兼容别名：固定深色，配色对齐 `system` 深色。
     pub fn dark() -> Theme {
-        Theme {
-            name: "dark".into(),
-            dark: true,
-            colors: colors(true),
-            metrics: Metrics::default(),
-        }
+        Theme::with_palette("dark", true, colors(true))
     }
 
     /// 从 fcitx5 的 theme.conf 映射。字段对应关系见 README「兼容 fcitx 主题」。
     pub fn from_fcitx(ini: &Ini, name: &str) -> Theme {
-        let bg = ini.color("InputPanel/Background", "Color", colors(false).bg);
+        let bg = ini.color("InputPanel/Background", "Color", Theme::light().colors.bg);
         // fcitx 没有「深色主题」标记键，用背景亮度判断（BT.601 luma）
         let luma = ((77 * ((bg >> 16) & 0xFF) + 150 * ((bg >> 8) & 0xFF) + 29 * (bg & 0xFF)) >> 8) as u32;
         let mut th = if luma < 128 { Theme::dark() } else { Theme::light() };
@@ -111,11 +233,20 @@ impl Theme {
         th.colors.text = ini.color("InputPanel", "NormalColor", th.colors.text);
         // fcitx 里 HighlightCandidateColor 是选中项的文字色，不是块色；块色是 HighlightBackgroundColor
         th.colors.sel_text = ini.color("InputPanel", "HighlightCandidateColor", th.colors.sel_text);
-        th.colors.accent = ini.color(
+        let accent = ini.color(
             "InputPanel",
             "HighlightBackgroundColor",
             ini.color("InputPanel/Highlight", "Color", th.colors.accent),
         );
+        th.colors.accent = accent;
+        // fcitx5 只有一个高亮块底色：同步到 sel_bg 与新派生槽
+        th.colors.sel_bg = accent;
+        th.colors.preedit = accent;
+        th.colors.preedit_caret = accent;
+        th.colors.selected_bar = accent;
+        // fcitx5 候选序号与正文同色、选中序号与选中文字同色，保持旧观感
+        th.colors.number = th.colors.text;
+        th.colors.sel_number = th.colors.sel_text;
 
         // 度量：fcitx 的边距是分层叠加的
         //   实际内边距 = ContentMargin + Background/Margin
@@ -144,30 +275,11 @@ impl Theme {
 
     /// 从 xime 自己的配置格式映射
     pub fn from_xime(ini: &Ini, name: &str) -> Theme {
-        let mut th = match ini.get("xime", "dark").unwrap_or("false") {
-            "true" | "True" | "1" | "yes" => Theme::dark(),
-            _ => Theme::light(),
-        };
+        let dark = ini.get("xime", "dark").and_then(parse_bool_loose).unwrap_or(false);
+        let mut th = if dark { Theme::dark() } else { Theme::light() };
         th.name = name.to_string();
-
-        th.colors.bg = ini.color("colors", "bg", th.colors.bg);
-        th.colors.border = ini.color("colors", "border", th.colors.border);
-        th.colors.text = ini.color("colors", "text", th.colors.text);
-        th.colors.accent = ini.color("colors", "accent", th.colors.accent);
-        th.colors.sel_text = ini.color("colors", "selected_text", th.colors.sel_text);
-
-        let d = Metrics::default();
-        th.metrics = Metrics {
-            pad_x: ini.i32("metrics", "pad_x", d.pad_x),
-            pad_y: ini.i32("metrics", "pad_y", d.pad_y),
-            item_pad_x: ini.i32("metrics", "item_pad_x", d.item_pad_x),
-            item_gap: ini.i32("metrics", "item_gap", d.item_gap),
-            row_gap: ini.i32("metrics", "row_gap", d.row_gap),
-            radius: ini.i32("metrics", "radius", d.radius),
-            hl_radius: ini.i32("metrics", "hl_radius", d.hl_radius),
-            hl_pad_y: ini.i32("metrics", "hl_pad_y", d.hl_pad_y),
-            border_w: ini.i32("metrics", "border_width", d.border_w),
-        };
+        th.colors = apply_colors_ini(ini, th.colors);
+        apply_metrics_ini(ini, &mut th.metrics);
         th
     }
 }
@@ -253,6 +365,295 @@ pub fn parse_color(s: &str) -> Option<u32> {
     }
 }
 
+fn parse_bool_loose(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// 兼容别名：同一色槽允许多个配置键名（例如 selected_bg / sel_bg）。
+fn color_with_alias(ini: &Ini, keys: &[&str]) -> Option<u32> {
+    for k in keys {
+        if let Some(c) = ini.get("colors", k).and_then(parse_color) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// 把 `[colors]` 段叠加到基准配色上。
+///
+/// 向后兼容旧配置：旧版只有 `accent`（高亮块色）与 `selected_text`；
+/// 若只写了 `accent` 没写 `selected_bg`，选中底与派生强调槽跟随 `accent`，
+/// 且默认选中文字保持白色以保证可读性。
+fn apply_colors_ini(ini: &Ini, base: Colors) -> Colors {
+    let mut c = base;
+    if let Some(v) = color_with_alias(ini, &["bg"]) {
+        c.bg = v;
+    }
+    if let Some(v) = color_with_alias(ini, &["border"]) {
+        c.border = v;
+    }
+    if let Some(v) = color_with_alias(ini, &["text"]) {
+        c.text = v;
+    }
+    if let Some(v) = color_with_alias(ini, &["number"]) {
+        c.number = v;
+    }
+    let accent_set = if let Some(v) = color_with_alias(ini, &["accent"]) {
+        c.accent = v;
+        true
+    } else {
+        false
+    };
+    if accent_set {
+        if color_with_alias(ini, &["preedit"]).is_none() {
+            c.preedit = c.accent;
+        }
+        if color_with_alias(ini, &["preedit_caret"]).is_none() {
+            c.preedit_caret = c.accent;
+        }
+        if color_with_alias(ini, &["selected_bar", "sel_bar"]).is_none() {
+            c.selected_bar = c.accent;
+        }
+    }
+    let sel_bg = color_with_alias(ini, &["selected_bg", "sel_bg"]);
+    let sel_text = color_with_alias(ini, &["selected_text", "sel_text"]);
+    let sel_number = color_with_alias(ini, &["selected_number", "sel_number"]);
+    match sel_bg {
+        Some(v) => c.sel_bg = v,
+        None if accent_set => {
+            c.sel_bg = c.accent;
+            if sel_text.is_none() {
+                c.sel_text = argb(255, 255, 255, 255);
+                if sel_number.is_none() {
+                    c.sel_number = c.sel_text;
+                }
+            }
+        }
+        None => {}
+    }
+    if let Some(v) = sel_text {
+        c.sel_text = v;
+    }
+    if let Some(v) = sel_number {
+        c.sel_number = v;
+    } else if sel_text.is_some() {
+        // 旧配置的 selected_text 同时用于序号
+        c.sel_number = c.sel_text;
+    }
+    if let Some(v) = color_with_alias(ini, &["preedit"]) {
+        c.preedit = v;
+    }
+    if let Some(v) = color_with_alias(ini, &["preedit_caret"]) {
+        c.preedit_caret = v;
+    }
+    if let Some(v) = color_with_alias(ini, &["selected_bar", "sel_bar"]) {
+        c.selected_bar = v;
+    }
+    c
+}
+
+/// 开关键既可写在 `[xime]`，也兼容写到 `[metrics]`。
+fn bool_key(ini: &Ini, key: &str, default: bool) -> bool {
+    ini.get("xime", key)
+        .or_else(|| ini.get("metrics", key))
+        .and_then(parse_bool_loose)
+        .unwrap_or(default)
+}
+
+/// 把 `[metrics]` 与 `[xime]` 的外观开关叠加到现有度量上（缺失键保留原值）。
+fn apply_metrics_ini(ini: &Ini, m: &mut Metrics) {
+    let d = *m;
+    m.pad_x = ini.i32("metrics", "pad_x", d.pad_x);
+    m.pad_y = ini.i32("metrics", "pad_y", d.pad_y);
+    m.item_pad_x = ini.i32("metrics", "item_pad_x", d.item_pad_x);
+    m.item_gap = ini.i32("metrics", "item_gap", d.item_gap);
+    m.row_gap = ini.i32("metrics", "row_gap", d.row_gap);
+    m.radius = ini.i32("metrics", "radius", d.radius);
+    m.hl_radius = ini.i32("metrics", "hl_radius", d.hl_radius);
+    m.hl_pad_y = ini.i32("metrics", "hl_pad_y", d.hl_pad_y);
+    m.border_w = ini.i32("metrics", "border_width", d.border_w);
+    // 字号优先读 [xime]（设置页写回的位置），兼容旧配置写在 [metrics]。
+    m.font_size = ini
+        .i32("xime", "font_size", ini.i32("metrics", "font_size", d.font_size))
+        .clamp(10, 28);
+    m.opacity = ini
+        .i32("metrics", "opacity", d.opacity as i32)
+        .clamp(50, 100) as u8;
+    m.min_width = ini.i32("metrics", "min_width", d.min_width).clamp(0, 640);
+    m.show_header = bool_key(ini, "show_header", d.show_header);
+    m.show_preedit = bool_key(ini, "show_preedit", d.show_preedit);
+    m.show_page_number = bool_key(ini, "show_page_number", d.show_page_number);
+    m.show_selected_bar = bool_key(ini, "show_selected_bar", d.show_selected_bar);
+    m.show_shadow = bool_key(ini, "show_shadow", d.show_shadow);
+    m.number_with_dot = bool_key(ini, "number_with_dot", d.number_with_dot);
+}
+
+// ---------------------------------------------------------------- 系统明暗探测
+
+fn parse_dark_override(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "dark" | "yes" | "on" => Some(true),
+        "0" | "false" | "light" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_gsettings_color_scheme(s: &str) -> Option<bool> {
+    let t = s
+        .trim()
+        .trim_matches('\'')
+        .trim_matches('"')
+        .trim()
+        .to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    Some(t.contains("dark"))
+}
+
+fn gsettings_dark() -> Option<bool> {
+    let out = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_gsettings_color_scheme(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_kdeglobals_dark(text: &str) -> Option<bool> {
+    let mut cur = String::new();
+    let mut bg = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                cur = rest[..end].trim().to_ascii_lowercase();
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if cur == "colors:window" && k.trim() == "BackgroundNormal" {
+            let parts: Vec<u32> = v
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u32>().ok())
+                .collect();
+            let (r, g, b) = if parts.len() == 3 {
+                (parts[0], parts[1], parts[2])
+            } else if parts.len() == 4 {
+                (parts[1], parts[2], parts[3])
+            } else {
+                continue;
+            };
+            let luma = (r * 299 + g * 587 + b * 114) / 1000;
+            bg = Some(luma < 128);
+        }
+    }
+    bg
+}
+
+fn config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
+fn kdeglobals_dark() -> Option<bool> {
+    let text = std::fs::read_to_string(config_home()?.join("kdeglobals")).ok()?;
+    parse_kdeglobals_dark(&text)
+}
+
+fn parse_gtk_settings_dark(text: &str) -> Option<bool> {
+    let mut theme = None;
+    let mut prefer = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "gtk-theme-name" => {
+                theme = Some(
+                    v.trim()
+                        .trim_matches('"')
+                        .trim_matches('\'')
+                        .to_ascii_lowercase(),
+                )
+            }
+            "gtk-application-prefer-dark-theme" => prefer = parse_bool_loose(v.trim()),
+            _ => {}
+        }
+    }
+    if let Some(p) = prefer {
+        return Some(p);
+    }
+    theme.map(|t| t.contains("dark"))
+}
+
+fn gtk_settings_dark() -> Option<bool> {
+    let base = config_home()?;
+    for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        if let Ok(text) = std::fs::read_to_string(base.join(rel)) {
+            if let Some(d) = parse_gtk_settings_dark(&text) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_dark_choice<G, K, T>(
+    override_value: Option<&str>,
+    gnome: G,
+    kde: K,
+    gtk: T,
+) -> bool
+where
+    G: FnOnce() -> Option<bool>,
+    K: FnOnce() -> Option<bool>,
+    T: FnOnce() -> Option<bool>,
+{
+    if let Some(v) = override_value {
+        if let Some(b) = parse_dark_override(v) {
+            return b;
+        }
+    }
+    if let Some(b) = gnome() {
+        return b;
+    }
+    if let Some(b) = kde() {
+        return b;
+    }
+    if let Some(b) = gtk() {
+        return b;
+    }
+    false
+}
+
+/// 探测桌面当前是否使用深色模式。
+///
+/// 优先级：`XIME_DARK`（`1/true/dark` 或 `0/false/light`）→ GNOME `gsettings`
+/// (`color-scheme`) → KDE `kdeglobals` 窗口背景亮度 → GTK `settings.ini` → false。
+pub fn detect_system_dark() -> bool {
+    let override_value = std::env::var("XIME_DARK").ok();
+    resolve_dark_choice(
+        override_value.as_deref(),
+        gsettings_dark,
+        kdeglobals_dark,
+        gtk_settings_dark,
+    )
+}
+
 /// fcitx 主题目录（用户优先）
 fn fcitx_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
@@ -320,15 +721,29 @@ pub fn to_hex(c: u32) -> String {
 
 /// 按名字/路径解析主题。返回 None 表示这个名字不认识。
 pub fn resolve_theme(spec: &str) -> Option<Theme> {
-    match spec {
+    match spec.trim() {
+        "system" => return Some(Theme::system()),
+        "shuishan" => return Some(Theme::shuishan()),
         "light" => return Some(Theme::light()),
+        "paper" => return Some(Theme::paper()),
+        "night" => return Some(Theme::night()),
+        "ink" => return Some(Theme::ink()),
         "dark" => return Some(Theme::dark()),
         _ => {}
+    }
+    if let Some(id) = spec.strip_prefix("skin:") {
+        let manifest = crate::skin::load_skin_by_id(id)?;
+        return Some(manifest.to_theme(detect_system_dark()));
     }
     if let Some(name) = spec.strip_prefix("fcitx:") {
         let p = find_fcitx(name)?;
         let ini = Ini::load(&p)?;
         return Some(Theme::from_fcitx(&ini, name));
+    }
+    // 直接指向皮肤文件（通常是 skin.toml）
+    if spec.ends_with(".toml") {
+        let manifest = crate::skin::load_skin_file(Path::new(spec))?;
+        return Some(manifest.to_theme(detect_system_dark()));
     }
     // 当成文件路径
     if spec.contains('/') || spec.ends_with(".conf") || spec.ends_with(".ini") {
@@ -349,7 +764,7 @@ pub fn resolve_theme(spec: &str) -> Option<Theme> {
             Theme::from_xime(&ini, &name)
         });
     }
-    // 当成名字：先找 xime 主题目录，再找 fcitx
+    // 当成名字：先找 xime 主题目录，再找皮肤包目录，最后找 fcitx
     if let Some(dir) = config_dir() {
         for ext in ["ini", "conf"] {
             let p = dir.join("themes").join(format!("{spec}.{ext}"));
@@ -362,6 +777,9 @@ pub fn resolve_theme(spec: &str) -> Option<Theme> {
                 });
             }
         }
+    }
+    if let Some(manifest) = crate::skin::load_skin_by_id(spec) {
+        return Some(manifest.to_theme(detect_system_dark()));
     }
     if let Some(p) = find_fcitx(spec) {
         let ini = Ini::load(&p)?;
@@ -478,7 +896,7 @@ impl Default for Settings {
         Settings {
             layout: Layout::Horizontal,
             cols: 3,
-            theme: Theme::light(),
+            theme: Theme::system(),
             popup_backend: PopupBackend::Auto,
             apps: Vec::new(),
         }
@@ -533,14 +951,8 @@ impl Settings {
         }
         // 配置文件里直接写颜色/度量也是合法的（覆盖当前主题）
         if ini.map.contains_key("colors") {
-            let mut t = Theme::from_xime(ini, &self.theme.name);
             // 只覆盖写了的键，其余沿用当前主题
-            t.colors.bg = ini.color("colors", "bg", self.theme.colors.bg);
-            t.colors.border = ini.color("colors", "border", self.theme.colors.border);
-            t.colors.text = ini.color("colors", "text", self.theme.colors.text);
-            t.colors.accent = ini.color("colors", "accent", self.theme.colors.accent);
-            t.colors.sel_text = ini.color("colors", "selected_text", self.theme.colors.sel_text);
-            self.theme.colors = t.colors;
+            self.theme.colors = apply_colors_ini(ini, self.theme.colors);
         }
         // 候选窗后端：auto / layer / x11 / client
         if let Some(v) = ini.get("xime", "popup_backend") {
@@ -557,20 +969,8 @@ impl Settings {
                 None => eprintln!("xime: x11_popup={v} 无法识别，可选 self/client"),
             }
         }
-        if ini.map.contains_key("metrics") {
-            let cur = self.theme.metrics;
-            self.theme.metrics = Metrics {
-                pad_x: ini.i32("metrics", "pad_x", cur.pad_x),
-                pad_y: ini.i32("metrics", "pad_y", cur.pad_y),
-                item_pad_x: ini.i32("metrics", "item_pad_x", cur.item_pad_x),
-                item_gap: ini.i32("metrics", "item_gap", cur.item_gap),
-                row_gap: ini.i32("metrics", "row_gap", cur.row_gap),
-                radius: ini.i32("metrics", "radius", cur.radius),
-                hl_radius: ini.i32("metrics", "hl_radius", cur.hl_radius),
-                hl_pad_y: ini.i32("metrics", "hl_pad_y", cur.hl_pad_y),
-                border_w: ini.i32("metrics", "border_width", cur.border_w),
-            };
-        }
+        // 外观开关既可在 [xime] 也可在 [metrics]，缺省保留当前主题值
+        apply_metrics_ini(ini, &mut self.theme.metrics);
     }
 
     /// 按程序名查 `[apps]` 规则。程序名取 basename、转小写后再匹配；
@@ -949,6 +1349,18 @@ mod tests {
         assert_eq!(t.metrics.border_w, 2);
         // 深色背景判定为 dark 主题
         assert!(t.dark);
+        // 新色槽完整映射：高亮块底色同步到 sel_bg 与派生强调槽
+        assert_eq!(t.colors.sel_bg, t.colors.accent);
+        assert_eq!(t.colors.preedit, t.colors.accent);
+        assert_eq!(t.colors.preedit_caret, t.colors.accent);
+        assert_eq!(t.colors.selected_bar, t.colors.accent);
+        assert_eq!(t.colors.number, t.colors.text);
+        assert_eq!(t.colors.sel_number, t.colors.sel_text);
+        // 新度量保持默认
+        assert_eq!(t.metrics.font_size, 15);
+        assert!(t.metrics.show_header);
+        assert!(t.metrics.show_shadow);
+        assert!(!t.metrics.show_selected_bar);
     }
 
     #[test]
@@ -1044,7 +1456,427 @@ mod tests {
             (crate::popup::PAD_X, crate::popup::PAD_Y, crate::popup::ITEM_PAD_X,
              crate::popup::ITEM_GAP, crate::popup::ROW_GAP, crate::popup::RADIUS)
         );
-        assert_eq!(Theme::default().colors, colors(false));
+        assert_eq!(
+            (d.pad_x, d.pad_y, d.item_pad_x, d.item_gap, d.row_gap, d.radius),
+            (4, 4, 8, 2, 1, 10)
+        );
+        assert_eq!((d.hl_radius, d.hl_pad_y, d.border_w), (6, 1, 1));
+        assert_eq!((d.font_size, d.opacity, d.min_width), (15, 100, 0));
+        assert!(d.show_header && d.show_preedit && d.show_page_number && d.show_shadow);
+        assert!(!d.show_selected_bar && !d.number_with_dot);
+        assert_eq!(Theme::default().colors, Theme::light().colors);
+        assert_eq!(Theme::dark().colors, colors(true));
+    }
+
+    fn slots(c: Colors) -> [u32; 11] {
+        [
+            c.bg,
+            c.border,
+            c.text,
+            c.number,
+            c.accent,
+            c.sel_bg,
+            c.sel_text,
+            c.sel_number,
+            c.preedit,
+            c.preedit_caret,
+            c.selected_bar,
+        ]
+    }
+
+    #[test]
+    fn builtin_theme_palettes_exact() {
+        // system 浅色与 system 深色（同时覆盖 Theme::dark 兼容别名）
+        assert_eq!(
+            slots(colors(false)),
+            [
+                argb(247, 255, 255, 255),
+                argb(31, 0, 0, 0),
+                argb(255, 0x1D, 0x1D, 0x1F),
+                argb(255, 0x6E, 0x6E, 0x73),
+                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(255, 255, 255, 255),
+                argb(209, 255, 255, 255),
+                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(255, 0x2C, 0x7A, 0x4B),
+            ]
+        );
+        assert_eq!(
+            slots(colors(true)),
+            [
+                argb(247, 0x28, 0x28, 0x2A),
+                argb(31, 255, 255, 255),
+                argb(255, 0xF5, 0xF5, 0xF7),
+                argb(255, 0x98, 0x98, 0x9D),
+                argb(255, 0x5F, 0xBF, 0x84),
+                argb(255, 0x17, 0x78, 0x3F),
+                argb(255, 255, 255, 255),
+                argb(209, 255, 255, 255),
+                argb(255, 0x5F, 0xBF, 0x84),
+                argb(255, 0x5F, 0xBF, 0x84),
+                argb(255, 0x5F, 0xBF, 0x84),
+            ]
+        );
+        assert_eq!(Theme::dark().colors, colors(true));
+        assert_eq!(Theme::dark().name, "dark");
+        assert!(Theme::dark().dark);
+
+        assert_eq!(
+            slots(Theme::shuishan().colors),
+            [
+                argb(255, 0x2A, 0x2B, 0x27),
+                argb(26, 255, 255, 255),
+                argb(255, 255, 255, 255),
+                argb(255, 0x9F, 0xB5, 0xA3),
+                argb(255, 0x7F, 0xE0, 0x8E),
+                argb(36, 0x7F, 0xE0, 0x8E),
+                argb(255, 0x7F, 0xE0, 0x8E),
+                argb(255, 0x9F, 0xB5, 0xA3),
+                argb(255, 0x7F, 0xE0, 0x8E),
+                argb(255, 0x7F, 0xE0, 0x8E),
+                argb(255, 0x7F, 0xE0, 0x8E),
+            ]
+        );
+        assert_eq!(
+            slots(Theme::light().colors),
+            [
+                argb(255, 255, 255, 255),
+                argb(31, 0, 0, 0),
+                argb(255, 0x1A, 0x1A, 0x1A),
+                argb(255, 0x6A, 0x6F, 0x76),
+                argb(255, 0x00, 0x5F, 0xB8),
+                argb(36, 0x00, 0x5F, 0xB8),
+                argb(255, 0x00, 0x5F, 0xB8),
+                argb(255, 0x6A, 0x6F, 0x76),
+                argb(255, 0x00, 0x5F, 0xB8),
+                argb(255, 0x00, 0x5F, 0xB8),
+                argb(255, 0x00, 0x5F, 0xB8),
+            ]
+        );
+        assert_eq!(
+            slots(Theme::paper().colors),
+            [
+                argb(255, 0xF7, 0xF5, 0xF0),
+                argb(31, 0, 0, 0),
+                argb(255, 0x1A, 0x1E, 0x1B),
+                argb(255, 0x6E, 0x6A, 0x5E),
+                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(36, 0x2C, 0x7A, 0x4B),
+                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(255, 0x6E, 0x6A, 0x5E),
+                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(255, 0x2C, 0x7A, 0x4B),
+            ]
+        );
+        assert_eq!(
+            slots(Theme::night().colors),
+            [
+                argb(255, 0x16, 0x26, 0x2F),
+                argb(26, 255, 255, 255),
+                argb(255, 0xE6, 0xF1, 0xF4),
+                argb(255, 0x86, 0xA6, 0xB0),
+                argb(255, 0x4F, 0xD1, 0xC5),
+                argb(36, 0x4F, 0xD1, 0xC5),
+                argb(255, 0x4F, 0xD1, 0xC5),
+                argb(255, 0x86, 0xA6, 0xB0),
+                argb(255, 0x4F, 0xD1, 0xC5),
+                argb(255, 0x4F, 0xD1, 0xC5),
+                argb(255, 0x4F, 0xD1, 0xC5),
+            ]
+        );
+        assert_eq!(
+            slots(Theme::ink().colors),
+            [
+                argb(255, 0x1A, 0x1A, 0x1A),
+                argb(26, 255, 255, 255),
+                argb(255, 0x9A, 0x9A, 0x9A),
+                argb(255, 0x9A, 0x9A, 0x9A),
+                argb(255, 255, 255, 255),
+                argb(36, 255, 255, 255),
+                argb(255, 255, 255, 255),
+                argb(255, 0x9A, 0x9A, 0x9A),
+                argb(255, 255, 255, 255),
+                argb(255, 255, 255, 255),
+                argb(255, 255, 255, 255),
+            ]
+        );
+        // 主题明暗属性与表一致
+        assert!(Theme::shuishan().dark);
+        assert!(!Theme::light().dark);
+        assert!(!Theme::paper().dark);
+        assert!(Theme::night().dark);
+        assert!(Theme::ink().dark);
+    }
+
+    #[test]
+    fn resolve_theme_builtin_names() {
+        for (spec, name, dark) in [
+            ("shuishan", "shuishan", true),
+            ("light", "light", false),
+            ("paper", "paper", false),
+            ("night", "night", true),
+            ("ink", "ink", true),
+            ("dark", "dark", true),
+        ] {
+            let t = resolve_theme(spec).expect("内置主题应可解析");
+            assert_eq!(t.name, name);
+            assert_eq!(t.dark, dark);
+        }
+        assert!(resolve_theme("no-such-theme-xyz").is_none());
+    }
+
+    static DARK_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn detect_system_dark_helpers_and_priority() {
+        assert_eq!(parse_dark_override("1"), Some(true));
+        assert_eq!(parse_dark_override("true"), Some(true));
+        assert_eq!(parse_dark_override("DARK"), Some(true));
+        assert_eq!(parse_dark_override("0"), Some(false));
+        assert_eq!(parse_dark_override("false"), Some(false));
+        assert_eq!(parse_dark_override("light"), Some(false));
+        assert_eq!(parse_dark_override("bogus"), None);
+
+        assert_eq!(parse_gsettings_color_scheme("'prefer-dark'\n"), Some(true));
+        assert_eq!(parse_gsettings_color_scheme("'default'"), Some(false));
+        assert_eq!(parse_gsettings_color_scheme("'prefer-light'"), Some(false));
+        assert_eq!(parse_gsettings_color_scheme(""), None);
+
+        assert_eq!(
+            parse_kdeglobals_dark("[Colors:Window]\nBackgroundNormal=35,38,41\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_kdeglobals_dark("[Colors:Window]\nBackgroundNormal=239,240,241\n"),
+            Some(false)
+        );
+        assert_eq!(parse_kdeglobals_dark("[Other]\nBackgroundNormal=1,2,3\n"), None);
+
+        assert_eq!(
+            parse_gtk_settings_dark("gtk-application-prefer-dark-theme=true\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_gtk_settings_dark("gtk-theme-name=Adwaita-dark\n"),
+            Some(true)
+        );
+        assert_eq!(parse_gtk_settings_dark("gtk-theme-name=Adwaita\n"), Some(false));
+        assert_eq!(parse_gtk_settings_dark(""), None);
+
+        // 优先级与短路：覆盖值命中后不再查询后续来源
+        assert!(!resolve_dark_choice(
+            Some("light"),
+            || panic!("gnome 不应被调用"),
+            || panic!("kde 不应被调用"),
+            || panic!("gtk 不应被调用")
+        ));
+        assert!(resolve_dark_choice(
+            Some("dark"),
+            || panic!("gnome 不应被调用"),
+            || panic!("kde 不应被调用"),
+            || panic!("gtk 不应被调用")
+        ));
+        // 无效覆盖值继续向下走
+        assert!(resolve_dark_choice(
+            Some("bogus"),
+            || Some(true),
+            || panic!("kde 不应被调用"),
+            || panic!("gtk 不应被调用")
+        ));
+        assert!(!resolve_dark_choice(
+            None,
+            || Some(false),
+            || panic!("kde 不应被调用"),
+            || panic!("gtk 不应被调用")
+        ));
+        assert!(resolve_dark_choice(
+            None,
+            || None,
+            || Some(true),
+            || panic!("gtk 不应被调用")
+        ));
+        assert!(!resolve_dark_choice(None, || None, || Some(false), || None));
+        assert!(resolve_dark_choice(None, || None, || None, || Some(true)));
+        assert!(!resolve_dark_choice(None, || None, || None, || None));
+    }
+
+    #[test]
+    fn detect_system_dark_reads_env_override() {
+        let _g = DARK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("XIME_DARK");
+        std::env::set_var("XIME_DARK", "dark");
+        let dark = detect_system_dark();
+        let dark_theme = Theme::system();
+        let dark_default = Settings::default();
+        std::env::set_var("XIME_DARK", "0");
+        let light = detect_system_dark();
+        std::env::set_var("XIME_DARK", "light");
+        let light2 = detect_system_dark();
+        let light_theme = Theme::system();
+        let light_default = Settings::default();
+        match prev {
+            Some(v) => std::env::set_var("XIME_DARK", v),
+            None => std::env::remove_var("XIME_DARK"),
+        }
+        assert!(dark);
+        assert!(dark_theme.dark);
+        assert_eq!(dark_theme.colors, colors(true));
+        assert_eq!(dark_default.theme.name, "system");
+        assert!(dark_default.theme.dark);
+        assert!(!light);
+        assert!(!light2);
+        assert!(!light_theme.dark);
+        assert_eq!(light_theme.colors, colors(false));
+        assert_eq!(light_default.theme.name, "system");
+        assert!(!light_default.theme.dark);
+    }
+
+    #[test]
+    fn system_theme_and_resolve_follow_detection() {
+        let _g = DARK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("XIME_DARK");
+        std::env::set_var("XIME_DARK", "dark");
+        let sys = Theme::system();
+        let resolved = resolve_theme("system").expect("system 主题应可解析");
+        std::env::set_var("XIME_DARK", "false");
+        let sys_light = Theme::system();
+        let resolved_light = resolve_theme("system").unwrap();
+        match prev {
+            Some(v) => std::env::set_var("XIME_DARK", v),
+            None => std::env::remove_var("XIME_DARK"),
+        }
+        assert_eq!(sys.name, "system");
+        assert!(sys.dark);
+        assert_eq!(sys.colors, colors(true));
+        assert_eq!(resolved.name, "system");
+        assert!(resolved.dark);
+        assert_eq!(resolved.colors, colors(true));
+        assert!(!sys_light.dark);
+        assert_eq!(sys_light.colors, colors(false));
+        assert!(!resolved_light.dark);
+        assert_eq!(resolved_light.colors, colors(false));
+    }
+
+    #[test]
+    fn settings_apply_new_metrics_and_toggles() {
+        let ini = Ini::parse(
+            "[xime]\n             theme = paper\n             show_header = false\n             show_selected_bar = true\n             show_shadow = false\n             show_preedit = false\n             show_page_number = false\n             number_with_dot = true\n             [metrics]\n             pad_x = 6\n             font_size = 21\n             opacity = 80\n             min_width = 180\n             show_header = true\n             show_selected_bar = false\n",
+        );
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        assert_eq!(s.theme.name, "paper");
+        let m = s.theme.metrics;
+        assert_eq!(m.pad_x, 6);
+        assert_eq!(m.pad_y, Metrics::default().pad_y);
+        assert_eq!(m.font_size, 21);
+        assert_eq!(m.opacity, 80);
+        assert_eq!(m.min_width, 180);
+        // [xime] 开关优先于 [metrics]
+        assert!(!m.show_header);
+        assert!(m.show_selected_bar);
+        assert!(!m.show_shadow);
+        assert!(!m.show_preedit);
+        assert!(!m.show_page_number);
+        assert!(m.number_with_dot);
+
+        // 仅写 [metrics] 也要识别开关
+        let ini2 = Ini::parse("[metrics]\nshow_header = false\nnumber_with_dot = true\n");
+        let mut s2 = Settings::default();
+        s2.apply(&ini2, Path::new("."));
+        assert!(!s2.theme.metrics.show_header);
+        assert!(s2.theme.metrics.number_with_dot);
+
+        // 数值范围夹紧
+        let ini3 = Ini::parse("[metrics]\nfont_size = 99\nopacity = 10\nmin_width = 9999\n");
+        let mut s3 = Settings::default();
+        s3.apply(&ini3, Path::new("."));
+        assert_eq!(s3.theme.metrics.font_size, 28);
+        assert_eq!(s3.theme.metrics.opacity, 50);
+        assert_eq!(s3.theme.metrics.min_width, 640);
+    }
+
+    #[test]
+    fn legacy_accent_config_derives_selected_bg_and_derived_slots() {
+        let ini = Ini::parse("[xime]\ntheme = light\n[colors]\naccent = #336699\n");
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        let accent = argb(255, 0x33, 0x66, 0x99);
+        let white = argb(255, 255, 255, 255);
+        assert_eq!(s.theme.colors.accent, accent);
+        assert_eq!(s.theme.colors.sel_bg, accent, "旧配置只写 accent 时选中底跟随 accent");
+        assert_eq!(s.theme.colors.sel_text, white, "旧配置默认选中文字为白色");
+        assert_eq!(s.theme.colors.sel_number, white);
+        assert_eq!(s.theme.colors.preedit, accent);
+        assert_eq!(s.theme.colors.preedit_caret, accent);
+        assert_eq!(s.theme.colors.selected_bar, accent);
+        assert_eq!(s.theme.colors.bg, Theme::light().colors.bg);
+
+        // 旧 selected_text 同时作用于选中序号
+        let ini_old = Ini::parse("[xime]\ntheme = light\n[colors]\naccent = #336699\nselected_text = #ffeeaa\n");
+        let mut s_old = Settings::default();
+        s_old.apply(&ini_old, Path::new("."));
+        assert_eq!(s_old.theme.colors.sel_text, argb(255, 0xff, 0xee, 0xaa));
+        assert_eq!(s_old.theme.colors.sel_number, argb(255, 0xff, 0xee, 0xaa));
+    }
+
+    #[test]
+    fn new_color_slots_parse_explicitly() {
+        let ini = Ini::parse(
+            "[xime]\n             theme = ink\n             [colors]\n             bg = #102030\n             border = #80405060\n             text = #a0b0c0\n             number = #708090\n             accent = #112233\n             selected_bg = #445566\n             selected_text = #ddeeff\n             selected_number = #010203\n             preedit = #040506\n             preedit_caret = #070809\n             selected_bar = #0a0b0c\n",
+        );
+        let mut s = Settings::default();
+        s.apply(&ini, Path::new("."));
+        let c = s.theme.colors;
+        assert_eq!(c.bg, argb(255, 0x10, 0x20, 0x30));
+        // 保持既有 #AARRGGBB（alpha 在前）语义
+        assert_eq!(c.border, argb(0x80, 0x40, 0x50, 0x60));
+        assert_eq!(c.text, argb(255, 0xa0, 0xb0, 0xc0));
+        assert_eq!(c.number, argb(255, 0x70, 0x80, 0x90));
+        assert_eq!(c.accent, argb(255, 0x11, 0x22, 0x33));
+        assert_eq!(c.sel_bg, argb(255, 0x44, 0x55, 0x66));
+        assert_eq!(c.sel_text, argb(255, 0xdd, 0xee, 0xff));
+        assert_eq!(c.sel_number, argb(255, 0x01, 0x02, 0x03));
+        assert_eq!(c.preedit, argb(255, 0x04, 0x05, 0x06));
+        assert_eq!(c.preedit_caret, argb(255, 0x07, 0x08, 0x09));
+        assert_eq!(c.selected_bar, argb(255, 0x0a, 0x0b, 0x0c));
+
+        // 短别名 sel_bg / sel_text / sel_number 也可用
+        let ini2 = Ini::parse(
+            "[colors]\nsel_bg = #010203\nsel_text = #040506\nsel_number = #070809\n",
+        );
+        let mut s2 = Settings::default();
+        s2.apply(&ini2, Path::new("."));
+        assert_eq!(s2.theme.colors.sel_bg, argb(255, 1, 2, 3));
+        assert_eq!(s2.theme.colors.sel_text, argb(255, 4, 5, 6));
+        assert_eq!(s2.theme.colors.sel_number, argb(255, 7, 8, 9));
+    }
+
+    #[test]
+    fn from_xime_parses_new_colors_and_metrics() {
+        let ini = Ini::parse(
+            "[xime]\ndark = true\n             [colors]\naccent = #112233\nselected_bg = #445566\nnumber = #778899\n             preedit = #aabbcc\npreedit_caret = #ddeeff\nselected_bar = #010203\nselected_number = #040506\n             [metrics]\nfont_size = 22\nopacity = 70\nmin_width = 160\nshow_header = false\nshow_preedit = false\nshow_page_number = false\nshow_selected_bar = true\nshow_shadow = false\nnumber_with_dot = true\n",
+        );
+        let t = Theme::from_xime(&ini, "custom");
+        assert!(t.dark);
+        assert_eq!(t.name, "custom");
+        assert_eq!(t.colors.accent, argb(255, 0x11, 0x22, 0x33));
+        assert_eq!(t.colors.sel_bg, argb(255, 0x44, 0x55, 0x66));
+        assert_eq!(t.colors.number, argb(255, 0x77, 0x88, 0x99));
+        assert_eq!(t.colors.preedit, argb(255, 0xaa, 0xbb, 0xcc));
+        assert_eq!(t.colors.preedit_caret, argb(255, 0xdd, 0xee, 0xff));
+        assert_eq!(t.colors.selected_bar, argb(255, 0x01, 0x02, 0x03));
+        assert_eq!(t.colors.sel_number, argb(255, 0x04, 0x05, 0x06));
+        let m = t.metrics;
+        assert_eq!((m.font_size, m.opacity, m.min_width), (22, 70, 160));
+        assert!(!m.show_header);
+        assert!(!m.show_preedit);
+        assert!(!m.show_page_number);
+        assert!(m.show_selected_bar);
+        assert!(!m.show_shadow);
+        assert!(m.number_with_dot);
     }
 
     fn stamp_tmp_dir(tag: &str) -> PathBuf {

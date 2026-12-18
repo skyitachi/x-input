@@ -6,15 +6,15 @@
 
 use crate::render::{argb, Canvas};
 
-// 内边距/圆角随字号一起放大：图集现在是 32px 字（`FONT_PX`），
-// 按 24px 那套数字排版会显得又挤又小。这些值只在 measure/paint 里用，
-// 两边一致就不会错位。
-pub const PAD_X: i32 = 11;
-pub const PAD_Y: i32 = 6;
-pub const ITEM_PAD_X: i32 = 9;
-pub const ITEM_GAP: i32 = 4;
-pub const ROW_GAP: i32 = 2;
-pub const RADIUS: i32 = 11;
+// 默认几何对齐 MSIME 候选卡片（CandidateChromeMetrics）：
+// 4px 内边距、8px 项内留白、2px 项间距、1px 行间距、10px 圆角。
+// 这些值只在 measure/paint 里用，两边一致就不会错位。
+pub const PAD_X: i32 = 4;
+pub const PAD_Y: i32 = 4;
+pub const ITEM_PAD_X: i32 = 8;
+pub const ITEM_GAP: i32 = 2;
+pub const ROW_GAP: i32 = 1;
+pub const RADIUS: i32 = 10;
 
 /// 候选面板形态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,63 @@ pub enum Mode {
     Osd,
 }
 
+/// 外阴影在像素缓冲四周额外留出的逻辑像素包围带。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl ShadowInsets {
+    pub const ZERO: ShadowInsets = ShadowInsets { left: 0, top: 0, right: 0, bottom: 0 };
+}
+
+/// 统一渲染帧：候选窗与切换提示共用同一套字段，贯通所有前端。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateFrame {
+    /// 首行拼音（中文态取引擎 preedit，英文态取前缀补全串）
+    pub preedit: String,
+    /// 当前页候选（已按分页切片）
+    pub cands: Vec<String>,
+    /// 当前选中下标（页内下标）
+    pub selected: usize,
+    /// 当前页码（从 0 开始）
+    pub page_index: usize,
+    /// 总页数（至少 1）
+    pub page_count: usize,
+    pub has_prev: bool,
+    pub has_next: bool,
+    pub mode: Mode,
+}
+
+impl Default for CandidateFrame {
+    fn default() -> Self {
+        CandidateFrame {
+            preedit: String::new(),
+            cands: Vec::new(),
+            selected: 0,
+            page_index: 0,
+            page_count: 1,
+            has_prev: false,
+            has_next: false,
+            mode: Mode::Zh,
+        }
+    }
+}
+
+impl CandidateFrame {
+    /// 切换提示帧：只有一个标签，不分页。
+    pub fn osd(label: &str) -> CandidateFrame {
+        CandidateFrame {
+            cands: vec![label.to_string()],
+            mode: Mode::Osd,
+            ..CandidateFrame::default()
+        }
+    }
+}
+
 impl Default for Style {
     fn default() -> Self {
         Style {
@@ -98,31 +155,62 @@ impl Style {
     }
 }
 
+/// 主题全部色槽，均为预乘 ARGB8888。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Colors {
+    /// 卡片底色
     pub bg: u32,
+    /// 1px 细描边
     pub border: u32,
+    /// 未选中候选正文
     pub text: u32,
+    /// 未选中候选序号（独立次要色）
+    pub number: u32,
+    /// 主题强调色（光标、拼音默认色、竖条默认色）
     pub accent: u32,
+    /// 选中项填充底（可为实心或半透明强调色）
+    pub sel_bg: u32,
+    /// 选中项正文
     pub sel_text: u32,
+    /// 选中项序号
+    pub sel_number: u32,
+    /// 首行拼音文字色（默认等于 accent）
+    pub preedit: u32,
+    /// 首行光标竖线色（默认等于 accent）
+    pub preedit_caret: u32,
+    /// 选中项左侧 3px 竖条色（默认等于 accent）
+    pub selected_bar: u32,
 }
 
+/// 系统自动明暗主题的基准配色（`system` 浅/深）。
 pub fn colors(dark: bool) -> Colors {
     if dark {
         Colors {
-            bg: argb(242, 32, 33, 37),
-            border: argb(56, 255, 255, 255),
-            text: argb(255, 236, 237, 242),
-            accent: argb(255, 59, 122, 245),
+            bg: argb(247, 0x28, 0x28, 0x2A),
+            border: argb(31, 255, 255, 255),
+            text: argb(255, 0xF5, 0xF5, 0xF7),
+            number: argb(255, 0x98, 0x98, 0x9D),
+            accent: argb(255, 0x5F, 0xBF, 0x84),
+            sel_bg: argb(255, 0x17, 0x78, 0x3F),
             sel_text: argb(255, 255, 255, 255),
+            sel_number: argb(209, 255, 255, 255),
+            preedit: argb(255, 0x5F, 0xBF, 0x84),
+            preedit_caret: argb(255, 0x5F, 0xBF, 0x84),
+            selected_bar: argb(255, 0x5F, 0xBF, 0x84),
         }
     } else {
         Colors {
-            bg: argb(247, 251, 252, 254),
-            border: argb(36, 0, 0, 0),
-            text: argb(255, 23, 24, 28),
-            accent: argb(255, 47, 107, 255),
+            bg: argb(247, 255, 255, 255),
+            border: argb(31, 0, 0, 0),
+            text: argb(255, 0x1D, 0x1D, 0x1F),
+            number: argb(255, 0x6E, 0x6E, 0x73),
+            accent: argb(255, 0x2C, 0x7A, 0x4B),
+            sel_bg: argb(255, 0x2C, 0x7A, 0x4B),
             sel_text: argb(255, 255, 255, 255),
+            sel_number: argb(209, 255, 255, 255),
+            preedit: argb(255, 0x2C, 0x7A, 0x4B),
+            preedit_caret: argb(255, 0x2C, 0x7A, 0x4B),
+            selected_bar: argb(255, 0x2C, 0x7A, 0x4B),
         }
     }
 }
@@ -224,12 +312,17 @@ pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
 
     let mut col = style.theme.colors;
     if mode == Mode::En {
-        // 青色：英文态标识。只换选中块颜色，不动任何尺寸计算
-        col.accent = if style.theme.dark {
+        // 青色：英文态标识。只换强调/选中块颜色，不动任何尺寸计算
+        let teal = if style.theme.dark {
             argb(255, 20, 160, 133)
         } else {
             argb(255, 13, 148, 136)
         };
+        col.accent = teal;
+        col.sel_bg = teal;
+        col.preedit = teal;
+        col.preedit_caret = teal;
+        col.selected_bar = teal;
     }
     let rh = row_h(c, style);
     let text_pad = (rh - lh) / 2; // 高亮块外扩后文字要居中
@@ -251,8 +344,8 @@ pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
         c.round_rect(0, 0, c.w, c.h, m.radius, col.bg);
     }
 
-    // 选中项统一用圆角高亮块 + 反白文字
-    let item = |c: &mut Canvas, x: i32, y: i32, w: i32, text: &str, sel: bool| {
+    // 选中项用 sel_bg 圆角高亮块；序号与正文分别走 number / text 色槽
+    let item = |c: &mut Canvas, x: i32, y: i32, w: i32, idx: usize, cand: &str, with_dot: bool, sel: bool| {
         if sel {
             c.round_rect(
                 x,
@@ -260,12 +353,22 @@ pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
                 w,
                 lh + m.hl_pad_y * 2,
                 m.hl_radius,
-                col.accent,
+                col.sel_bg,
             );
-            c.text(x + m.item_pad_x, y, text, col.sel_text);
-        } else {
-            c.text(x + m.item_pad_x, y, text, col.text);
         }
+        let (text_color, num_color) = if sel {
+            (col.sel_text, col.sel_number)
+        } else {
+            (col.text, col.number)
+        };
+        let num = if with_dot {
+            format!("{}.", idx + 1)
+        } else {
+            format!("{}", idx + 1)
+        };
+        c.text(x + m.item_pad_x, y, &num, num_color);
+        let tx = x + m.item_pad_x + c.text_width(&num) + c.text_width(" ");
+        c.text(tx, y, cand, text_color);
     };
 
     match style.layout {
@@ -275,7 +378,7 @@ pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
             for (i, cand) in cands.iter().enumerate() {
                 let l = label(i, cand, true);
                 let item_w = c.text_width(&l) + m.item_pad_x * 2;
-                item(c, x, y, item_w, &l, i == 0);
+                item(c, x, y, item_w, i, cand, true, i == 0);
                 x += item_w + m.item_gap;
             }
         }
@@ -283,8 +386,7 @@ pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
             let item_w = c.w - m.pad_x * 2;
             for (i, cand) in cands.iter().enumerate() {
                 let y = m.pad_y + i as i32 * (rh + m.row_gap) + text_pad;
-                let l = label(i, cand, true);
-                item(c, m.pad_x, y, item_w, &l, i == 0);
+                item(c, m.pad_x, y, item_w, i, cand, true, i == 0);
             }
         }
         Layout::Grid => {
@@ -295,8 +397,7 @@ pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
                 let i = i as i32;
                 let x = m.pad_x + (i % cols) * (cell_w + m.item_gap);
                 let y = m.pad_y + (i / cols) * (rh + m.row_gap) + text_pad;
-                let l = label(i as usize, cand, false);
-                item(c, x, y, cell_w, &l, i == 0);
+                item(c, x, y, cell_w, i as usize, cand, false, i == 0);
             }
         }
     }
@@ -403,6 +504,35 @@ mod tests {
         assert_eq!(Style { layout: Layout::Grid, cols: 3, dark: false, ..Style::default() }.max_items(), 9);
         assert_eq!(Style { layout: Layout::Grid, cols: 9, dark: false, ..Style::default() }.max_items(), 9);
         assert_eq!(Style { layout: Layout::Grid, cols: 2, dark: false, ..Style::default() }.max_items(), 6);
+    }
+
+    #[test]
+    fn paint_selected_uses_sel_bg_and_number_slots() {
+        let v = vec!["你好".to_string()];
+        let probe = Canvas::new(1, 1);
+        let mut base = Style::default();
+        base.theme.colors.sel_bg = argb(255, 200, 30, 40);
+        let (w, h) = measure(&probe, &v, &base);
+        let mut a = Canvas::new(w, h);
+        paint(&mut a, &v, &base, Mode::Zh);
+        // 选中块内、文字左侧的像素应就是 sel_bg（不透明，直接覆盖在底色上）
+        let px = a.px[((PAD_Y + 1) * w + PAD_X + 3) as usize];
+        assert_eq!(px, base.theme.colors.sel_bg, "选中块底色应取 sel_bg");
+
+        // 未选中序号色变化必须影响输出
+        let mut b_style = base.clone();
+        b_style.theme.colors.number = argb(255, 255, 0, 255);
+        let mut b = Canvas::new(w, h);
+        paint(&mut b, &v, &b_style, Mode::Zh);
+        // 第一项是选中项，用 sel_number；改 number 不应影响它
+        assert_eq!(a.px, b.px);
+
+        // 选中序号色变化必须影响输出
+        let mut c_style = base.clone();
+        c_style.theme.colors.sel_number = argb(255, 255, 0, 255);
+        let mut c = Canvas::new(w, h);
+        paint(&mut c, &v, &c_style, Mode::Zh);
+        assert_ne!(a.px, c.px, "选中序号应使用 sel_number");
     }
 
     #[test]

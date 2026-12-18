@@ -1,4 +1,4 @@
-// 候选条的 Slint 界面。
+// 候选条的 Slint 界面：复刻 MSIME 候选卡片、首行拼音/页码与卡片风 OSD。
 //
 // 这里只管「长什么样」：布局、间距、圆角、配色都由 Slint 描述，
 // 尺寸也由 Slint 的布局约束算出来，不再用 popup.rs 里的手写度量。
@@ -13,27 +13,37 @@
 // 铺满整块大画布（那样 alpha 裁剪会把候选条裁成画布大小）。
 
 export global Theme {
-    in-out property <color> bg: #1f1f1f;
-    in-out property <color> border: #3a3a3a;
-    in-out property <color> text: #e8e8e8;
-    in-out property <color> hint: #8f8f8f;
-    // 翻页箭头：弱化灰，比候选更淡，只作「还能翻页」的提示
-    in-out property <color> arrow: #9aa0a6;
-    in-out property <color> sel-bg: #2f6fbf;
-    in-out property <color> sel-text: #ffffff;
+    in-out property <color> bg: #ffffff;
+    in-out property <color> border: #1f1f1f;
+    in-out property <color> text: #1a1a1a;
+    in-out property <color> number: #6a6f76;
+    in-out property <color> accent: #005fb8;
+    in-out property <color> sel-bg: #005fb8;
+    in-out property <color> sel-text: #005fb8;
+    in-out property <color> sel-number: #6a6f76;
+    in-out property <color> preedit-color: #005fb8;
+    in-out property <color> caret-color: #005fb8;
+    in-out property <color> sel-bar-color: #005fb8;
+    in-out property <color> arrow: #6a6f76;
+    in-out property <color> arrow-disabled: #b3b3b3;
 
-    in-out property <length> radius: 11px;
-    in-out property <length> pad-x: 11px;
-    in-out property <length> pad-y: 6px;
-    in-out property <length> item-pad-x: 7px;
-    in-out property <length> item-gap: 4px;
-    in-out property <length> row-gap: 2px;
-    in-out property <length> font-size: 14px;
-    in-out property <length> row-height: 26px;
+    in-out property <length> radius: 10px;
     in-out property <length> hl-radius: 6px;
+    in-out property <length> pad-x: 4px;
+    in-out property <length> pad-y: 4px;
+    in-out property <length> item-pad-x: 8px;
+    in-out property <length> item-gap: 2px;
+    in-out property <length> row-gap: 1px;
+    in-out property <length> font-size: 15px;
+    in-out property <length> row-height: 27px;
     in-out property <length> border-w: 1px;
-    // 切换提示的最小宽度：只有「中」「EN」两个字时，胶囊别缩成一个方块
-    in-out property <length> osd-min-w: 40px;
+    in-out property <length> min-width: 0px;
+
+    in-out property <bool> show-selected-bar: false;
+    in-out property <bool> with-dot: false;
+    in-out property <bool> show-header: true;
+    in-out property <bool> show-preedit: true;
+    in-out property <bool> show-page-number: true;
 }
 
 export enum Layout {
@@ -61,14 +71,12 @@ component SegView inherits Rectangle {
     background: transparent;
     width: inner.preferred-width;
     // 撑满行高，否则这个固定高度的矩形在候选行里会被顶对齐，
-    // 图标整体比序号高出一截（图标 26 行高里只占 18，差值全落到上边）。
+    // 图标整体比序号高出一截。
     height: Theme.row-height;
 
     inner := HorizontalLayout {
         Image {
             source: seg.icon;
-            // 高度交给整行，宽度保持正方形：image-fit: contain 会按宽度等比
-            // 缩成 18×18 并在竖直方向居中，图标与序号就落在同一条中线上。
             width: seg.is-icon ? Theme.font-size + 4px : 0px;
             height: seg.is-icon ? Theme.row-height : 0px;
             image-fit: contain;
@@ -83,33 +91,136 @@ component SegView inherits Rectangle {
     }
 }
 
+// 首行：左侧强调色半粗体拼音 + 1.5px 光标竖线，右侧 `1 / N` 与 ‹ › 箭头。
+component HeaderRow inherits Rectangle {
+    in property <string> preedit: "";
+    in property <int> page-index: 0;
+    in property <int> page-count: 1;
+    in property <bool> show-preedit-row: false;
+    in property <bool> show-pager-row: false;
+    in property <bool> has-prev: false;
+    in property <bool> has-next: false;
+
+    height: max(26px, Theme.font-size + 10px);
+    background: transparent;
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 4px;
+        spacing: 6px;
+        cross-axis-alignment: center;
+
+        if show-preedit-row : HorizontalLayout {
+            spacing: 1.5px;
+            alignment: start;
+            cross-axis-alignment: center;
+
+            Text {
+                text: preedit;
+                color: Theme.preedit-color;
+                font-size: Theme.font-size;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                width: 1.5px;
+                height: Theme.font-size;
+                border-radius: 0.75px;
+                background: Theme.caret-color;
+                cross-axis-self-alignment: center;
+            }
+        }
+        // 中间弹性占位：把页码与箭头推到最右侧，同时保证左侧至少留 12px
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 12px;
+            background: transparent;
+        }
+        if show-pager-row : HorizontalLayout {
+            spacing: 2px;
+            alignment: end;
+            cross-axis-alignment: center;
+
+            Text {
+                text: "\{page-index + 1} / \{page-count}";
+                color: Theme.number;
+                font-size: max(11px, Theme.font-size - 2px);
+                vertical-alignment: center;
+            }
+            Text {
+                text: "‹";
+                width: 18px;
+                color: has-prev ? Theme.number : Theme.arrow-disabled;
+                font-size: max(11px, Theme.font-size - 2px);
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "›";
+                width: 18px;
+                color: has-next ? Theme.number : Theme.arrow-disabled;
+                font-size: max(11px, Theme.font-size - 2px);
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// 翻页箭头（首行关闭时的回退显示）
+component PagerArrow inherits Text {
+    in property <bool> forward: false;
+    text: forward ? "›" : "‹";
+    color: Theme.arrow;
+    font-size: max(11px, Theme.font-size - 2px);
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
 component Chip inherits Rectangle {
-    in property <int> index: 0;
+    in property <int> index: 1;
     in property <[Seg]> segments: [];
     in property <bool> selected: false;
-    // 横排/竖排用「1.」带点序号，网格用「1 」空格序号（对齐 fcitx5）
-    in property <bool> with-dot: true;
+    // 是否带点序号（默认无点 "1"，开启后 "1."）
+    in property <bool> with-dot: false;
     // 网格用：统一列宽。横排/竖排留 0，宽度仍由内容撑开。
     in property <length> cell-w: 0px;
     in property <bool> fixed-w: false;
+    // 竖排用：宽度撑满卡片内容区，让选中高亮块铺满整行。
+    in property <bool> fill-w: false;
 
     height: Theme.row-height;
     border-radius: Theme.hl-radius;
     background: selected ? Theme.sel-bg : transparent;
-    // 同一列必须等宽，否则每行按自己的内容排，列在竖直方向上就错开了。
-    width: fixed-w ? cell-w : inner.preferred-width;
+    // 横排按内容宽，网格按统一列宽，竖排由 layout 拉伸到整行宽。
+    // 不用 width 固定死，否则竖排的 horizontal-stretch 会被覆盖。
+    min-width: fixed-w ? cell-w : inner.preferred-width;
+    max-width: fill-w ? 10000px : (fixed-w ? cell-w : inner.preferred-width);
+    horizontal-stretch: fill-w ? 1 : 0;
+
+    // 选中项左侧可选 3px 竖直强调条
+    if selected && Theme.show-selected-bar : Rectangle {
+        x: 2px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: max(10px, Theme.font-size * 0.8);
+        border-radius: 1.5px;
+        background: Theme.sel-bar-color;
+    }
 
     inner := HorizontalLayout {
-        padding-left: Theme.item-pad-x;
+        // 竖条占位时序号前多让 6px，避免被竖条压住
+        padding-left: Theme.show-selected-bar ? Theme.item-pad-x + 6px : Theme.item-pad-x;
         padding-right: Theme.item-pad-x;
-        spacing: 3px;
+        spacing: 4px;
         // 网格里格子等宽，内容必须靠左；居中会让同一列的序号随词长左右浮动
         alignment: start;
+        cross-axis-alignment: center;
 
         Text {
-            text: with-dot ? "\{index}." : "\{index} ";
-            color: selected ? Theme.sel-text : Theme.hint;
-            font-size: Theme.font-size - 2px;
+            text: with-dot ? "\{index}." : "\{index}";
+            color: selected ? Theme.sel-number : Theme.number;
+            font-size: max(10px, Theme.font-size * 0.8);
             vertical-alignment: center;
         }
 
@@ -128,41 +239,49 @@ export component CandidateBar inherits Window {
     in property <int> cols: 3;
     // 网格统一列宽，由 Rust 侧按最长候选算好传进来（Slint 不暴露文字测量 API）
     in property <length> grid-cell-w: 0px;
+    // 首行拼音与分页信息
+    in property <string> preedit: "";
+    in property <int> selected-index: 0;
+    in property <int> page-index: 0;
+    in property <int> page-count: 1;
     // 翻页提示：有上一页/下一页时在候选列表两端显示箭头
     in property <bool> has-prev: false;
     in property <bool> has-next: false;
     // 中英切换提示：只画一个居中的标签，没有序号、没有选中态。
-    // 用独立开关而不是给 Layout 加变体——Layout 同时是配置项，
-    // 多一个 osd 会让 "layout = osd" 变成合法配置。
     in property <bool> osd: false;
     in property <string> osd-label: "";
 
     background: transparent;
 
-    // 互斥：osd 打开时三个候选形态全部让位
+    property <bool> show-preedit-row: Theme.show-preedit && preedit != "";
+    property <bool> show-pager-row: Theme.show-page-number && page-count > 1;
+    property <bool> header-visible: Theme.show-header && (show-preedit-row || show-pager-row);
+    // 首行关闭但仍有翻页时，退回候选列表两端显示箭头
+    property <bool> list-prev: !header-visible && page-count > 1 && has-prev;
+    property <bool> list-next: !header-visible && page-count > 1 && has-next;
+
+    // 卡片风 OSD：高 32px、最小宽 36px、8px 圆角、主题底色与描边
     if osd : Rectangle {
         x: 0;
         y: 0;
-        width: max(osd-items.preferred-width, Theme.osd-min-w);
-        height: osd-items.preferred-height;
-        border-radius: Theme.radius;
-        // 用强调色而不是候选条的底色：浅色主题下白底白窗几乎看不见，
-        // 深色主题下深底深终端同样糊成一片。强调色在两种背景上都能读清，
-        // 而且和「候选」在视觉上天然分开。
-        background: Theme.sel-bg;
-        border-width: Theme.border-w;
-        border-color: Theme.sel-bg;
+        width: max(osd-items.preferred-width, 36px);
+        height: 32px;
+        border-radius: 8px;
+        background: Theme.bg;
+        border-width: max(1px, Theme.border-w);
+        border-color: Theme.border;
 
         osd-items := HorizontalLayout {
-            padding-left: Theme.pad-x;
-            padding-right: Theme.pad-x;
-            padding-top: Theme.pad-y;
-            padding-bottom: Theme.pad-y;
+            padding-left: 10px;
+            padding-right: 10px;
+            alignment: center;
+            cross-axis-alignment: center;
 
             Text {
                 text: osd-label;
-                color: Theme.sel-text;
-                font-size: Theme.font-size;
+                color: Theme.text;
+                font-size: 16px;
+                font-weight: 500;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
@@ -172,37 +291,43 @@ export component CandidateBar inherits Window {
     if !osd && layout == Layout.horizontal : Rectangle {
         x: 0;
         y: 0;
-        width: h-items.preferred-width;
+        width: max(h-items.preferred-width, Theme.min-width);
         height: h-items.preferred-height;
         border-radius: Theme.radius;
         background: Theme.bg;
         border-width: Theme.border-w;
         border-color: Theme.border;
 
-        h-items := HorizontalLayout {
+        h-items := VerticalLayout {
             padding-left: Theme.pad-x;
             padding-right: Theme.pad-x;
             padding-top: Theme.pad-y;
             padding-bottom: Theme.pad-y;
-            spacing: Theme.item-gap;
+            spacing: 2px;
 
-            if has-prev : Text {
-                text: "‹";
-                color: Theme.arrow;
-                font-size: Theme.font-size - 2px;
-                vertical-alignment: center;
+            if header-visible : HeaderRow {
+                preedit: preedit;
+                page-index: page-index;
+                page-count: page-count;
+                show-preedit-row: show-preedit-row;
+                show-pager-row: show-pager-row;
+                has-prev: has-prev;
+                has-next: has-next;
             }
-            for c[i] in candidates : Chip {
-                index: i + 1;
-                segments: c;
-                selected: i == 0;
-                with-dot: true;
-            }
-            if has-next : Text {
-                text: "›";
-                color: Theme.arrow;
-                font-size: Theme.font-size - 2px;
-                vertical-alignment: center;
+
+            HorizontalLayout {
+                spacing: Theme.item-gap;
+                alignment: start;
+                cross-axis-alignment: center;
+
+                if list-prev : PagerArrow { forward: false; }
+                for c[i] in candidates : Chip {
+                    index: i + 1;
+                    segments: c;
+                    selected: i == selected-index;
+                    with-dot: Theme.with-dot;
+                }
+                if list-next : PagerArrow { forward: true; }
             }
         }
     }
@@ -210,7 +335,7 @@ export component CandidateBar inherits Window {
     if !osd && layout == Layout.vertical : Rectangle {
         x: 0;
         y: 0;
-        width: v-items.preferred-width;
+        width: max(v-items.preferred-width, Theme.min-width);
         height: v-items.preferred-height;
         border-radius: Theme.radius;
         background: Theme.bg;
@@ -222,25 +347,30 @@ export component CandidateBar inherits Window {
             padding-right: Theme.pad-x;
             padding-top: Theme.pad-y;
             padding-bottom: Theme.pad-y;
-            spacing: Theme.row-gap;
+            spacing: 2px;
 
-            if has-prev : Text {
-                text: "‹";
-                color: Theme.arrow;
-                font-size: Theme.font-size - 2px;
-                horizontal-alignment: center;
+            if header-visible : HeaderRow {
+                preedit: preedit;
+                page-index: page-index;
+                page-count: page-count;
+                show-preedit-row: show-preedit-row;
+                show-pager-row: show-pager-row;
+                has-prev: has-prev;
+                has-next: has-next;
             }
-            for c[i] in candidates : Chip {
-                index: i + 1;
-                segments: c;
-                selected: i == 0;
-                with-dot: true;
-            }
-            if has-next : Text {
-                text: "›";
-                color: Theme.arrow;
-                font-size: Theme.font-size - 2px;
-                horizontal-alignment: center;
+
+            VerticalLayout {
+                spacing: Theme.row-gap;
+
+                if list-prev : PagerArrow { forward: false; }
+                for c[i] in candidates : Chip {
+                    index: i + 1;
+                    segments: c;
+                    selected: i == selected-index;
+                    with-dot: Theme.with-dot;
+                    fill-w: true;
+                }
+                if list-next : PagerArrow { forward: true; }
             }
         }
     }
@@ -248,7 +378,7 @@ export component CandidateBar inherits Window {
     if !osd && layout == Layout.grid : Rectangle {
         x: 0;
         y: 0;
-        width: g-items.preferred-width;
+        width: max(g-items.preferred-width, Theme.min-width);
         height: g-items.preferred-height;
         border-radius: Theme.radius;
         background: Theme.bg;
@@ -260,31 +390,37 @@ export component CandidateBar inherits Window {
             padding-right: Theme.pad-x;
             padding-top: Theme.pad-y;
             padding-bottom: Theme.pad-y;
-            spacing: Theme.row-gap;
+            spacing: 2px;
 
-            if has-prev : Text {
-                text: "‹";
-                color: Theme.arrow;
-                font-size: Theme.font-size - 2px;
-                horizontal-alignment: center;
+            if header-visible : HeaderRow {
+                preedit: preedit;
+                page-index: page-index;
+                page-count: page-count;
+                show-preedit-row: show-preedit-row;
+                show-pager-row: show-pager-row;
+                has-prev: has-prev;
+                has-next: has-next;
             }
-            for row[i] in rows : HorizontalLayout {
-                spacing: Theme.item-gap;
 
-                for c[j] in row : Chip {
-                    index: i * cols + j + 1;
-                    segments: c;
-                    selected: i == 0 && j == 0;
-                    with-dot: false;
-                    cell-w: grid-cell-w;
-                    fixed-w: true;
+            VerticalLayout {
+                spacing: Theme.row-gap;
+
+                if list-prev : PagerArrow { forward: false; }
+                for row[i] in rows : HorizontalLayout {
+                    spacing: Theme.item-gap;
+                    alignment: start;
+                    cross-axis-alignment: center;
+
+                    for c[j] in row : Chip {
+                        index: i * cols + j + 1;
+                        segments: c;
+                        selected: i * cols + j == selected-index;
+                        with-dot: Theme.with-dot;
+                        cell-w: grid-cell-w;
+                        fixed-w: true;
+                    }
                 }
-            }
-            if has-next : Text {
-                text: "›";
-                color: Theme.arrow;
-                font-size: Theme.font-size - 2px;
-                horizontal-alignment: center;
+                if list-next : PagerArrow { forward: true; }
             }
         }
     }

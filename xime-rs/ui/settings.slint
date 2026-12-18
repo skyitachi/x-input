@@ -35,7 +35,7 @@ export struct FieldData {
     id: string,
     label: string,
     help: string,
-    // 0=分段选择 1=步进数字 2=表格 3=只读
+    // 0=分段选择/开关 1=步进数字 2=表格 3=只读
     kind: int,
     visible: bool,
     value: string,
@@ -179,7 +179,9 @@ component Segmented inherits Rectangle {
     callback pick(string);
 
     height: Skin.control-h;
-    width: Math.max(96px, options.length * 72px + 4px);
+    // 6 个主题选项时每格 72px 会撑破 720px 默认窗口：超过 4 项改用紧凑的
+    // 58px 单格，总宽约 352px，右侧余量充足。
+    width: Math.max(96px, options.length * (options.length > 4 ? 58px : 72px) + 4px);
     border-radius: Skin.radius-control;
     background: Skin.track;
 

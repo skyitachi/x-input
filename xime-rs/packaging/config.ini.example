@@ -14,14 +14,30 @@ layout = horizontal
 # grid 形态的列数，1..9
 cols = 3
 
-# 主题。三种写法：
-#   theme = light                      内置浅色
-#   theme = dark                       内置深色
-#   theme = fcitx:omarchy              直接用 fcitx5 的主题（推荐，见下）
+# 主题：
+#   theme = system                     跟随桌面明暗（默认）
+#   theme = shuishan | light | paper | night | ink | dark   内置主题
+#   theme = skin:demo                  MSIME 皮肤包（见下方放置目录）
+#   theme = fcitx:omarchy              直接用 fcitx5 主题（推荐）
 #   theme = ~/.config/xime/themes/mine.ini    自己的主题文件
 # 注意：主题里带颜色的键会覆盖本文件下面 [colors] 的同名项，反之亦然——
 # 后读到的赢，[colors] 在本文件内优先。
-theme = light
+theme = system
+
+# MSIME skin.toml 皮肤包放置目录（按顺序查找，同名先找到的生效）：
+#   $XDG_CONFIG_HOME/xime/skins/<名字>/skin.toml（默认 ~/.config/xime/skins/...）
+#   $XDG_DATA_HOME/xime/skins/<名字>/skin.toml（默认 ~/.local/share/xime/skins/...）
+#   /usr/share/xime/skins/<名字>/skin.toml
+# 放好后运行 xime --list-themes 能看到 skin:<名字>，或 --theme skin:<名字> 启用。
+# 改完配置后运行 xime --dump-theme 可核对完整色槽、度量与显示开关。
+
+# 外观显示开关（也可写在 [metrics] 段，[xime] 优先）：
+# show_header = true             首行拼音与页码（1 / N ‹ ›）
+# show_preedit = true            首行内显示拼音
+# show_page_number = true        首行右侧显示页码与翻页箭头
+# show_selected_bar = false      选中候选左侧 3px 竖条
+# show_shadow = true             卡片与切换提示的柔和外阴影（XIME_SHADOW=0 可临时关）
+# number_with_dot = false        序号带点（1. 你好）还是无点（1 你好）
 
 [colors]
 # 支持 #RGB / #RRGGBB / #AARRGGBB（alpha 在前，与 fcitx5、Qt 一致）
@@ -43,6 +59,12 @@ row_gap  = 2
 # 面板圆角、选中块圆角
 radius    = 11
 hl_radius = 7
+# 正文字号（10..=28 逻辑像素，默认 15）
+# font_size = 15
+# 卡片底色与描边不透明度（50..=100，默认 100；不影响文字色）
+# opacity = 100
+# 候选窗最小宽度（0 表示不限制）
+# min_width = 0
 # 选中块相对文字行的上下外扩
 hl_pad_y = 1
 # 面板描边宽度，0 表示不描边

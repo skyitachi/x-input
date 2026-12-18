@@ -304,16 +304,28 @@ fn to_field(f: &FormField) -> FieldData {
             0,
             ModelRc::new(VecModel::from(Vec::<TableRow>::new())),
         ),
-        FieldValue::Bool(b) => (
-            3,
-            if *b { "开" } else { "关" }.to_string(),
-            ModelRc::new(VecModel::from(Vec::<ChoiceOption>::new())),
-            0,
-            0,
-            0,
-            0,
-            ModelRc::new(VecModel::from(Vec::<TableRow>::new())),
-        ),
+        FieldValue::Bool(b) => {
+            let options = vec![
+                ChoiceOption {
+                    id: "on".into(),
+                    label: "开".into(),
+                },
+                ChoiceOption {
+                    id: "off".into(),
+                    label: "关".into(),
+                },
+            ];
+            (
+                0,
+                if *b { "on" } else { "off" }.to_string(),
+                ModelRc::new(VecModel::from(options)),
+                if *b { 0 } else { 1 },
+                0,
+                0,
+                0,
+                ModelRc::new(VecModel::from(Vec::<TableRow>::new())),
+            )
+        }
     };
 
     FieldData {

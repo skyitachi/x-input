@@ -1290,22 +1290,43 @@ impl Xime {
         if mode != popup::Mode::Osd {
             self.osd_deadline = None;
         }
-        let (shown, has_prev, has_next): (Vec<String>, bool, bool) = if mode == popup::Mode::Osd {
-            (cands.to_vec(), false, false)
+        let frame = if mode == popup::Mode::Osd {
+            let label = cands.first().map(String::as_str).unwrap_or("");
+            popup::CandidateFrame::osd(label)
         } else {
-            let (start, end) = page_range(cands.len(), self.sess.page, self.style.max_items());
-            (cands[start..end].to_vec(), self.sess.page > 0, end < cands.len())
+            let page_size = self.style.max_items().max(1);
+            let total = cands.len();
+            let page_index = if mode == popup::Mode::En { 0 } else { self.sess.page };
+            let (start, end) = page_range(total, page_index, page_size);
+            let preedit = if mode == popup::Mode::En {
+                self.sess.en.preedit().to_string()
+            } else if !self.sess.engine.preedit.is_empty() {
+                self.sess.engine.preedit.clone()
+            } else {
+                self.sess.engine.input.clone()
+            };
+            popup::CandidateFrame {
+                preedit,
+                cands: cands[start..end].to_vec(),
+                selected: 0,
+                page_index,
+                page_count: total.div_ceil(page_size).max(1),
+                has_prev: page_index > 0,
+                has_next: end < total,
+                mode,
+            }
         };
-        if shown.is_empty() {
+        if frame.cands.is_empty() {
             return self.popup_hide();
         }
 
         // 克隆的是轻量句柄（Sender），避免 `ui` 的借用挡住下面 `popup_hide(&mut self)`。
         let slint_ui = self.slint_ui.clone();
         let (w, h, pixels): (i32, i32, Vec<u32>) = match slint_ui.as_ref() {
-            Some(ui) if mode == popup::Mode::Osd => {
-                let Some((w, h, pixels)) =
-                    ui.render_osd(&shown[0], self.scale, &self.style)
+            Some(ui) if frame.mode == popup::Mode::Osd => {
+                let label = frame.cands[0].as_str();
+                let Some((w, h, pixels, _insets)) =
+                    ui.render_osd(label, self.scale, &self.style)
                 else {
                     return Ok(());
                 };
@@ -1315,8 +1336,8 @@ impl Xime {
                 (w, h, pixels)
             }
             Some(ui) => {
-                let Some((w, h, pixels)) =
-                    ui.render(&shown, has_prev, has_next, self.scale, &self.style)
+                let Some((w, h, pixels, _insets)) =
+                    ui.render_frame(&frame, self.scale, &self.style)
                 else {
                     return self.popup_hide();
                 };
@@ -1325,24 +1346,24 @@ impl Xime {
                 }
                 (w, h, pixels)
             }
-            None if mode == popup::Mode::Osd => {
+            None if frame.mode == popup::Mode::Osd => {
                 let probe = Canvas::new(1, 1);
-                let (w, h) = popup::measure_osd(&probe, &shown[0], &self.style);
+                let (w, h) = popup::measure_osd(&probe, &frame.cands[0], &self.style);
                 if w <= 0 || h <= 0 {
                     return Ok(());
                 }
                 let mut c = Canvas::new(w, h);
-                popup::paint(&mut c, &shown, &self.style, mode);
+                popup::paint(&mut c, &frame.cands, &self.style, frame.mode);
                 (w, h, c.px)
             }
             None => {
                 let probe = Canvas::new(1, 1);
-                let (w, h) = popup::measure(&probe, &shown, &self.style);
+                let (w, h) = popup::measure(&probe, &frame.cands, &self.style);
                 if w <= 0 || h <= 0 {
                     return Ok(());
                 }
                 let mut c = Canvas::new(w, h);
-                popup::paint(&mut c, &shown, &self.style, mode);
+                popup::paint(&mut c, &frame.cands, &self.style, frame.mode);
                 (w, h, c.px)
             }
         };
@@ -1557,12 +1578,10 @@ mod tests {
     }
 
     impl session::PopupSink for RecordingSink {
-        fn show(
+        fn show_frame(
             &self,
             _rect: (i32, i32, i32, i32),
-            _cands: &[String],
-            _sel: usize,
-            _mode: popup::Mode,
+            _frame: &popup::CandidateFrame,
         ) {
             self.calls.lock().unwrap().push("show");
         }

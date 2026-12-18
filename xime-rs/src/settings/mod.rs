@@ -253,6 +253,10 @@ fn coerce(doc: &SettingsDoc, id: &str, raw: &str) -> Result<model::Value, String
                 .parse()
                 .map_err(|_| format!("{id} 需要整数，收到 {raw}"))?,
         ),
+        Value::Bool(_) => Value::Bool(
+            model::parse_bool_text(raw)
+                .ok_or_else(|| format!("{id} 需要开/关（true/false、on/off），收到 {raw}"))?,
+        ),
         Value::Table(_) => Value::Table(
             raw.split(',')
                 .map(|row| {
