@@ -655,7 +655,14 @@ pub(crate) fn popup_x11_test(args: &[String], style: popup::Style) {
         .unwrap_or((200, 300));
     let cands: Vec<String> = match args.get(i + 2) {
         Some(s) => s.split('|').map(|x| x.to_string()).collect(),
-        None => vec!["你好".into(), "世界".into(), "候选窗".into()],
+        None => vec![
+            "你好".into(),
+            "妳好".into(),
+            "你号".into(),
+            "呢好".into(),
+            "尼号".into(),
+            "👋".into(),
+        ],
     };
     let popup = match x11_popup::Popup::spawn_with_style(style) {
         Some(p) => p,
@@ -664,7 +671,17 @@ pub(crate) fn popup_x11_test(args: &[String], style: popup::Style) {
             std::process::exit(1);
         }
     };
-    popup.show((pos.0, pos.1, 2, 20), &cands, 0, popup::Mode::Zh);
+    let frame = popup::CandidateFrame {
+        preedit: "nihao".into(),
+        cands: cands.clone(),
+        selected: 0,
+        page_index: 0,
+        page_count: 5,
+        has_prev: false,
+        has_next: true,
+        mode: popup::Mode::Zh,
+    };
+    popup.show_frame((pos.0, pos.1, 2, 20), &frame);
     println!(
         "候选窗已显示在 {},{}  {} 条候选，8 秒后收起",
         pos.0,
@@ -690,7 +707,14 @@ pub(crate) fn popup_layer_test(args: &[String], style: popup::Style) {
         .unwrap_or((200, 300));
     let cands: Vec<String> = match args.get(i + 2) {
         Some(s) => s.split('|').map(|x| x.to_string()).collect(),
-        None => vec!["你好".into(), "世界".into(), "候选窗".into()],
+        None => vec![
+            "你好".into(),
+            "妳好".into(),
+            "你号".into(),
+            "呢好".into(),
+            "尼号".into(),
+            "👋".into(),
+        ],
     };
     let popup = match layer_popup::Popup::spawn_with_style(style) {
         Some(p) => p,
@@ -699,7 +723,17 @@ pub(crate) fn popup_layer_test(args: &[String], style: popup::Style) {
             std::process::exit(1);
         }
     };
-    popup.show((pos.0, pos.1, 2, 20), &cands, 0, popup::Mode::Zh);
+    let frame = popup::CandidateFrame {
+        preedit: "nihao".into(),
+        cands: cands.clone(),
+        selected: 0,
+        page_index: 0,
+        page_count: 5,
+        has_prev: false,
+        has_next: true,
+        mode: popup::Mode::Zh,
+    };
+    popup.show_frame((pos.0, pos.1, 2, 20), &frame);
     println!(
         "layer-shell 候选窗已显示在 {},{}  {} 条候选，8 秒后收起",
         pos.0,

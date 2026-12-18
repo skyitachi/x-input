@@ -139,6 +139,7 @@ impl Popup {
     }
 
     /// 兼容旧探针/调用方的候选显示入口。
+    #[allow(dead_code)]
     pub fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: Mode) {
         let frame = CandidateFrame {
             cands: cands.to_vec(),
