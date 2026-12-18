@@ -173,7 +173,7 @@ impl SettingsDoc {
                     return Err("主题名不能为空".into());
                 }
                 self.settings.theme = config::resolve_theme(s)
-                    .ok_or_else(|| format!("找不到主题：{s}（可选 light / dark 或 fcitx5 主题名）"))?;
+                    .ok_or_else(|| format!("找不到主题：{s}（可选 system / shuishan / light / paper / night / ink / dark 或 fcitx5 主题名）"))?;
             }
             id::POPUP_BACKEND => {
                 let s = v.as_str();

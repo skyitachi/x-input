@@ -38,7 +38,7 @@ pub(crate) fn usage() {
     );
     println!("  --popup FORM        候选窗形态: horizontal(默认) | vertical | grid");
     println!("  --popup-cols N      网格形态的列数（默认 3）");
-    println!("  --theme NAME        候选窗主题: light(默认) | dark | fcitx:NAME | 主题文件路径");
+    println!("  --theme NAME        候选窗主题: system(默认) | shuishan | light | paper | night | ink | dark | fcitx:NAME | 主题文件路径");
     println!("                      例: --theme fcitx:omarchy  直接用 fcitx5 的主题");
     println!("  --list-themes       列出能找到的 fcitx5 主题");
     println!("  --dump-theme        打印当前生效主题的颜色与度量（排查配置用）");
@@ -123,7 +123,7 @@ pub(crate) fn parse_cli_overrides(args: &[String]) -> config::CliOverrides {
             // 走到这里说明名字既不是内置也不是文件，也不是已知 fcitx 主题
             None => {
                 eprintln!(
-                    "xime: 未知主题 {v}\n  可用：light | dark | fcitx:NAME | /path/to/theme.conf"
+                    "xime: 未知主题 {v}\n  可用：system | shuishan | light | paper | night | ink | dark | fcitx:NAME | /path/to/theme.conf"
                 );
                 std::process::exit(2);
             }
@@ -263,7 +263,7 @@ pub(crate) fn app_name_watch(secs: u64) {
 
 /// 列出能直接用的 fcitx5 主题
 pub(crate) fn list_themes() {
-    println!("内置主题: light, dark");
+    println!("内置主题: system, shuishan, light, paper, night, ink, dark");
     let themes = config::list_fcitx();
     if themes.is_empty() {
         println!("没有找到 fcitx5 主题（已查找 ~/.local/share/fcitx5/themes 与 /usr/share/fcitx5/themes）");
@@ -286,20 +286,41 @@ pub(crate) fn dump_theme(s: &popup::Style) {
     );
     println!("形态   {}  cols={}", s.layout.name(), s.cols);
     println!(
-        "颜色   bg={} border={} text={} accent={} selected_text={}",
+        "颜色   bg={} border={} text={} number={} accent={}",
         config::to_hex(t.colors.bg),
         config::to_hex(t.colors.border),
         config::to_hex(t.colors.text),
-        config::to_hex(t.colors.accent),
-        config::to_hex(t.colors.sel_text)
+        config::to_hex(t.colors.number),
+        config::to_hex(t.colors.accent)
+    );
+    println!(
+        "       selected_bg={} selected_text={} selected_number={}",
+        config::to_hex(t.colors.sel_bg),
+        config::to_hex(t.colors.sel_text),
+        config::to_hex(t.colors.sel_number)
+    );
+    println!(
+        "       preedit={} preedit_caret={} selected_bar={}",
+        config::to_hex(t.colors.preedit),
+        config::to_hex(t.colors.preedit_caret),
+        config::to_hex(t.colors.selected_bar)
     );
     println!(
         "度量   pad=({},{}) item_pad_x={} item_gap={} row_gap={}",
         m.pad_x, m.pad_y, m.item_pad_x, m.item_gap, m.row_gap
     );
     println!(
-        "       radius={} hl_radius={} hl_pad_y={} border_width={}",
-        m.radius, m.hl_radius, m.hl_pad_y, m.border_w
+        "       radius={} hl_radius={} hl_pad_y={} border_width={} font_size={} opacity={} min_width={}",
+        m.radius, m.hl_radius, m.hl_pad_y, m.border_w, m.font_size, m.opacity, m.min_width
+    );
+    println!(
+        "开关   show_header={} show_preedit={} show_page_number={} show_selected_bar={} show_shadow={} number_with_dot={}",
+        m.show_header,
+        m.show_preedit,
+        m.show_page_number,
+        m.show_selected_bar,
+        m.show_shadow,
+        m.number_with_dot
     );
 }
 

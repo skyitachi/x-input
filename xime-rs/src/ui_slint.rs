@@ -243,9 +243,9 @@ fn write_style(ui: &CandidateBar, style: &Style, layout: Layout, cols: i32) {
     theme.set_bg(to_slint_color(c.bg));
     theme.set_border(to_slint_color(c.border));
     theme.set_text(to_slint_color(c.text));
-    // 序号与候选同色（自绘里序号和词是同一个字符串一起画的，没有单独的弱化色）
-    theme.set_hint(to_slint_color(c.text));
-    theme.set_sel_bg(to_slint_color(c.accent));
+    // 序号走独立次要色槽 number
+    theme.set_hint(to_slint_color(c.number));
+    theme.set_sel_bg(to_slint_color(c.sel_bg));
     theme.set_sel_text(to_slint_color(c.sel_text));
     // 翻页箭头：文字色的 45% 不透明度（预乘 alpha 整体缩放），弱化但随主题明暗自适应。
     // 比 border 更清晰、比 text 更淡，作「还能翻页」的提示不喧宾夺主。
@@ -259,6 +259,7 @@ fn write_style(ui: &CandidateBar, style: &Style, layout: Layout, cols: i32) {
     theme.set_row_gap(m.row_gap as f32);
     theme.set_hl_radius(m.hl_radius as f32);
     theme.set_border_w(m.border_w as f32);
+    theme.set_font_size(m.font_size as f32);
 
     ui.set_layout(layout);
     ui.set_cols(cols);
