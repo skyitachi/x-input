@@ -67,7 +67,7 @@ const LAYOUTS: &[(&str, &str)] = &[
 // 6 套内置主题（dark 保留为兼容别名，不在设置页单列）。外部 skin: / fcitx:
 // 写法不在这里列，打开设置页时由 model 原样保留。
 const THEMES: &[(&str, &str)] = &[
-    ("system", "跟随系统"),
+    ("system", "系统"),
     ("shuishan", "水杉"),
     ("light", "浅色"),
     ("paper", "纸白"),

@@ -108,7 +108,6 @@ component HeaderRow inherits Rectangle {
         padding-left: 6px;
         padding-right: 4px;
         spacing: 6px;
-        alignment: start;
         cross-axis-alignment: center;
 
         if show-preedit-row : HorizontalLayout {
@@ -131,9 +130,10 @@ component HeaderRow inherits Rectangle {
                 cross-axis-self-alignment: center;
             }
         }
-        // 中间弹性占位：把页码与箭头推到最右侧
+        // 中间弹性占位：把页码与箭头推到最右侧，同时保证左侧至少留 12px
         Rectangle {
             horizontal-stretch: 1;
+            min-width: 12px;
             background: transparent;
         }
         if show-pager-row : HorizontalLayout {
@@ -186,12 +186,17 @@ component Chip inherits Rectangle {
     // 网格用：统一列宽。横排/竖排留 0，宽度仍由内容撑开。
     in property <length> cell-w: 0px;
     in property <bool> fixed-w: false;
+    // 竖排用：宽度撑满卡片内容区，让选中高亮块铺满整行。
+    in property <bool> fill-w: false;
 
     height: Theme.row-height;
     border-radius: Theme.hl-radius;
     background: selected ? Theme.sel-bg : transparent;
-    // 同一列必须等宽，否则每行按自己的内容排，列在竖直方向上就错开了。
-    width: fixed-w ? cell-w : inner.preferred-width;
+    // 横排按内容宽，网格按统一列宽，竖排由 layout 拉伸到整行宽。
+    // 不用 width 固定死，否则竖排的 horizontal-stretch 会被覆盖。
+    min-width: fixed-w ? cell-w : inner.preferred-width;
+    max-width: fill-w ? 10000px : (fixed-w ? cell-w : inner.preferred-width);
+    horizontal-stretch: fill-w ? 1 : 0;
 
     // 选中项左侧可选 3px 竖直强调条
     if selected && Theme.show-selected-bar : Rectangle {
@@ -363,6 +368,7 @@ export component CandidateBar inherits Window {
                     segments: c;
                     selected: i == selected-index;
                     with-dot: Theme.with-dot;
+                    fill-w: true;
                 }
                 if list-next : PagerArrow { forward: true; }
             }
