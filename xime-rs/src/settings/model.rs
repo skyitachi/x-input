@@ -28,6 +28,14 @@ pub mod id {
     pub const COLS: &str = "xime.cols";
     pub const THEME: &str = "xime.theme";
     pub const POPUP_BACKEND: &str = "xime.popup_backend";
+    /// 首行拼音与页码开关
+    pub const SHOW_HEADER: &str = "xime.show_header";
+    /// 选中项左侧 3px 竖条开关
+    pub const SHOW_SELECTED_BAR: &str = "xime.show_selected_bar";
+    /// 卡片柔和外阴影开关
+    pub const SHOW_SHADOW: &str = "xime.show_shadow";
+    /// 正文字号（10..=28）
+    pub const FONT_SIZE: &str = "xime.font_size";
     /// 整个 `[apps]` 段，值是 `[程序名, 中英]` 的表
     pub const APPS: &str = "apps";
 
@@ -71,6 +79,15 @@ impl Value {
         }
     }
 
+    pub fn as_bool(&self) -> bool {
+        match self {
+            Value::Bool(b) => *b,
+            Value::Text(s) | Value::Choice(s) => parse_bool_text(s).unwrap_or(false),
+            Value::Int(n) => *n != 0,
+            Value::Table(_) => false,
+        }
+    }
+
     pub fn as_table(&self) -> &[Vec<String>] {
         match self {
             Value::Table(rows) => rows,
@@ -87,8 +104,12 @@ pub struct SettingsDoc {
     original: String,
     /// 当前编辑中的值。
     pub settings: Settings,
+    /// 主题写回用短名（保留 `skin:` / `fcitx:` / 文件路径等外部写法）。
+    theme_spec: String,
     /// 打开面板时的基线，用来判断“到底改没改”。
     baseline: Settings,
+    /// 打开面板时的主题写法基线。
+    baseline_theme_spec: String,
 }
 
 impl SettingsDoc {
@@ -105,6 +126,8 @@ impl SettingsDoc {
         let mut doc = SettingsDoc::from_text(path, &original);
         doc.settings = Settings::load();
         doc.baseline = doc.settings.clone();
+        doc.theme_spec = theme_spec_from_text(&doc.original, &doc.settings);
+        doc.baseline_theme_spec = doc.theme_spec.clone();
         doc
     }
 
@@ -119,17 +142,20 @@ impl SettingsDoc {
     pub fn from_text(path: PathBuf, text: &str) -> SettingsDoc {
         let mut settings = Settings::default();
         settings.apply(&config::Ini::parse(text), path.parent().unwrap_or(Path::new(".")));
+        let theme_spec = theme_spec_from_text(text, &settings);
         SettingsDoc {
             path,
             original: text.to_string(),
             baseline: settings.clone(),
+            baseline_theme_spec: theme_spec.clone(),
+            theme_spec,
             settings,
         }
     }
 
     /// 有没有未保存的改动。
     pub fn is_dirty(&self) -> bool {
-        self.settings != self.baseline
+        self.settings != self.baseline || self.theme_spec != self.baseline_theme_spec
     }
 
     /// 读一个设置项。未知 id 返回 `None`，让视图层自己决定怎么表现
@@ -140,6 +166,10 @@ impl SettingsDoc {
             id::COLS => Some(Value::Int(self.settings.cols as i64)),
             id::THEME => Some(Value::Choice(self.theme_spec())),
             id::POPUP_BACKEND => Some(Value::Choice(self.settings.popup_backend.label().to_string())),
+            id::SHOW_HEADER => Some(Value::Bool(self.settings.theme.metrics.show_header)),
+            id::SHOW_SELECTED_BAR => Some(Value::Bool(self.settings.theme.metrics.show_selected_bar)),
+            id::SHOW_SHADOW => Some(Value::Bool(self.settings.theme.metrics.show_shadow)),
+            id::FONT_SIZE => Some(Value::Int(self.settings.theme.metrics.font_size as i64)),
             id::APPS => Some(Value::Table(
                 self.settings
                     .apps
@@ -173,12 +203,38 @@ impl SettingsDoc {
                     return Err("主题名不能为空".into());
                 }
                 self.settings.theme = config::resolve_theme(s)
-                    .ok_or_else(|| format!("找不到主题：{s}（可选 system / shuishan / light / paper / night / ink / dark 或 fcitx5 主题名）"))?;
+                    .ok_or_else(|| format!("找不到主题：{s}（可选 system / shuishan / light / paper / night / ink / dark、skin:皮肤名 或 fcitx:主题名）"))?;
+                self.theme_spec = s.to_string();
             }
             id::POPUP_BACKEND => {
                 let s = v.as_str();
                 self.settings.popup_backend =
                     PopupBackend::parse(s).ok_or_else(|| format!("未知的候选窗后端：{s}"))?;
+            }
+            id::SHOW_HEADER | id::SHOW_SELECTED_BAR | id::SHOW_SHADOW => {
+                let Some(on) = parse_bool_value(&v) else {
+                    return Err(format!("开关只接受开/关（true/false、on/off），收到 {v:?}"));
+                };
+                let m = &mut self.settings.theme.metrics;
+                match id {
+                    id::SHOW_HEADER => m.show_header = on,
+                    id::SHOW_SELECTED_BAR => m.show_selected_bar = on,
+                    _ => m.show_shadow = on,
+                }
+            }
+            id::FONT_SIZE => {
+                let n = match &v {
+                    Value::Int(n) => *n,
+                    Value::Text(s) | Value::Choice(s) => s
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| format!("字号需要整数，收到 {s}"))?,
+                    other => return Err(format!("字号需要整数，收到 {other:?}")),
+                };
+                if !(10..=28).contains(&n) {
+                    return Err(format!("字号要在 10..28 之间，收到 {n}"));
+                }
+                self.settings.theme.metrics.font_size = n as i32;
             }
             id::APPS => {
                 // 表格有两种入口：富客户端后端（将来的 GTK TreeView）直接给
@@ -217,13 +273,34 @@ impl SettingsDoc {
         if self.settings.cols != base.cols {
             text = patch_key(&text, "xime", "cols", &self.settings.cols.to_string());
         }
-        if self.settings.theme.name != base.theme.name {
+        if self.settings.theme != base.theme
+            || self.theme_spec != self.baseline_theme_spec
+        {
             let spec = self.theme_spec();
             text = patch_key(&text, "xime", "theme", &spec);
         }
         if self.settings.popup_backend != base.popup_backend {
             let spec = self.settings.popup_backend.label();
             text = patch_key(&text, "xime", "popup_backend", spec);
+        }
+        let bm = &base.theme.metrics;
+        let cm = &self.settings.theme.metrics;
+        if cm.show_header != bm.show_header {
+            text = patch_key(&text, "xime", "show_header", bool_word(cm.show_header));
+        }
+        if cm.show_selected_bar != bm.show_selected_bar {
+            text = patch_key(
+                &text,
+                "xime",
+                "show_selected_bar",
+                bool_word(cm.show_selected_bar),
+            );
+        }
+        if cm.show_shadow != bm.show_shadow {
+            text = patch_key(&text, "xime", "show_shadow", bool_word(cm.show_shadow));
+        }
+        if cm.font_size != bm.font_size {
+            text = patch_key(&text, "xime", "font_size", &cm.font_size.to_string());
         }
         if self.settings.apps != base.apps {
             text = replace_section(&text, "apps", &apps_section_body(&self.settings.apps));
@@ -245,17 +322,60 @@ impl SettingsDoc {
 
         self.original = text;
         self.baseline = self.settings.clone();
+        self.baseline_theme_spec = self.theme_spec.clone();
         Ok(self.path.clone())
     }
 
     /// 丢弃未保存的改动。
     pub fn revert(&mut self) {
         self.settings = self.baseline.clone();
+        self.theme_spec = self.baseline_theme_spec.clone();
     }
 
-    /// 主题写回用的短名。自定义主题存名字，内置的存 `light`/`dark`。
+    /// 主题写回用的短名。自定义主题保留 `skin:ID` / `fcitx:名字` / 路径写法。
     fn theme_spec(&self) -> String {
-        self.settings.theme.name.clone()
+        self.theme_spec.clone()
+    }
+}
+
+/// 从配置原文取 `[xime] theme` 的写法；没写时退回解析后的主题名。
+///
+/// 外部皮肤（`skin:ID` / `fcitx:名字` / 文件路径）必须原样保留：
+/// 打开设置页不能把用户手写的主题覆盖成 `system`。
+fn theme_spec_from_text(text: &str, settings: &Settings) -> String {
+    let ini = config::Ini::parse(text);
+    if let Some(v) = ini.get("xime", "theme") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    settings.theme.name.clone()
+}
+
+/// 宽松布尔文本：设置页 UI 传 on/off，命令行可写 true/false、1/0、开/关。
+pub(crate) fn parse_bool_text(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "开" => Some(true),
+        "0" | "false" | "off" | "no" | "关" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_bool_value(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Int(n) => Some(*n != 0),
+        Value::Text(s) | Value::Choice(s) => parse_bool_text(s),
+        Value::Table(_) => None,
+    }
+}
+
+fn bool_word(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
     }
 }
 
@@ -550,6 +670,121 @@ mod tests {
             !written.contains("konsole"),
             "删空 [apps] 必须写回 config.ini，实际内容：\n{written}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_doc(tag: &str, original: &str) -> (PathBuf, std::path::PathBuf, SettingsDoc) {
+        let dir = std::env::temp_dir().join(format!(
+            "xime-model-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        std::fs::write(&path, original).unwrap();
+        let doc = SettingsDoc::from_text(path.clone(), original);
+        (dir, path, doc)
+    }
+
+    #[test]
+    fn appearance_defaults_and_validation() {
+        let doc = SettingsDoc::from_text(PathBuf::from("/tmp/xime-none.ini"), "");
+        assert_eq!(doc.get(id::SHOW_HEADER), Some(Value::Bool(true)));
+        assert_eq!(doc.get(id::SHOW_SELECTED_BAR), Some(Value::Bool(false)));
+        assert_eq!(doc.get(id::SHOW_SHADOW), Some(Value::Bool(true)));
+        assert_eq!(doc.get(id::FONT_SIZE), Some(Value::Int(15)));
+
+        let mut doc = doc;
+        assert!(doc.set(id::FONT_SIZE, Value::Int(9)).is_err());
+        assert!(doc.set(id::FONT_SIZE, Value::Int(29)).is_err());
+        assert!(doc.set(id::SHOW_HEADER, Value::Text("maybe".into())).is_err());
+        assert!(doc.set(id::SHOW_HEADER, Value::Bool(false)).is_ok());
+        assert_eq!(doc.get(id::SHOW_HEADER), Some(Value::Bool(false)));
+        assert!(doc.set(id::FONT_SIZE, Value::Int(22)).is_ok());
+        assert_eq!(doc.get(id::FONT_SIZE), Some(Value::Int(22)));
+    }
+
+    #[test]
+    fn appearance_options_patch_config_ini_incrementally() {
+        let original = "# 手写注释\n[xime]\nlayout = horizontal\ntheme = dark\n\n[other]\nkeep = me\n";
+        let (dir, path, mut doc) = temp_doc("appearance", original);
+        doc.set(id::SHOW_HEADER, Value::Bool(false)).unwrap();
+        doc.set(id::SHOW_SELECTED_BAR, Value::Bool(true)).unwrap();
+        doc.set(id::SHOW_SHADOW, Value::Bool(false)).unwrap();
+        doc.set(id::FONT_SIZE, Value::Int(21)).unwrap();
+        assert!(doc.is_dirty());
+        doc.save().unwrap();
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("# 手写注释"));
+        assert!(written.contains("[other]") && written.contains("keep = me"));
+        assert!(written.contains("theme = dark"), "没改主题却被改写了：\n{written}");
+        assert!(written.contains("show_header = false"));
+        assert!(written.contains("show_selected_bar = true"));
+        assert!(written.contains("show_shadow = false"));
+        assert!(written.contains("font_size = 21"));
+        // 键必须落在 [xime] 段里（不能跑到 [other] 后面）
+        let xime = written.split("[xime]").nth(1).unwrap();
+        let xime = xime.split("[other]").next().unwrap();
+        for k in ["show_header", "show_selected_bar", "show_shadow", "font_size"] {
+            assert!(xime.contains(k), "{k} 没写进 [xime]：\n{written}");
+        }
+
+        // 重新解析应得到同样的生效值
+        let again = SettingsDoc::from_text(path.clone(), &written);
+        assert_eq!(again.get(id::SHOW_HEADER), Some(Value::Bool(false)));
+        assert_eq!(again.get(id::SHOW_SELECTED_BAR), Some(Value::Bool(true)));
+        assert_eq!(again.get(id::SHOW_SHADOW), Some(Value::Bool(false)));
+        assert_eq!(again.get(id::FONT_SIZE), Some(Value::Int(21)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_theme_spec_survives_settings_open_and_save() {
+        for spec in ["skin:demo", "fcitx:omarchy"] {
+            let original = format!("# 外部皮肤\n[xime]\ntheme = {spec}\n");
+            let (dir, path, mut doc) = temp_doc(
+                &format!("ext-{}", spec.split(':').next().unwrap()),
+                &original,
+            );
+            assert_eq!(doc.get(id::THEME), Some(Value::Choice(spec.into())));
+            assert!(!doc.is_dirty(), "打开设置页不应把外部主题标成已改动");
+
+            // 只改别的项：保存后主题行必须原样保留
+            doc.set(id::SHOW_SELECTED_BAR, Value::Bool(true)).unwrap();
+            doc.save().unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                written.contains(&format!("theme = {spec}")),
+                "外部主题写法被覆盖了：\n{written}"
+            );
+            assert!(written.contains("show_selected_bar = true"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn switching_theme_rewrites_theme_line_only() {
+        let original = "[xime]\ntheme = light\nshow_shadow = true\n";
+        let (dir, path, mut doc) = temp_doc("theme-switch", original);
+        doc.set(id::THEME, Value::Choice("paper".into())).unwrap();
+        doc.save().unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("theme = paper"));
+        assert!(!written.contains("theme = light"));
+        assert!(written.contains("show_shadow = true"));
+        assert!(doc.set(id::THEME, Value::Choice("no-such-theme".into())).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_theme_falls_back_to_builtin_when_switched() {
+        let original = "[xime]\ntheme = skin:demo\n";
+        let (dir, path, mut doc) = temp_doc("theme-fallback", original);
+        doc.set(id::THEME, Value::Choice("shuishan".into())).unwrap();
+        doc.save().unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("theme = shuishan"), "切回内置主题应改写：\n{written}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -476,7 +476,10 @@ fn apply_metrics_ini(ini: &Ini, m: &mut Metrics) {
     m.hl_radius = ini.i32("metrics", "hl_radius", d.hl_radius);
     m.hl_pad_y = ini.i32("metrics", "hl_pad_y", d.hl_pad_y);
     m.border_w = ini.i32("metrics", "border_width", d.border_w);
-    m.font_size = ini.i32("metrics", "font_size", d.font_size).clamp(10, 28);
+    // 字号优先读 [xime]（设置页写回的位置），兼容旧配置写在 [metrics]。
+    m.font_size = ini
+        .i32("xime", "font_size", ini.i32("metrics", "font_size", d.font_size))
+        .clamp(10, 28);
     m.opacity = ini
         .i32("metrics", "opacity", d.opacity as i32)
         .clamp(50, 100) as u8;

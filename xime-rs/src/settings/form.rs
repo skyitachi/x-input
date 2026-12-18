@@ -25,8 +25,7 @@ pub struct Diag {
 /// 一项的当前值 + 该用哪种控件画。
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldValue {
-    /// 见 `model::Value::Bool`：暂时没有布尔项，但后端要能画。
-    #[allow(dead_code)]
+    /// 布尔项（开/关）。渲染成两格分段控件，值与 `model` 的 Bool 对齐。
     Bool(bool),
     Number {
         value: i64,
@@ -213,6 +212,7 @@ fn field_value(f: &super::schema::Field, doc: &SettingsDoc, diag: &Diag) -> Opti
             step: *step,
         },
         Kind::Text => FieldValue::Text(cur.as_str().to_string()),
+        Kind::Bool => FieldValue::Bool(cur.as_bool()),
         Kind::Table { columns, hints } => FieldValue::Table {
             columns: columns.iter().map(|s| s.to_string()).collect(),
             hints: hints.iter().map(|s| s.to_string()).collect(),

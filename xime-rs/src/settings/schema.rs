@@ -15,6 +15,8 @@ pub enum Kind {
     Choice(&'static [(&'static str, &'static str)]),
     /// 整数，带范围与步长。
     Number { min: i64, max: i64, step: i64 },
+    /// 开/关布尔项。视图层通常画成「开 / 关」两格分段控件。
+    Bool,
     /// 单行文本。目前没有自由输入的项（主题名已经改成预设选择），
     /// 留着是为了加「自定义 CSS」「代理地址」这类项时不用扩枚举。
     #[allow(dead_code)]
@@ -62,7 +64,16 @@ const LAYOUTS: &[(&str, &str)] = &[
     ("grid", "网格"),
 ];
 
-const THEMES: &[(&str, &str)] = &[("light", "浅色"), ("dark", "深色")];
+// 6 套内置主题（dark 保留为兼容别名，不在设置页单列）。外部 skin: / fcitx:
+// 写法不在这里列，打开设置页时由 model 原样保留。
+const THEMES: &[(&str, &str)] = &[
+    ("system", "跟随系统"),
+    ("shuishan", "水杉"),
+    ("light", "浅色"),
+    ("paper", "纸白"),
+    ("night", "夜青"),
+    ("ink", "墨"),
+];
 
 const BACKENDS: &[(&str, &str)] = &[
     ("auto", "自动"),
@@ -93,7 +104,7 @@ pub const APPEARANCE: Group = Group {
         Field {
             id: crate::settings::model::id::THEME,
             label: "主题",
-            help: "浅色 / 深色是内置的。也可以填 fcitx5 主题名，按 Finder 里能找到的那个名字。",
+            help: "跟随系统按桌面明暗自动选浅色/深色；水杉、浅色、纸白、夜青、墨是内置配色。也可在 config.ini 写 skin:皮肤名 或 fcitx:主题名，设置页会原样保留。",
             kind: Kind::Choice(THEMES),
             depends_on: None,
         },
@@ -102,6 +113,34 @@ pub const APPEARANCE: Group = Group {
             label: "绘制方式",
             help: "自动＝先试 layer-shell、不行退 X11；layer＝只用 layer-shell；客户端＝不画候选窗，交回应用自绘。改了要重启输入法才对 DBus 前端生效。",
             kind: Kind::Choice(BACKENDS),
+            depends_on: None,
+        },
+        Field {
+            id: crate::settings::model::id::SHOW_HEADER,
+            label: "首行拼音与页码",
+            help: "开着时候选卡片顶部显示拼音首行和 1 / N 翻页指示；关闭只留候选列表。",
+            kind: Kind::Bool,
+            depends_on: None,
+        },
+        Field {
+            id: crate::settings::model::id::SHOW_SELECTED_BAR,
+            label: "选中竖条",
+            help: "在选中候选的左侧画一条 3px 主题强调色竖条。",
+            kind: Kind::Bool,
+            depends_on: None,
+        },
+        Field {
+            id: crate::settings::model::id::SHOW_SHADOW,
+            label: "柔和阴影",
+            help: "候选卡片与切换提示外围绘制柔和圆角外阴影；XIME_SHADOW=0 可临时关闭。",
+            kind: Kind::Bool,
+            depends_on: None,
+        },
+        Field {
+            id: crate::settings::model::id::FONT_SIZE,
+            label: "字号",
+            help: "候选与首行拼音的字号（10–28 逻辑像素，默认 15）。",
+            kind: Kind::Number { min: 10, max: 28, step: 1 },
             depends_on: None,
         },
     ],

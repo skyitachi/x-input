@@ -38,10 +38,11 @@ pub(crate) fn usage() {
     );
     println!("  --popup FORM        候选窗形态: horizontal(默认) | vertical | grid");
     println!("  --popup-cols N      网格形态的列数（默认 3）");
-    println!("  --theme NAME        候选窗主题: system(默认) | shuishan | light | paper | night | ink | dark | fcitx:NAME | 主题文件路径");
-    println!("                      例: --theme fcitx:omarchy  直接用 fcitx5 的主题");
-    println!("  --list-themes       列出能找到的 fcitx5 主题");
-    println!("  --dump-theme        打印当前生效主题的颜色与度量（排查配置用）");
+    println!("  --theme NAME        候选窗主题: system(默认) | shuishan | light | paper | night | ink | dark");
+    println!("                      | skin:皮肤名 | fcitx:主题名 | 主题文件路径");
+    println!("                      例: --theme skin:demo 或 --theme fcitx:omarchy");
+    println!("  --list-themes       分组列出内置主题、MSIME 皮肤包与 fcitx5 主题");
+    println!("  --dump-theme        打印当前生效主题的完整色槽、度量与显示开关（排查配置用）");
     println!(
         "  --zh VARIANT        输出形态: hans(默认,简体) | hant(繁体)；运行中 Ctrl+Shift+F 切换"
     );
@@ -123,7 +124,7 @@ pub(crate) fn parse_cli_overrides(args: &[String]) -> config::CliOverrides {
             // 走到这里说明名字既不是内置也不是文件，也不是已知 fcitx 主题
             None => {
                 eprintln!(
-                    "xime: 未知主题 {v}\n  可用：system | shuishan | light | paper | night | ink | dark | fcitx:NAME | /path/to/theme.conf"
+                    "xime: 未知主题 {v}\n  可用：system | shuishan | light | paper | night | ink | dark | skin:皮肤名 | fcitx:主题名 | /path/to/skin.toml"
                 );
                 std::process::exit(2);
             }
@@ -261,17 +262,44 @@ pub(crate) fn app_name_watch(secs: u64) {
     }
 }
 
-/// 列出能直接用的 fcitx5 主题
+/// 列出内置主题、MSIME 皮肤包与 fcitx5 主题
 pub(crate) fn list_themes() {
-    println!("内置主题: system, shuishan, light, paper, night, ink, dark");
+    println!("内置主题（6 套 + dark 兼容别名）:");
+    for (name, label) in [
+        ("system", "跟随系统明暗"),
+        ("shuishan", "水杉（深色）"),
+        ("light", "浅色"),
+        ("paper", "纸白"),
+        ("night", "夜青"),
+        ("ink", "墨（深色）"),
+        ("dark", "深色（兼容别名，对齐 system 深色）"),
+    ] {
+        println!("  {name:<12} {label}");
+    }
+
+    println!();
+    println!("MSIME 皮肤包（--theme skin:名字，或直接给 skin.toml 路径）:");
+    let skins = xime_core::skin::list_skins();
+    if skins.is_empty() {
+        println!(
+            "  未安装（放到 ~/.config/xime/skins/<名字>/skin.toml 即可被扫描到）"
+        );
+    } else {
+        for (id, path) in skins {
+            println!("  skin:{:<12} {}", id, path.display());
+        }
+    }
+
+    println!();
     let themes = config::list_fcitx();
     if themes.is_empty() {
-        println!("没有找到 fcitx5 主题（已查找 ~/.local/share/fcitx5/themes 与 /usr/share/fcitx5/themes）");
+        println!("fcitx5 主题（--theme fcitx:名字 即可启用）:");
+        println!("  没有找到（已查找 ~/.local/share/fcitx5/themes 与 /usr/share/fcitx5/themes）");
         return;
     }
     println!("fcitx5 主题（--theme fcitx:名字 即可启用）:");
     for (name, path) in themes {
-        println!("  {:<18} {}", name, path.display());
+        println!("  fcitx:{:<12} {}", name, path.display());
     }
 }
 
@@ -294,13 +322,13 @@ pub(crate) fn dump_theme(s: &popup::Style) {
         config::to_hex(t.colors.accent)
     );
     println!(
-        "       selected_bg={} selected_text={} selected_number={}",
+        "       sel_bg={} sel_text={} sel_number={}",
         config::to_hex(t.colors.sel_bg),
         config::to_hex(t.colors.sel_text),
         config::to_hex(t.colors.sel_number)
     );
     println!(
-        "       preedit={} preedit_caret={} selected_bar={}",
+        "       preedit={} caret={} selected_bar={}",
         config::to_hex(t.colors.preedit),
         config::to_hex(t.colors.preedit_caret),
         config::to_hex(t.colors.selected_bar)
@@ -689,7 +717,9 @@ pub(crate) fn ui_probe(path: &str, input: &str, scale: f32, page: usize, style: 
     for c in input.chars() {
         e.push_char(c);
     }
-    let (start, end) = page_range(e.cands.len(), page, style.max_items());
+    let page_size = style.max_items().max(1);
+    let page_count = e.cands.len().div_ceil(page_size).max(1);
+    let (start, end) = page_range(e.cands.len(), page, page_size);
     let cands: Vec<String> = e.cands[start..end].to_vec();
     if cands.is_empty() {
         eprintln!("无候选");
@@ -704,16 +734,41 @@ pub(crate) fn ui_probe(path: &str, input: &str, scale: f32, page: usize, style: 
             std::process::exit(1);
         }
     };
-    let (w, h) = ui.render(&cands, has_prev, has_next);
+    // 走统一的 CandidateFrame：真实拼音、页码与总页数都要带上，
+    // 首行拼音、1 / N 与左右箭头才能在实际布局里验证。
+    let frame = popup::CandidateFrame {
+        preedit: e.preedit.clone(),
+        cands,
+        selected: 0,
+        page_index: page,
+        page_count,
+        has_prev,
+        has_next,
+        mode: popup::Mode::Zh,
+    };
+    let (w, h, _, insets) = ui.render_frame(&frame);
     match ui.write_bmp(path, true) {
-        Ok(()) => println!(
-            "已写出 {path}  {w}x{h} 物理像素 (scale={:.2}, Slint 软件渲染)  形态 {}（{} 列）  主题 {}  候选 {} 条",
-            ui.scale(),
-            style.layout.name(),
-            style.cols,
-            style.theme.name.as_str(),
-            cands.len()
-        ),
+        Ok(()) => {
+            let fw = (insets.left as f32 * scale).round() as i32;
+            let ft = (insets.top as f32 * scale).round() as i32;
+            let fr = (insets.right as f32 * scale).round() as i32;
+            let fb = (insets.bottom as f32 * scale).round() as i32;
+            println!(
+                "已写出 {path}  {w}x{h} 物理像素 (scale={:.2}, Slint 软件渲染)  阴影边距 逻辑({}/{}/{}/{}) 物理({fw}/{ft}/{fr}/{fb})  形态 {}（{} 列）  主题 {}  拼音 {:?}  第 {}/{} 页  候选 {} 条",
+                ui.scale(),
+                insets.left,
+                insets.top,
+                insets.right,
+                insets.bottom,
+                style.layout.name(),
+                style.cols,
+                style.theme.name.as_str(),
+                e.preedit,
+                page + 1,
+                page_count,
+                frame.cands.len()
+            );
+        }
         Err(e) => eprintln!("写 BMP 失败: {e}"),
     }
 }
@@ -727,15 +782,19 @@ pub(crate) fn osd_probe(path: &str, label: &str, scale: f32, style: &popup::Styl
             std::process::exit(1);
         }
     };
-    let (w, h, _, _) = ui.render_osd(label);
+    let (w, h, _, insets) = ui.render_osd(label);
     if w <= 0 || h <= 0 {
         eprintln!("提示为空：{label:?}");
         std::process::exit(1);
     }
     match ui.write_bmp(path, true) {
         Ok(()) => println!(
-            "已写出 {path}  {w}x{h} 物理像素 (scale={:.2}, Slint 软件渲染)  标签 {label:?}",
-            ui.scale()
+            "已写出 {path}  {w}x{h} 物理像素 (scale={:.2}, Slint 软件渲染)  阴影边距 逻辑({}/{}/{}/{})  标签 {label:?}",
+            ui.scale(),
+            insets.left,
+            insets.top,
+            insets.right,
+            insets.bottom
         ),
         Err(e) => eprintln!("写 BMP 失败: {e}"),
     }

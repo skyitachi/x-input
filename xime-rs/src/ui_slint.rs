@@ -681,18 +681,6 @@ impl SlintUi {
         self.finish_shadow(cw, ch, &CARD_SHADOW, enabled)
     }
 
-    /// 兼容旧探测入口：只给候选文本与翻页标记。
-    pub fn render(&mut self, cands: &[String], has_prev: bool, has_next: bool) -> (i32, i32) {
-        let frame = CandidateFrame {
-            cands: cands.to_vec(),
-            has_prev,
-            has_next,
-            ..CandidateFrame::default()
-        };
-        let (w, h, _, _) = self.render_frame(&frame);
-        (w, h)
-    }
-
     /// 渲染中英切换提示：卡片风徽章。
     pub fn render_osd(&mut self, label: &str) -> (i32, i32, Vec<u32>, ShadowInsets) {
         self.ui.set_osd(true);
