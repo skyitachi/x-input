@@ -10,6 +10,11 @@
 另有人工词表 tools/extra-words.txt：读音表和语料都没有的新词（小程序、蓝牙耳机、
 涨薪），以及词频被同音旧词压住的词（加班 被 甲板 压住），只能人工补并指定词频。
 
+可选补充词源 .cache/dict/msime_pinyin.txt（tools/msime2txt.py 从本地 msime 词库
+导出）：只提频/补入已有词源候选池里的词或语料里出现过的词（如「本机」），不从
+msime 引入全新词组；权重按同字数重叠词做 log-log 回归映射到现有词频刻度，已有
+最终词条保留原词频，同样受每键候选上限约束。
+
 为什么要把两套词频混起来：单用 jieba 时「你好」只有 725 次，「号码」却有 8000 次，
 于是 "nihaoma" 会被解成「你/号码」；口语语料里「你好」有 5 万次，混合后才符合直觉。
 
@@ -19,6 +24,7 @@
 输出：src/dict_gen.h —— 音节表、词条 blob、按拼音排序的索引、简拼索引。
 """
 
+import math
 import os
 import re
 import sys
@@ -46,6 +52,9 @@ MIN_FREQ = {2: 40, 3: 30, 4: 40, 5: 120, 6: 300}
 
 # 语料里完全没有、但读音表里有的词，给的先验词频（低于真实高频词、高于噪声）
 NO_CORPUS_FREQ = {2: 60, 3: 45, 4: 40, 5: 30, 6: 20}
+# 无外语料证据的词按最冷字字频折算先验时封顶：否则「兰房」这类两个常用字拼出的
+# 冷僻词组靠字频先验拿到 700+，只因精确命中就能压过真实语料里的常见模糊音词。
+NO_CORPUS_PRIOR_MAX = 300
 
 # 「常用字」秩：仅靠读音表、没有语料证据的词，必须全部由常用字组成才收录。
 #
@@ -81,6 +90,7 @@ W_MODERN = 1.0
 MODERN_MARGIN = 2.0
 PROB_SCALE = 1e9            # 概率放大成整数词频
 MODERN_FREQ = "modern_freq.txt"  # .cache/dict/ 下，由 tools/mkmodernfreq.py 生成
+MSIME_FREQ = "msime_pinyin.txt"  # .cache/dict/ 下，由 tools/msime2txt.py 生成
 
 # 纯辅音音节（嗯/呒的方言读音）不做独立词条：输入 "m" 时应当补全成「吗」而不是「呒」
 CONSONANT_ONLY = {"m", "n", "ng", "hm", "hng"}
@@ -367,6 +377,115 @@ def load_extra_words(pinyins, phrases):
     return rows
 
 
+def load_msime():
+    """读 tools/msime2txt.py 导出的 msime 候选，返回 [(音节列表, 词形, 权重)]。"""
+    path = os.path.join(CACHE, MSIME_FREQ)
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) != 3:
+                continue
+            key, word, raw_w = parts
+            syls = [s for s in key.lower().split("'") if s]
+            try:
+                weight = int(raw_w)
+            except ValueError:
+                continue
+            L = len(word)
+            if weight <= 0 or not (2 <= L <= 6) or len(syls) != L:
+                continue
+            if not all(re.match(r"^[a-z]{1,6}$", s) and s not in CONSONANT_ONLY
+                       for s in syls):
+                continue
+            if not all(is_han(c) for c in word):
+                continue
+            out.append((syls, word, weight))
+    return out
+
+
+def msime_supplement(norm, freqs, skip_words, clean_word, pool_words):
+    """把 msime 候选补成 xime 词条行，返回 (rows, syllables)。
+
+    只在 skip_words（现有词库最终词形集合）缺失、且属于 pool_words（已有词源
+    候选池，只是被同键上限挤掉）或 freqs（语料里出现过但没过收录门槛）的词上
+    补入；不从 msime 引入全新词组，否则大量组合短语会改写 mkngram 的最长匹配
+    切分并挤掉原有候选，反而伤语言模型。
+    msime 的 weight 只是表内排序量纲，按「同字数、与现有词频共有的词」做
+    log-log 回归映射到 xime 词频刻度；和语料词一样只收常用字词。
+    """
+    raw = load_msime()
+    if not raw:
+        return [], set()
+    normed = []
+    for syls, word, weight in raw:
+        word = norm(word)
+        if len(syls) != len(word) or not all(is_han(c) for c in word):
+            continue
+        normed.append((syls, word, weight))
+    entries = [(syls, word, weight) for syls, word, weight in normed
+               if word not in skip_words and (word in pool_words or word in freqs)
+               and clean_word(word)]
+    if not entries:
+        return [], set()
+
+    by_len = defaultdict(list)
+    for syls, word, weight in normed:
+        f = freqs.get(word, 0)
+        if f > 0:
+            by_len[len(word)].append((weight, f))
+    all_pairs = [p for ps in by_len.values() for p in ps]
+
+    def fit(pairs):
+        n = len(pairs)
+        if n < 100:
+            return None
+        xs = [math.log10(w) for w, _ in pairs]
+        ys = [math.log10(f) for _, f in pairs]
+        mx = sum(xs) / n
+        my = sum(ys) / n
+        var = sum((x - mx) ** 2 for x in xs)
+        if var <= 0:
+            return None
+        b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / var
+        if b <= 0:
+            return None
+        return my - b * mx, b
+
+    if all_pairs:
+        global_fit = fit(all_pairs)
+        maps = {}
+        for L in range(2, 7):
+            maps[L] = fit(by_len.get(L, [])) or global_fit
+        if global_fit is not None:
+            print(f"  msime 补充词源：{len(entries)} 个候选（{len(raw)} 条导出），"
+                  f"权重按词长对数回归映射（重叠词 {len(all_pairs)}）")
+        else:
+            print(f"  msime 补充词源：{len(entries)} 个候选（{len(raw)} 条导出），"
+                  "无足够重叠词频，按 weight/20 缩放")
+            maps = None
+    else:
+        print(f"  msime 补充词源：{len(entries)} 个候选（{len(raw)} 条导出），"
+              "无重叠词频，按 weight/20 缩放")
+        maps = None
+
+    def map_freq(L, weight):
+        if maps is None or maps.get(L) is None:
+            return max(1, weight // 20)
+        a, b = maps[L]
+        return max(1, min(int(round(10 ** (a + b * math.log10(weight)))), 0xFFFFFFFF))
+
+    rows, syllables = [], set()
+    for syls, word, weight in entries:
+        L = len(word)
+        rows.append(("".join(syls), word, map_freq(L, weight),
+                     "".join(s[0] for s in syls), L))
+        syllables.update(syls)
+    return rows, syllables
+
+
 def build_rows():
     pinyins = load_pinyin()
     phrases = load_phrases()
@@ -446,7 +565,7 @@ def build_rows():
         known = [char_freq[c] for c in word if c in char_freq]
         if len(known) != len(word):
             return floor
-        return max(floor, int(0.02 * min(known)))
+        return max(floor, min(int(0.02 * min(known)), NO_CORPUS_PRIOR_MAX))
 
     ph_rows = []
     for word, readings in phrases.items():
@@ -517,58 +636,68 @@ def build_rows():
             best[ident] = row
     uniq = list(best.values())
 
-    by_key = defaultdict(list)
-    for row in uniq:
-        by_key[row[0]].append(row)
-    final = []
-    for rows in by_key.values():
-        rows.sort(key=lambda r: -r[2])
-        # 同一拼音键内的「字数多样性」。
-        #
-        # 键是拼音串，"yue" 既可以是单字（月/越/约）也可以是双字词（余额/豫鄂）。
-        # 单字的词频比词组高一个量级，纯按词频取前 N 条时整个键会被单字占满，
-        # 余额这类词永远进不了候选——用户看到的就是「基本词没有」。
-        # 所以先保证每个字数类各留一条最好的，再按字数分别配额补满。
-        #
-        # 单字与词分开配额：单字的候选价值随深度衰减得很慢（打 "yi" 找不到
-        # 「义/医/衣」是硬伤），而词到第 6 个基本就是噪声了。原先共用 6 个槽位时
-        # 单字被自己的高频挤到只剩 5~6 个，一个音节几十个常用字，翻到底也找不到。
-        # 单字配额由 engine.rs 的 HITS_SINGLE 在「输入恰好一个完整音节」时用满。
-        cap = MAX_SAME_CHAR + MAX_SAME_KEY
-        picked, have_len = [], set()
-        for r in rows:
-            if len(picked) >= cap:
-                break
-            if r[4] not in have_len and len(have_len) < MAX_LEN_CLASSES:
+    def cap_rows(rows):
+        by_key = defaultdict(list)
+        for row in rows:
+            by_key[row[0]].append(row)
+        out = []
+        for rs in by_key.values():
+            rs.sort(key=lambda r: -r[2])
+            # 同一拼音键内的「字数多样性」。
+            #
+            # 键是拼音串，"yue" 既可以是单字（月/越/约）也可以是双字词（余额/豫鄂）。
+            # 单字的词频比词组高一个量级，纯按词频取前 N 条时整个键会被单字占满，
+            # 余额这类词永远进不了候选——用户看到的就是「基本词没有」。
+            # 所以先保证每个字数类各留一条最好的，再按字数分别配额补满。
+            #
+            # 单字与词分开配额：单字的候选价值随深度衰减得很慢（打 "yi" 找不到
+            # 「义/医/衣」是硬伤），而词到第 6 个基本就是噪声了。原先共用 6 个槽位时
+            # 单字被自己的高频挤到只剩 5~6 个，一个音节几十个常用字，翻到底也找不到。
+            # 单字配额由 engine.rs 的 HITS_SINGLE 在「输入恰好一个完整音节」时用满。
+            cap = MAX_SAME_CHAR + MAX_SAME_KEY
+            picked, have_len = [], set()
+            for r in rs:
+                if len(picked) >= cap:
+                    break
+                if r[4] not in have_len and len(have_len) < MAX_LEN_CLASSES:
+                    picked.append(r)
+                    have_len.add(r[4])
+            n_char = sum(1 for r in picked if r[4] == 1)
+            n_word = len(picked) - n_char
+            for r in rs:
+                if len(picked) >= cap:
+                    break
+                if r in picked:
+                    continue
+                if r[4] == 1:
+                    if n_char >= MAX_SAME_CHAR:
+                        continue
+                    # 前 MAX_SAME_KEY 个单字照旧（它们就是本音节最高频的几个，窄候选
+                    # 窗口下用户真正会选的都在这几个里）；再往后的槽位只收常用字。
+                    # 不加这层，扩出来的 20 个槽位会被读音表里的生僻字填满——
+                    # 实测「一」这个键多出 㟥/乢/俫 这类字，图集白长 1271 个字形。
+                    if n_char >= MAX_SAME_KEY and r[1] not in by_usage:
+                        continue
+                    n_char += 1
+                else:
+                    if n_word >= MAX_SAME_KEY:
+                        continue
+                    n_word += 1
                 picked.append(r)
-                have_len.add(r[4])
-        n_char = sum(1 for r in picked if r[4] == 1)
-        n_word = len(picked) - n_char
-        for r in rows:
-            if len(picked) >= cap:
-                break
-            if r in picked:
-                continue
-            if r[4] == 1:
-                if n_char >= MAX_SAME_CHAR:
-                    continue
-                # 前 MAX_SAME_KEY 个单字照旧（它们就是本音节最高频的几个，窄候选
-                # 窗口下用户真正会选的都在这几个里）；再往后的槽位只收常用字。
-                # 不加这层，扩出来的 20 个槽位会被读音表里的生僻字填满——
-                # 实测「一」这个键多出 㟥/乢/俫 这类字，图集白长 1271 个字形。
-                if n_char >= MAX_SAME_KEY and r[1] not in by_usage:
-                    continue
-                n_char += 1
-            else:
-                if n_word >= MAX_SAME_KEY:
-                    continue
-                n_word += 1
-            picked.append(r)
-        picked.sort(key=lambda r: -r[2])
-        final.extend(picked)
+            picked.sort(key=lambda r: -r[2])
+            out.extend(picked)
+        return out
+
+    final = cap_rows(uniq)
+    # 可选 msime 补词：只从已有候选池里捞回被同键上限挤掉的词形，再重新过同键上限
+    msime_rows, msime_syllables = msime_supplement(
+        norm, freqs, {r[1] for r in final}, clean_word,
+        {r[1] for r in uniq})
+    if msime_rows:
+        final = cap_rows(final + msime_rows)
     final.sort(key=lambda r: (r[0], -r[2]))
 
-    syllables = set()
+    syllables = set(msime_syllables)
     for k, t, n, ini, L in final:
         if L == 1:
             syllables.add(k)
