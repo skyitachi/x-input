@@ -1,9 +1,59 @@
 # xime — Wayland 原生中文输入法
 
-一个直接讲 Wayland 输入法协议的拼音输入法。**不依赖 fcitx/ibus 框架**，不注入
-`GTK_IM_MODULE` / `QT_IM_MODULE`，Wayland 前端不连 DBus（XWayland 覆盖由 `--both`
-的同进程 DBus 线程提供）、不需要图形设置界面，装完一个包就能在 KDE / sway /
-Hyprland 等 Wayland 桌面上打中文。
+[![license](https://img.shields.io/github/license/skyitachi/xime?color=blue)](LICENSE)
+[![release](https://img.shields.io/github/v/release/skyitachi/xime)](https://github.com/skyitachi/xime/releases)
+[![platform](https://img.shields.io/badge/platform-Wayland%20%2F%20Linux-2f6bff)](docs/xime-app-matrix.md)
+
+![候选窗样例](xime-rs/docs/screenshots/overview.png)
+
+一个直接讲 Wayland 输入法协议（`zwp_input_method_v2` / KWin `zwp_input_method_v1` / IBus）的
+中文拼音输入法：**不依赖 fcitx/ibus 框架**，不注入 `GTK_IM_MODULE` / `QT_IM_MODULE`，
+装完一个包就能在 KDE / sway / Hyprland / labwc / GNOME 上打中文。
+
+- **一套引擎、三种前端**：Wayland 原生、GNOME 的 IBus 前端（`xime --ibus`）、
+  XWayland/X11 的 fcitx5-DBus 前端（`xime --both`），同进程共享解码器、词库与渲染线程
+- **自带排序能力**：35 万词条、三阶 Kneser-Ney 语言模型、模糊音与拼写容错、上屏学习
+- **候选窗**：Slint 软件渲染，MSIME 风格卡片 / 竖排 / 网格主题，自带彩色 emoji 与英文补全
+- **许可**：代码 MIT；第三方数据与图形来源见 [THIRD_PARTY.md](THIRD_PARTY.md)
+
+## 安装（推荐：直接下载 Release）
+
+到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.10.0）：
+
+```sh
+# Debian / Ubuntu
+sudo apt install ./xime_0.10.0_amd64.deb
+
+# Arch / Omarchy 等
+sudo pacman -U ./xime-0.10.0-1-x86_64.pkg.tar.zst
+
+xime-setup --status     # 查看接线结果与协议自检
+```
+
+安装钩子会自动执行 `xime-setup --auto` 完成接线（KDE 写 `kwinrc`；有 systemd 用户会话则启用
+`xime.service`；都没有则写会话启动项）。GNOME 请按
+[`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md) 三步启用。
+
+**运行要求**：x86_64 Linux + Wayland 会话；deb 依赖 `libc6`、`libfontconfig1`、`libgcc-s1`，
+XWayland/X11 应用需要系统里有 `fcitx5-qt` / `fcitx5-gtk` 客户端模块（`xime-setup --auto` 会补装）。
+自 0.10.0 起候选窗使用 Slint 软件渲染，主线是宿主 gnu 动态链接构建；早期 musl
+纯静态单文件构建已不再维护（仅保留在 git 历史中）。
+
+## 卸载与恢复
+
+输入法属于桌面会话的底层组件，装之前先看一眼怎么退出来：
+
+```sh
+xime-switch fcitx5      # 临时切回 fcitx5（没装 fcitx5 用 xime-compat stop 停掉 xime）
+sudo apt remove xime    # Arch: sudo pacman -R xime；postrm 会撤销 KWin 的系统级 InputMethod
+```
+
+如果卸载后桌面仍指向 xime（表现为打不出字或候选窗残留）：
+
+- **KDE**：系统设置 → 键盘 → 虚拟键盘，改回 fcitx5 或留空；或 `xime-setup --remove-kde-default`
+- **sway / Hyprland / labwc**：删掉配置文件里带 `# added by xime-setup` 注记的行，重新登录
+- **systemd 用户单元**：`systemctl --user disable --now xime.service`
+- **残留配置**：`~/.config/xime/`、`~/.local/state/xime/` 可直接删除；安装不会卸载原 fcitx5
 
 ## 一句话原理
 
@@ -52,29 +102,19 @@ Wayland 与 XWayland/DBus 两侧共享同一份运行时配置，已打开的窗
 等价**——词库扩充、当期语料、模糊音与拼写错容错都只在 Rust 版里。C 版现在的角色是最小可
 审计的参照实现与回归基准，不是可选的功能对等版本。
 
-## 快速开始
-
-**Rust 版（推荐）**：
+## 从源码构建
 
 ```sh
+# 构建期依赖：cargo（稳定版）、python3、pkg-config + libfontconfig1-dev / libfreetype-dev
 cd xime-rs
-./build.sh                                  # 读取 Cargo.toml 版本 → 生成数据 → 编译 → 单测 → 打包
-VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)   # 本次构建的版本号
-sudo apt install "./dist/xime_${VER}_amd64.deb"         # 或 sudo pacman -U "dist/xime-${VER}-1-x86_64.pkg.tar.zst"
-xime-setup --status                         # 看接线结果
+./build.sh                                  # 生成数据 → 编译 → 单测 → 打包到 dist/
+VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+sudo apt install "./dist/xime_${VER}_amd64.deb"   # 或 sudo pacman -U dist/xime-${VER}-1-x86_64.pkg.tar.zst
+xime-setup --status
 ```
 
-**C 版**：
-
-```sh
-cd wayland-ime
-./build.sh
-sudo apt install ./dist/xime_0.2.0_amd64.deb
-```
-
-安装后如何被桌面「选到」、与 fcitx5 共存/切换、调试自检等，见各自 README 的「构建与安装」节。
-Ubuntu / GNOME 的三步启用流程（装包 → `ibus restart` → 加输入源）单独写了
-[`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md)。
+重新生成 `data/*.bin`（`scripts/gen-data.sh`）还需要 `python3-opencc` 与系统 CJK 字体；
+仓库已带生成好的数据文件，日常构建不必重跑。C 版（`wayland-ime/`）的构建见其 README。
 
 ## 能力边界（摘要）
 
@@ -133,6 +173,17 @@ IBus 候选窗的 `orientation` 必须上报 0（水平）；传 2（交给系�
   [`xime-rs/README.md`](xime-rs/README.md) 的「六点五、扩充词库」。
 - 当期语料是**可选**的：`modern_freq.txt` 不存在时自动退回双源（2014 语料），
   词库仍能构建，只是新词要人工补。流程见「六点六、当期语料」。
+- 各数据文件的上游、署名与许可义务见 [`THIRD_PARTY.md`](THIRD_PARTY.md)：
+  含维基百科统计的 `dict.bin` / `ngram.bin` / `val_map.bin` 按 CC BY-SA 4.0 分发，
+  `emoji-vec.bin`（Twemoji）按 CC BY 4.0，字形与 emoji 点阵随字体 OFL 1.1。
+- `msime-dictionary` 的词库数据**不包含**在本仓库或发布产物中（其许可为混合且含 GPL，
+  `tools/msime2txt.py` 只是默认关闭的本地导入脚本）。
 - Rust 版的语言模型（`xime-rs/data/ngram.bin`）也用同一份维基语料统计：三阶
   modified Kneser-Ney 平滑 + ARPA 回退链，语义与 kenlm 一致，只存概率与回退权重，
   不分发原文。C 版（冻结）只有词频，没有上下文模型。
+
+## 许可
+
+- 源代码、脚本与工具：`MIT`，见 [LICENSE](LICENSE)
+- 词库 / 语言模型 / 字体点阵 / emoji 等数据文件：随上游许可，见 [THIRD_PARTY.md](THIRD_PARTY.md)
+- 欢迎 issue 与 PR；提交前请先读 [`xime-rs/README.md`](xime-rs/README.md) 的代码约定

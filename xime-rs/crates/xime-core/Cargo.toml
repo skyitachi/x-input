@@ -3,6 +3,8 @@ name = "xime-core"
 version = "0.1.0"
 edition = "2021"
 description = "xime 的核心引擎（不依赖 Wayland / D-Bus / Slint）"
+license = "MIT"
+repository = "https://github.com/skyitachi/xime"
 
 [features]
 default = []

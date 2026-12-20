@@ -10,8 +10,9 @@
 另有人工词表 tools/extra-words.txt：读音表和语料都没有的新词（小程序、蓝牙耳机、
 涨薪），以及词频被同音旧词压住的词（加班 被 甲板 压住），只能人工补并指定词频。
 
-可选补充词源 .cache/dict/msime_pinyin.txt（tools/msime2txt.py 从本地 msime 词库
-导出）：只提频/补入已有词源候选池里的词或语料里出现过的词（如「本机」），不从
+可选补充词源（默认关闭，仅 XIME_USE_MSIME=1 时读取）：.cache/dict/msime_pinyin.txt
+由 tools/msime2txt.py 从本地 msime 词库导出；只提频/补入已有词源候选池里的词
+或语料里出现过的词（如「本机」），不从
 msime 引入全新词组；权重按同字数重叠词做 log-log 回归映射到现有词频刻度，已有
 最终词条保留原词频，同样受每键候选上限约束。
 
@@ -378,7 +379,13 @@ def load_extra_words(pinyins, phrases):
 
 
 def load_msime():
-    """读 tools/msime2txt.py 导出的 msime 候选，返回 [(音节列表, 词形, 权重)]。"""
+    """读 tools/msime2txt.py 导出的 msime 候选，返回 [(音节列表, 词形, 权重)]。
+
+    默认不读取：msime 词库为混合许可（含 GPL-3.0 等），不能随 xime 的 MIT
+    发布物分发。只有显式设置 XIME_USE_MSIME=1 的本地构建才会并入。
+    """
+    if os.environ.get("XIME_USE_MSIME") != "1":
+        return []
     path = os.path.join(CACHE, MSIME_FREQ)
     if not os.path.exists(path):
         return []

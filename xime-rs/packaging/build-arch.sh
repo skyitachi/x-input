@@ -58,6 +58,8 @@ install -m 755 packaging/xime-compat "$STAGE/usr/bin/xime-compat"
 install -m 755 packaging/xime-reconnect-shell "$STAGE/usr/bin/xime-reconnect-shell"
 install -m 644 README.md "$STAGE/usr/share/doc/xime/README.md"
 install -m 644 packaging/copyright "$STAGE/usr/share/doc/xime/copyright"
+install -m 644 ../LICENSE "$STAGE/usr/share/doc/xime/LICENSE"
+install -m 644 ../THIRD_PARTY.md "$STAGE/usr/share/doc/xime/THIRD_PARTY.md"
 install -m 644 packaging/config.ini.example "$STAGE/usr/share/doc/xime/config.ini.example"
 # KDE「系统设置 → 键盘 → 虚拟键盘」靠这个条目发现 xime
 install -m 644 packaging/xime.desktop "$STAGE/usr/share/applications/xime.desktop"
