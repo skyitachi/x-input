@@ -64,15 +64,11 @@ const LAYOUTS: &[(&str, &str)] = &[
     ("grid", "网格"),
 ];
 
-// 6 套内置主题（dark 保留为兼容别名，不在设置页单列）。外部 skin: / fcitx:
-// 写法不在这里列，打开设置页时由 model 原样保留。
+// 2 套内置主题：KDE Plasma 与 Omarchy（system/light/dark 保留为兼容别名，不在设置页单列）。
+// 外部 skin: / fcitx: 写法不在这里列，打开设置页时由 model 原样保留。
 const THEMES: &[(&str, &str)] = &[
-    ("system", "系统"),
-    ("shuishan", "水杉"),
-    ("light", "浅色"),
-    ("paper", "纸白"),
-    ("night", "夜青"),
-    ("ink", "墨"),
+    ("plasma", "KDE Plasma"),
+    ("omarchy", "Omarchy"),
 ];
 
 const BACKENDS: &[(&str, &str)] = &[
@@ -104,7 +100,7 @@ pub const APPEARANCE: Group = Group {
         Field {
             id: crate::settings::model::id::THEME,
             label: "主题",
-            help: "跟随系统按桌面明暗自动选浅色/深色；水杉、浅色、纸白、夜青、墨是内置配色。也可在 config.ini 写 skin:皮肤名 或 fcitx:主题名，设置页会原样保留。",
+            help: "KDE Plasma 跟随桌面明暗与强调色（Breeze 风格）；Omarchy 适配 Hyprland / Tokyo Night（存在 Omarchy 配置时自动同步）。也可在 config.ini 写 skin:皮肤名 或 fcitx:主题名，设置页会原样保留。",
             kind: Kind::Choice(THEMES),
             depends_on: None,
         },

@@ -15,14 +15,14 @@ layout = horizontal
 cols = 3
 
 # 主题：
-#   theme = system                     跟随桌面明暗（默认）
-#   theme = shuishan | light | paper | night | ink | dark   内置主题
+#   theme = plasma                     KDE Plasma（Breeze 风格，跟随系统明暗与强调色）
+#   theme = omarchy                    Omarchy（Tokyo Night / Hyprland 风格）
 #   theme = skin:demo                  MSIME 皮肤包（见下方放置目录）
-#   theme = fcitx:omarchy              直接用 fcitx5 主题（推荐）
+#   theme = fcitx:omarchy              直接用 fcitx5 主题
 #   theme = ~/.config/xime/themes/mine.ini    自己的主题文件
 # 注意：主题里带颜色的键会覆盖本文件下面 [colors] 的同名项，反之亦然——
 # 后读到的赢，[colors] 在本文件内优先。
-theme = system
+theme = plasma
 
 # MSIME skin.toml 皮肤包放置目录（按顺序查找，同名先找到的生效）：
 #   $XDG_CONFIG_HOME/xime/skins/<名字>/skin.toml（默认 ~/.config/xime/skins/...）

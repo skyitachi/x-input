@@ -260,13 +260,13 @@ export component CandidateBar inherits Window {
     property <bool> list-prev: !header-visible && page-count > 1 && has-prev;
     property <bool> list-next: !header-visible && page-count > 1 && has-next;
 
-    // 卡片风 OSD：高 32px、最小宽 36px、8px 圆角、主题底色与描边
+    // 卡片风 OSD：高 32px、最小宽 36px、圆角跟随主题（上限 8px）、主题底色与描边
     if osd : Rectangle {
         x: 0;
         y: 0;
         width: max(osd-items.preferred-width, 36px);
         height: 32px;
-        border-radius: 8px;
+        border-radius: min(8px, Theme.radius);
         background: Theme.bg;
         border-width: max(1px, Theme.border-w);
         border-color: Theme.border;
