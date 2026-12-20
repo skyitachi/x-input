@@ -938,9 +938,12 @@ pub fn pick_engine(engine: &Engine, idx: usize) -> Option<String> {
     Some(w)
 }
 
-/// 原样提交输入串（Wayland 回车）：存在纠错候选时记一次 `S` 抑制。
+/// 原样提交输入串（Wayland 回车）：存在纠错候选或该串已被抑制时记一次 `S`。
+///
+/// 已抑制的串不会再有纠错候选（`has_typo_candidate() == false`），但用户再次原样
+/// 提交仍是在表达「不要纠这个串」，要累计进抑制次数才能达到 ≥2 次的长期抑制。
 pub fn raw_commit_engine(engine: &Engine) -> String {
-    if engine.has_typo_candidate() {
+    if engine.has_typo_candidate() || crate::learning::is_typo_suppressed(&engine.input) {
         crate::learning::record_typo_suppress(&engine.input);
     }
     engine.input.clone()
