@@ -1,0 +1,98 @@
+name: 🐞 Bug 报告 / Bug report
+description: 输入法不工作、候选窗异常、崩溃、排序错误等
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！输入法问题非常依赖环境信息，请尽量把下面的「环境」和「自检输出」填完整，
+        否则很难复现。只写「打不出中文」通常无法定位。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 预期行为 vs 实际行为；如果是排序/候选问题，请给出输入串和实际候选。
+      placeholder: |
+        例如：在 Konsole 里输入 nihao，候选项为空，按空格直接上屏了 nihao。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 桌面/合成器：KDE Plasma 6.5 / Hyprland 0.5x / GNOME 51 ...
+        2. 打开哪类应用：Konsole / Chrome / 微信 ...
+        3. 执行了什么输入：nihao + 空格
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: xime 版本
+      description: 来自 `xime --version` 或安装包文件名
+      placeholder: "0.10.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: compositor
+    attributes:
+      label: 桌面 / 合成器
+      options:
+        - KDE Plasma (KWin, Wayland)
+        - sway
+        - Hyprland
+        - labwc / river (wlroots)
+        - GNOME (Mutter, --ibus)
+        - deepin (DDE)
+        - X11 会话
+        - 其他（请在复现步骤中说明）
+    validations:
+      required: true
+
+  - type: input
+    id: app
+    attributes:
+      label: 出问题的应用
+      description: 应用名 + 版本 + 是否运行在 XWayland（可用 `xime-compat status` 或 `xprop -id ...` 判断）
+      placeholder: "例如：微信 4.1（XWayland），或 Konsole 25.08（Wayland 原生）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 自检与日志输出
+      description: 请贴出以下命令的输出（只读，不会改动系统）
+      value: |
+        ```
+        $ xime --version
+        $ xime-setup --status
+        $ xime-compat status
+        ```
+        调试日志（重启 xime 后复现）：`xime --verbose` 的输出（如有）
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: install-method
+    attributes:
+      label: 安装方式
+      description: Release 的 deb / Arch 包 / 自己 build.sh / 源码直装
+      placeholder: "deb 0.10.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 其他信息
+      description: 配置文件 `~/.config/xime/`、自定义主题、截图/录屏、是否装有 fcitx5 等
+    validations:
+      required: false

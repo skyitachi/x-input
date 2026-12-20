@@ -1,0 +1,45 @@
+name: ✨ 功能建议 / Feature request
+description: 新的输入能力、候选窗形态、桌面适配、配置项等
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        发之前可以先看 [README](../blob/master/README.md) 的「能力边界」与
+        [docs/xime-association.md](../blob/master/docs/xime-association.md)（未实现清单），
+        避免与已知计划重复。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题
+      description: 先描述场景和痛点，而不是直接指定实现方式。
+      placeholder: "例如：在 GNOME 上候选窗被 gnome-shell 强制排成一行……"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的行为 / 方案
+      description: 如果有参考实现（fcitx5 / 系统自带输入法 / msime 等）也请写出来。
+    validations:
+      required: false
+
+  - type: input
+    id: environment
+    attributes:
+      label: 相关环境
+      description: 桌面/合成器、应用、xime 版本（如适用）
+      placeholder: "KDE 6.5 + Konsole, xime 0.10.0"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contributes
+    attributes:
+      label: 是否愿意参与
+      options:
+        - label: 我可以帮忙测试
+        - label: 我可以提 PR 实现

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build · test · package (Ubuntu)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: xime-rs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: xime-rs -> target
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev
+
+      - name: Unit tests
+        run: cargo test --workspace --release --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package .deb
+        run: sh packaging/build-deb.sh
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xime-deb
+          path: xime-rs/dist/*.deb
+          if-no-files-found: error

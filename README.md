@@ -2,7 +2,10 @@
 
 [![license](https://img.shields.io/github/license/skyitachi/xime?color=blue)](LICENSE)
 [![release](https://img.shields.io/github/v/release/skyitachi/xime)](https://github.com/skyitachi/xime/releases)
+[![CI](https://github.com/skyitachi/xime/actions/workflows/ci.yml/badge.svg)](https://github.com/skyitachi/xime/actions/workflows/ci.yml)
 [![platform](https://img.shields.io/badge/platform-Wayland%20%2F%20Linux-2f6bff)](docs/xime-app-matrix.md)
+
+中文 · [English](README.en.md)
 
 ![候选窗样例](xime-rs/docs/screenshots/overview.png)
 
