@@ -99,122 +99,200 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Theme::light()
+        Theme::plasma_light()
     }
 }
 
+/// KDE Plasma（Breeze）候选窗默认几何：6px 卡片圆角、4px 选中块圆角、1px 细描边。
+pub fn plasma_metrics() -> Metrics {
+    Metrics {
+        pad_x: 5,
+        pad_y: 5,
+        item_pad_x: 8,
+        item_gap: 2,
+        row_gap: 2,
+        radius: 6,
+        hl_radius: 4,
+        hl_pad_y: 1,
+        border_w: 1,
+        ..Metrics::default()
+    }
+}
+
+/// Omarchy（Hyprland / Tokyo Night）候选窗默认几何：锐利直角 + 2px 边框。
+pub fn omarchy_metrics() -> Metrics {
+    Metrics {
+        pad_x: 6,
+        pad_y: 5,
+        item_pad_x: 9,
+        item_gap: 3,
+        row_gap: 2,
+        radius: 0,
+        hl_radius: 0,
+        hl_pad_y: 1,
+        border_w: 2,
+        ..Metrics::default()
+    }
+}
+
+fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let f = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round().clamp(0.0, 255.0) as u8;
+    (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
+}
+
+fn unpremul_rgb(c: u32) -> (u8, u8, u8) {
+    let a = (c >> 24) & 0xFF;
+    if a == 0 {
+        return (0, 0, 0);
+    }
+    let un = |v: u32| (((v * 255 + a / 2) / a).min(255)) as u8;
+    (un((c >> 16) & 0xFF), un((c >> 8) & 0xFF), un(c & 0xFF))
+}
+
+fn rgb_luma(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000
+}
+
+fn with_alpha_rgb(rgb: (u8, u8, u8), alpha: u8) -> u32 {
+    argb(alpha, rgb.0, rgb.1, rgb.2)
+}
+
 impl Theme {
-    fn with_palette(name: &str, dark: bool, colors: Colors) -> Theme {
+    fn with_palette(name: &str, dark: bool, colors: Colors, metrics: Metrics) -> Theme {
         Theme {
             name: name.into(),
             dark,
             colors,
-            metrics: Metrics::default(),
+            metrics,
         }
     }
 
-    /// 跟随系统明暗的内置主题。
-    pub fn system() -> Theme {
+    /// KDE Plasma 浅色预设（Breeze Light，纯内存、不读宿主配置）。
+    pub fn plasma_light() -> Theme {
+        Theme::with_palette("plasma", false, colors(false), plasma_metrics())
+    }
+
+    /// KDE Plasma 深色预设（Breeze Dark，纯内存、不读宿主配置）。
+    pub fn plasma_dark() -> Theme {
+        Theme::with_palette("plasma", true, colors(true), plasma_metrics())
+    }
+
+    /// 按明暗与可选自定义 Plasma 强调色组装 KDE Plasma 主题。
+    pub fn plasma_with(dark: bool, custom_accent: Option<(u8, u8, u8)>) -> Theme {
+        let mut c = colors(dark);
+        // 仅当用户在 Plasma 系统设置中修改了非默认 Breeze 蓝（#3daee9）的强调色时才覆盖，
+        // 默认 Breeze 蓝保留经过对比度微调的 Breeze Light / Dark 色槽。
+        if let Some((r, g, b)) = custom_accent {
+            if (r, g, b) != (61, 174, 233) {
+                let acc = argb(255, r, g, b);
+                let sel_fg = crate::skin::readable_selected_text(acc);
+                let sel_fg_rgb = unpremul_rgb(sel_fg);
+                c.accent = acc;
+                c.sel_bg = acc;
+                c.sel_text = sel_fg;
+                c.sel_number = with_alpha_rgb(sel_fg_rgb, 214);
+                c.preedit = acc;
+                c.preedit_caret = acc;
+                c.selected_bar = acc;
+            }
+        }
+        Theme::with_palette("plasma", dark, c, plasma_metrics())
+    }
+
+    /// 适配 KDE Plasma（Breeze）：自动跟随系统明暗，并读取 `kdeglobals` 强调色。
+    pub fn plasma() -> Theme {
         let dark = detect_system_dark();
-        Theme::with_palette("system", dark, colors(dark))
+        let accent = kdeglobals_accent();
+        Theme::plasma_with(dark, accent)
     }
 
-    /// 水杉（深色）。
-    pub fn shuishan() -> Theme {
+    /// Omarchy 默认配色（Tokyo Night，纯内存、不读宿主配置）。
+    pub fn omarchy_default() -> Theme {
         let c = Colors {
-            bg: argb(255, 0x2A, 0x2B, 0x27),
-            border: argb(26, 255, 255, 255),
-            text: argb(255, 255, 255, 255),
-            number: argb(255, 0x9F, 0xB5, 0xA3),
-            accent: argb(255, 0x7F, 0xE0, 0x8E),
-            sel_bg: argb(36, 0x7F, 0xE0, 0x8E),
-            sel_text: argb(255, 0x7F, 0xE0, 0x8E),
-            sel_number: argb(255, 0x9F, 0xB5, 0xA3),
-            preedit: argb(255, 0x7F, 0xE0, 0x8E),
-            preedit_caret: argb(255, 0x7F, 0xE0, 0x8E),
-            selected_bar: argb(255, 0x7F, 0xE0, 0x8E),
+            bg: argb(252, 0x1A, 0x1B, 0x26),
+            border: argb(255, 0x3B, 0x42, 0x61),
+            text: argb(255, 0xC0, 0xCA, 0xF5),
+            number: argb(255, 0x73, 0x7A, 0xA2),
+            accent: argb(255, 0x7A, 0xA2, 0xF7),
+            sel_bg: argb(255, 0x7A, 0xA2, 0xF7),
+            sel_text: argb(255, 0x1A, 0x1B, 0x26),
+            sel_number: argb(196, 0x1A, 0x1B, 0x26),
+            preedit: argb(255, 0x7A, 0xA2, 0xF7),
+            preedit_caret: argb(255, 0x7D, 0xCF, 0xFF),
+            selected_bar: argb(255, 0x7D, 0xCF, 0xFF),
         };
-        Theme::with_palette("shuishan", true, c)
+        Theme::with_palette("omarchy", true, c, omarchy_metrics())
     }
 
-    /// 浅色（MSIME 浅色内置）。
+    /// 从 Omarchy `colors.toml` 核心色槽推导整套候选窗配色（用于自动同步 `omarchy-theme-set`）。
+    pub fn omarchy_from_colors(
+        bg: (u8, u8, u8),
+        fg: (u8, u8, u8),
+        accent: (u8, u8, u8),
+        border: Option<(u8, u8, u8)>,
+        number: Option<(u8, u8, u8)>,
+    ) -> Theme {
+        let dark = rgb_luma(bg.0, bg.1, bg.2) < 128;
+        let border_rgb = border.unwrap_or_else(|| mix_rgb(bg, accent, 0.34));
+        let number_rgb = number.unwrap_or_else(|| mix_rgb(fg, bg, 0.42));
+        let accent_c = argb(255, accent.0, accent.1, accent.2);
+        let sel_text_c = if dark && rgb_luma(accent.0, accent.1, accent.2) >= 120 {
+            argb(255, bg.0, bg.1, bg.2)
+        } else {
+            crate::skin::readable_selected_text(accent_c)
+        };
+        let sel_text_rgb = unpremul_rgb(sel_text_c);
+        let c = Colors {
+            bg: argb(252, bg.0, bg.1, bg.2),
+            border: argb(255, border_rgb.0, border_rgb.1, border_rgb.2),
+            text: argb(255, fg.0, fg.1, fg.2),
+            number: argb(255, number_rgb.0, number_rgb.1, number_rgb.2),
+            accent: accent_c,
+            sel_bg: accent_c,
+            sel_text: sel_text_c,
+            sel_number: with_alpha_rgb(sel_text_rgb, 196),
+            preedit: accent_c,
+            preedit_caret: accent_c,
+            selected_bar: accent_c,
+        };
+        Theme::with_palette("omarchy", dark, c, omarchy_metrics())
+    }
+
+    /// 适配 Omarchy：存在 `~/.config/omarchy/current/theme/colors.toml` 时动态同步当前主题，
+    /// 否则使用内置 Tokyo Night 配色。
+    pub fn omarchy() -> Theme {
+        if let Some(t) = load_omarchy_current_theme() {
+            return t;
+        }
+        Theme::omarchy_default()
+    }
+
+    /// 按当前桌面自动选择 2 套内置主题之一：Omarchy/Hyprland 用 `omarchy`，其余用 `plasma`。
+    pub fn default_for_desktop() -> Theme {
+        if is_omarchy_desktop() {
+            Theme::omarchy()
+        } else {
+            Theme::plasma()
+        }
+    }
+
+    /// 兼容别名：`system` → 按桌面选 `plasma` / `omarchy`。
+    pub fn system() -> Theme {
+        Theme::default_for_desktop()
+    }
+
+    /// 兼容别名：`light` → KDE Plasma Breeze Light。
     pub fn light() -> Theme {
-        let accent = argb(255, 0x00, 0x5F, 0xB8);
-        let c = Colors {
-            bg: argb(255, 255, 255, 255),
-            border: argb(31, 0, 0, 0),
-            text: argb(255, 0x1A, 0x1A, 0x1A),
-            number: argb(255, 0x6A, 0x6F, 0x76),
-            accent,
-            sel_bg: argb(36, 0x00, 0x5F, 0xB8),
-            sel_text: accent,
-            sel_number: argb(255, 0x6A, 0x6F, 0x76),
-            preedit: accent,
-            preedit_caret: accent,
-            selected_bar: accent,
-        };
-        Theme::with_palette("light", false, c)
+        let mut t = Theme::plasma_light();
+        t.name = "light".into();
+        t
     }
 
-    /// 纸白（浅色）。
-    pub fn paper() -> Theme {
-        let accent = argb(255, 0x2C, 0x7A, 0x4B);
-        let c = Colors {
-            bg: argb(255, 0xF7, 0xF5, 0xF0),
-            border: argb(31, 0, 0, 0),
-            text: argb(255, 0x1A, 0x1E, 0x1B),
-            number: argb(255, 0x6E, 0x6A, 0x5E),
-            accent,
-            sel_bg: argb(36, 0x2C, 0x7A, 0x4B),
-            sel_text: accent,
-            sel_number: argb(255, 0x6E, 0x6A, 0x5E),
-            preedit: accent,
-            preedit_caret: accent,
-            selected_bar: accent,
-        };
-        Theme::with_palette("paper", false, c)
-    }
-
-    /// 夜青（深色）。
-    pub fn night() -> Theme {
-        let accent = argb(255, 0x4F, 0xD1, 0xC5);
-        let c = Colors {
-            bg: argb(255, 0x16, 0x26, 0x2F),
-            border: argb(26, 255, 255, 255),
-            text: argb(255, 0xE6, 0xF1, 0xF4),
-            number: argb(255, 0x86, 0xA6, 0xB0),
-            accent,
-            sel_bg: argb(36, 0x4F, 0xD1, 0xC5),
-            sel_text: accent,
-            sel_number: argb(255, 0x86, 0xA6, 0xB0),
-            preedit: accent,
-            preedit_caret: accent,
-            selected_bar: accent,
-        };
-        Theme::with_palette("night", true, c)
-    }
-
-    /// 墨（深色）。
-    pub fn ink() -> Theme {
-        let c = Colors {
-            bg: argb(255, 0x1A, 0x1A, 0x1A),
-            border: argb(26, 255, 255, 255),
-            text: argb(255, 0x9A, 0x9A, 0x9A),
-            number: argb(255, 0x9A, 0x9A, 0x9A),
-            accent: argb(255, 255, 255, 255),
-            sel_bg: argb(36, 255, 255, 255),
-            sel_text: argb(255, 255, 255, 255),
-            sel_number: argb(255, 0x9A, 0x9A, 0x9A),
-            preedit: argb(255, 255, 255, 255),
-            preedit_caret: argb(255, 255, 255, 255),
-            selected_bar: argb(255, 255, 255, 255),
-        };
-        Theme::with_palette("ink", true, c)
-    }
-
-    /// 兼容别名：固定深色，配色对齐 `system` 深色。
+    /// 兼容别名：`dark` → KDE Plasma Breeze Dark。
     pub fn dark() -> Theme {
-        Theme::with_palette("dark", true, colors(true))
+        let mut t = Theme::plasma_dark();
+        t.name = "dark".into();
+        t
     }
 
     /// 从 fcitx5 的 theme.conf 映射。字段对应关系见 README「兼容 fcitx 主题」。
@@ -565,6 +643,118 @@ fn config_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
 }
 
+fn parse_kdeglobals_accent(text: &str) -> Option<(u8, u8, u8)> {
+    let mut cur = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                cur = rest[..end].trim().to_ascii_lowercase();
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if cur == "colors:selection" && k.trim() == "BackgroundNormal" {
+            let parts: Vec<u8> = v
+                .split(',')
+                .filter_map(|p| p.trim().parse::<u8>().ok())
+                .collect();
+            if parts.len() == 3 {
+                return Some((parts[0], parts[1], parts[2]));
+            } else if parts.len() == 4 {
+                return Some((parts[1], parts[2], parts[3]));
+            }
+        }
+    }
+    None
+}
+
+fn kdeglobals_accent() -> Option<(u8, u8, u8)> {
+    let text = std::fs::read_to_string(config_home()?.join("kdeglobals")).ok()?;
+    parse_kdeglobals_accent(&text)
+}
+
+fn parse_omarchy_colors_toml(text: &str) -> Option<Theme> {
+    let mut bg = None;
+    let mut fg = None;
+    let mut accent = None;
+    let mut border = None;
+    let mut muted = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        // 去掉行尾注释与成对引号
+        let mut val = v.trim();
+        if let Some(rest) = val.strip_prefix('"') {
+            if let Some(end) = rest.find('"') {
+                val = &rest[..end];
+            }
+        } else if let Some(rest) = val.strip_prefix('\'') {
+            if let Some(end) = rest.find('\'') {
+                val = &rest[..end];
+            }
+        } else if let Some(p) = val.find('#') {
+            if p > 0 {
+                val = val[..p].trim();
+            }
+        }
+        let Some(c) = parse_color(val) else {
+            continue;
+        };
+        let rgb = unpremul_rgb(c);
+        match key {
+            "background" | "bg" => bg = Some(rgb),
+            "foreground" | "fg" => fg = Some(rgb),
+            "accent" => accent = Some(rgb),
+            "border" | "selection_background" | "selection" => {
+                if border.is_none() || key == "border" {
+                    border = Some(rgb);
+                }
+            }
+            "color8" => muted = Some(rgb),
+            _ => {}
+        }
+    }
+    let (bg, fg, accent) = (bg?, fg?, accent?);
+    Some(Theme::omarchy_from_colors(bg, fg, accent, border, muted))
+}
+
+fn load_omarchy_current_theme() -> Option<Theme> {
+    let path = config_home()?.join("omarchy/current/theme/colors.toml");
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_omarchy_colors_toml(&text)
+}
+
+fn is_kde_desktop() -> bool {
+    ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .any(|v| {
+            let lc = v.to_ascii_lowercase();
+            lc.contains("kde") || lc.contains("plasma")
+        })
+}
+
+fn is_omarchy_desktop() -> bool {
+    if let Some(cfg) = config_home() {
+        if cfg.join("omarchy").is_dir() {
+            return true;
+        }
+    }
+    ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .any(|v| v.to_ascii_lowercase().contains("hyprland"))
+}
+
 fn kdeglobals_dark() -> Option<bool> {
     let text = std::fs::read_to_string(config_home()?.join("kdeglobals")).ok()?;
     parse_kdeglobals_dark(&text)
@@ -642,16 +832,25 @@ where
 
 /// 探测桌面当前是否使用深色模式。
 ///
-/// 优先级：`XIME_DARK`（`1/true/dark` 或 `0/false/light`）→ GNOME `gsettings`
-/// (`color-scheme`) → KDE `kdeglobals` 窗口背景亮度 → GTK `settings.ini` → false。
+/// 优先级：`XIME_DARK`（`1/true/dark` 或 `0/false/light`）→ 当前桌面原生配置
+/// （KDE 下 `kdeglobals` 优先于 `gsettings`；其余桌面 `gsettings` 优先）→ GTK `settings.ini` → false。
 pub fn detect_system_dark() -> bool {
     let override_value = std::env::var("XIME_DARK").ok();
-    resolve_dark_choice(
-        override_value.as_deref(),
-        gsettings_dark,
-        kdeglobals_dark,
-        gtk_settings_dark,
-    )
+    if is_kde_desktop() {
+        resolve_dark_choice(
+            override_value.as_deref(),
+            kdeglobals_dark,
+            gsettings_dark,
+            gtk_settings_dark,
+        )
+    } else {
+        resolve_dark_choice(
+            override_value.as_deref(),
+            gsettings_dark,
+            kdeglobals_dark,
+            gtk_settings_dark,
+        )
+    }
 }
 
 /// fcitx 主题目录（用户优先）
@@ -721,13 +920,12 @@ pub fn to_hex(c: u32) -> String {
 
 /// 按名字/路径解析主题。返回 None 表示这个名字不认识。
 pub fn resolve_theme(spec: &str) -> Option<Theme> {
-    match spec.trim() {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "plasma" | "kde" | "kde-plasma" | "breeze" => return Some(Theme::plasma()),
+        "omarchy" => return Some(Theme::omarchy()),
+        // 兼容旧配置短名
         "system" => return Some(Theme::system()),
-        "shuishan" => return Some(Theme::shuishan()),
         "light" => return Some(Theme::light()),
-        "paper" => return Some(Theme::paper()),
-        "night" => return Some(Theme::night()),
-        "ink" => return Some(Theme::ink()),
         "dark" => return Some(Theme::dark()),
         _ => {}
     }
@@ -896,7 +1094,7 @@ impl Default for Settings {
         Settings {
             layout: Layout::Horizontal,
             cols: 3,
-            theme: Theme::system(),
+            theme: Theme::default_for_desktop(),
             popup_backend: PopupBackend::Auto,
             apps: Vec::new(),
         }
@@ -1368,9 +1566,9 @@ mod tests {
         let ini = Ini::parse("[colors]\nbg=#112233\n[metrics]\npad_x=20\n");
         let t = Theme::from_xime(&ini, "t");
         assert_eq!(t.colors.bg, crate::render::argb(255, 0x11, 0x22, 0x33));
-        // 没写的 key 保持内置默认
+        // 没写的 key 保持默认主题（plasma_light）的度量
         assert_eq!(t.metrics.pad_x, 20);
-        assert_eq!(t.metrics.pad_y, Metrics::default().pad_y);
+        assert_eq!(t.metrics.pad_y, plasma_metrics().pad_y);
     }
 
     #[test]
@@ -1486,146 +1684,122 @@ mod tests {
 
     #[test]
     fn builtin_theme_palettes_exact() {
-        // system 浅色与 system 深色（同时覆盖 Theme::dark 兼容别名）
+        // KDE Plasma Breeze Light & Breeze Dark
         assert_eq!(
-            slots(colors(false)),
+            slots(Theme::plasma_light().colors),
             [
-                argb(247, 255, 255, 255),
-                argb(31, 0, 0, 0),
-                argb(255, 0x1D, 0x1D, 0x1F),
-                argb(255, 0x6E, 0x6E, 0x73),
-                argb(255, 0x2C, 0x7A, 0x4B),
-                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(250, 0xFC, 0xFC, 0xFC),
+                argb(56, 0x23, 0x26, 0x29),
+                argb(255, 0x23, 0x26, 0x29),
+                argb(255, 0x70, 0x7D, 0x8A),
+                argb(255, 0x29, 0x80, 0xB9),
+                argb(255, 0x29, 0x80, 0xB9),
                 argb(255, 255, 255, 255),
-                argb(209, 255, 255, 255),
-                argb(255, 0x2C, 0x7A, 0x4B),
-                argb(255, 0x2C, 0x7A, 0x4B),
-                argb(255, 0x2C, 0x7A, 0x4B),
+                argb(214, 255, 255, 255),
+                argb(255, 0x29, 0x80, 0xB9),
+                argb(255, 0x3D, 0xAE, 0xE9),
+                argb(255, 0x3D, 0xAE, 0xE9),
             ]
         );
         assert_eq!(
-            slots(colors(true)),
+            slots(Theme::plasma_dark().colors),
             [
-                argb(247, 0x28, 0x28, 0x2A),
-                argb(31, 255, 255, 255),
-                argb(255, 0xF5, 0xF5, 0xF7),
-                argb(255, 0x98, 0x98, 0x9D),
-                argb(255, 0x5F, 0xBF, 0x84),
-                argb(255, 0x17, 0x78, 0x3F),
+                argb(250, 0x2A, 0x2E, 0x32),
+                argb(46, 0xFC, 0xFC, 0xFC),
+                argb(255, 0xEF, 0xF0, 0xF1),
+                argb(255, 0xA1, 0xA9, 0xB1),
+                argb(255, 0x3D, 0xAE, 0xE9),
+                argb(255, 0x29, 0x80, 0xB9),
                 argb(255, 255, 255, 255),
-                argb(209, 255, 255, 255),
-                argb(255, 0x5F, 0xBF, 0x84),
-                argb(255, 0x5F, 0xBF, 0x84),
-                argb(255, 0x5F, 0xBF, 0x84),
+                argb(214, 255, 255, 255),
+                argb(255, 0x3D, 0xAE, 0xE9),
+                argb(255, 0x3D, 0xAE, 0xE9),
+                argb(255, 0x3D, 0xAE, 0xE9),
             ]
         );
         assert_eq!(Theme::dark().colors, colors(true));
         assert_eq!(Theme::dark().name, "dark");
         assert!(Theme::dark().dark);
+        assert_eq!(Theme::plasma_light().metrics, plasma_metrics());
+        assert!(!Theme::plasma_light().dark);
+        assert!(Theme::plasma_dark().dark);
 
+        // Omarchy Tokyo Night
+        let om = Theme::omarchy_default();
         assert_eq!(
-            slots(Theme::shuishan().colors),
+            slots(om.colors),
             [
-                argb(255, 0x2A, 0x2B, 0x27),
-                argb(26, 255, 255, 255),
-                argb(255, 255, 255, 255),
-                argb(255, 0x9F, 0xB5, 0xA3),
-                argb(255, 0x7F, 0xE0, 0x8E),
-                argb(36, 0x7F, 0xE0, 0x8E),
-                argb(255, 0x7F, 0xE0, 0x8E),
-                argb(255, 0x9F, 0xB5, 0xA3),
-                argb(255, 0x7F, 0xE0, 0x8E),
-                argb(255, 0x7F, 0xE0, 0x8E),
-                argb(255, 0x7F, 0xE0, 0x8E),
+                argb(252, 0x1A, 0x1B, 0x26),
+                argb(255, 0x3B, 0x42, 0x61),
+                argb(255, 0xC0, 0xCA, 0xF5),
+                argb(255, 0x73, 0x7A, 0xA2),
+                argb(255, 0x7A, 0xA2, 0xF7),
+                argb(255, 0x7A, 0xA2, 0xF7),
+                argb(255, 0x1A, 0x1B, 0x26),
+                argb(196, 0x1A, 0x1B, 0x26),
+                argb(255, 0x7A, 0xA2, 0xF7),
+                argb(255, 0x7D, 0xCF, 0xFF),
+                argb(255, 0x7D, 0xCF, 0xFF),
             ]
         );
+        assert!(om.dark);
+        assert_eq!(om.metrics, omarchy_metrics());
+    }
+
+    #[test]
+    fn plasma_custom_accent_and_omarchy_colors_toml() {
+        // 默认 Breeze 蓝（61,174,233）保持微调色槽
         assert_eq!(
-            slots(Theme::light().colors),
-            [
-                argb(255, 255, 255, 255),
-                argb(31, 0, 0, 0),
-                argb(255, 0x1A, 0x1A, 0x1A),
-                argb(255, 0x6A, 0x6F, 0x76),
-                argb(255, 0x00, 0x5F, 0xB8),
-                argb(36, 0x00, 0x5F, 0xB8),
-                argb(255, 0x00, 0x5F, 0xB8),
-                argb(255, 0x6A, 0x6F, 0x76),
-                argb(255, 0x00, 0x5F, 0xB8),
-                argb(255, 0x00, 0x5F, 0xB8),
-                argb(255, 0x00, 0x5F, 0xB8),
-            ]
+            Theme::plasma_with(false, Some((61, 174, 233))).colors,
+            Theme::plasma_light().colors
         );
+        // 自定义 Plasma 强调色（如紫 #9b59b6）应同步到选中块与拼音
+        let purple = Theme::plasma_with(false, Some((0x9b, 0x59, 0xb6)));
+        assert_eq!(purple.colors.accent, argb(255, 0x9b, 0x59, 0xb6));
+        assert_eq!(purple.colors.sel_bg, argb(255, 0x9b, 0x59, 0xb6));
+        assert_eq!(purple.colors.preedit, argb(255, 0x9b, 0x59, 0xb6));
+
+        // kdeglobals 强调色解析
         assert_eq!(
-            slots(Theme::paper().colors),
-            [
-                argb(255, 0xF7, 0xF5, 0xF0),
-                argb(31, 0, 0, 0),
-                argb(255, 0x1A, 0x1E, 0x1B),
-                argb(255, 0x6E, 0x6A, 0x5E),
-                argb(255, 0x2C, 0x7A, 0x4B),
-                argb(36, 0x2C, 0x7A, 0x4B),
-                argb(255, 0x2C, 0x7A, 0x4B),
-                argb(255, 0x6E, 0x6A, 0x5E),
-                argb(255, 0x2C, 0x7A, 0x4B),
-                argb(255, 0x2C, 0x7A, 0x4B),
-                argb(255, 0x2C, 0x7A, 0x4B),
-            ]
+            parse_kdeglobals_accent("[Colors:Selection]\nBackgroundNormal=155,89,182\n"),
+            Some((155, 89, 182))
         );
-        assert_eq!(
-            slots(Theme::night().colors),
-            [
-                argb(255, 0x16, 0x26, 0x2F),
-                argb(26, 255, 255, 255),
-                argb(255, 0xE6, 0xF1, 0xF4),
-                argb(255, 0x86, 0xA6, 0xB0),
-                argb(255, 0x4F, 0xD1, 0xC5),
-                argb(36, 0x4F, 0xD1, 0xC5),
-                argb(255, 0x4F, 0xD1, 0xC5),
-                argb(255, 0x86, 0xA6, 0xB0),
-                argb(255, 0x4F, 0xD1, 0xC5),
-                argb(255, 0x4F, 0xD1, 0xC5),
-                argb(255, 0x4F, 0xD1, 0xC5),
-            ]
-        );
-        assert_eq!(
-            slots(Theme::ink().colors),
-            [
-                argb(255, 0x1A, 0x1A, 0x1A),
-                argb(26, 255, 255, 255),
-                argb(255, 0x9A, 0x9A, 0x9A),
-                argb(255, 0x9A, 0x9A, 0x9A),
-                argb(255, 255, 255, 255),
-                argb(36, 255, 255, 255),
-                argb(255, 255, 255, 255),
-                argb(255, 0x9A, 0x9A, 0x9A),
-                argb(255, 255, 255, 255),
-                argb(255, 255, 255, 255),
-                argb(255, 255, 255, 255),
-            ]
-        );
-        // 主题明暗属性与表一致
-        assert!(Theme::shuishan().dark);
-        assert!(!Theme::light().dark);
-        assert!(!Theme::paper().dark);
-        assert!(Theme::night().dark);
-        assert!(Theme::ink().dark);
+
+        // Omarchy colors.toml 解析（如 Catppuccin / Gruvbox 切换）
+        let toml = r##"
+background = "#282828"
+foreground = "#ebdbb2"
+accent = "#fabd2f"
+color8 = "#928374"
+"##;
+        let dyn_om = parse_omarchy_colors_toml(toml).expect("应解析 colors.toml");
+        assert_eq!(dyn_om.name, "omarchy");
+        assert!(dyn_om.dark);
+        assert_eq!(dyn_om.colors.bg, argb(252, 0x28, 0x28, 0x28));
+        assert_eq!(dyn_om.colors.text, argb(255, 0xeb, 0xdb, 0xb2));
+        assert_eq!(dyn_om.colors.accent, argb(255, 0xfa, 0xbd, 0x2f));
+        assert_eq!(dyn_om.colors.sel_text, argb(255, 0x28, 0x28, 0x28));
+        assert_eq!(dyn_om.colors.number, argb(255, 0x92, 0x83, 0x74));
+        assert_eq!(dyn_om.metrics, omarchy_metrics());
     }
 
     #[test]
     fn resolve_theme_builtin_names() {
-        for (spec, name, dark) in [
-            ("shuishan", "shuishan", true),
-            ("light", "light", false),
-            ("paper", "paper", false),
-            ("night", "night", true),
-            ("ink", "ink", true),
-            ("dark", "dark", true),
+        for (spec, expected_name) in [
+            ("plasma", "plasma"),
+            ("kde", "plasma"),
+            ("breeze", "plasma"),
+            ("omarchy", "omarchy"),
+            ("light", "light"),
+            ("dark", "dark"),
         ] {
             let t = resolve_theme(spec).expect("内置主题应可解析");
-            assert_eq!(t.name, name);
-            assert_eq!(t.dark, dark);
+            assert_eq!(t.name, expected_name);
         }
-        assert!(resolve_theme("no-such-theme-xyz").is_none());
+        // 已移除的旧 5 套 MSIME 配色不再作为内置主题返回
+        for removed in ["shuishan", "paper", "night", "ink", "no-such-theme-xyz"] {
+            assert!(resolve_theme(removed).is_none(), "{removed} 不应再作为内置主题存在");
+        }
     }
 
     static DARK_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1709,68 +1883,58 @@ mod tests {
         let prev = std::env::var_os("XIME_DARK");
         std::env::set_var("XIME_DARK", "dark");
         let dark = detect_system_dark();
-        let dark_theme = Theme::system();
-        let dark_default = Settings::default();
+        let dark_theme = Theme::plasma();
         std::env::set_var("XIME_DARK", "0");
         let light = detect_system_dark();
         std::env::set_var("XIME_DARK", "light");
         let light2 = detect_system_dark();
-        let light_theme = Theme::system();
-        let light_default = Settings::default();
+        let light_theme = Theme::plasma();
         match prev {
             Some(v) => std::env::set_var("XIME_DARK", v),
             None => std::env::remove_var("XIME_DARK"),
         }
         assert!(dark);
         assert!(dark_theme.dark);
-        assert_eq!(dark_theme.colors, colors(true));
-        assert_eq!(dark_default.theme.name, "system");
-        assert!(dark_default.theme.dark);
+        assert_eq!(dark_theme.name, "plasma");
         assert!(!light);
         assert!(!light2);
         assert!(!light_theme.dark);
-        assert_eq!(light_theme.colors, colors(false));
-        assert_eq!(light_default.theme.name, "system");
-        assert!(!light_default.theme.dark);
+        assert_eq!(light_theme.name, "plasma");
     }
 
     #[test]
-    fn system_theme_and_resolve_follow_detection() {
+    fn plasma_theme_and_resolve_follow_detection() {
         let _g = DARK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("XIME_DARK");
         std::env::set_var("XIME_DARK", "dark");
-        let sys = Theme::system();
-        let resolved = resolve_theme("system").expect("system 主题应可解析");
+        let p_dark = Theme::plasma();
+        let resolved_dark = resolve_theme("plasma").expect("plasma 主题应可解析");
         std::env::set_var("XIME_DARK", "false");
-        let sys_light = Theme::system();
-        let resolved_light = resolve_theme("system").unwrap();
+        let p_light = Theme::plasma();
+        let resolved_light = resolve_theme("plasma").unwrap();
         match prev {
             Some(v) => std::env::set_var("XIME_DARK", v),
             None => std::env::remove_var("XIME_DARK"),
         }
-        assert_eq!(sys.name, "system");
-        assert!(sys.dark);
-        assert_eq!(sys.colors, colors(true));
-        assert_eq!(resolved.name, "system");
-        assert!(resolved.dark);
-        assert_eq!(resolved.colors, colors(true));
-        assert!(!sys_light.dark);
-        assert_eq!(sys_light.colors, colors(false));
+        assert_eq!(p_dark.name, "plasma");
+        assert!(p_dark.dark);
+        assert_eq!(resolved_dark.name, "plasma");
+        assert!(resolved_dark.dark);
+        assert!(!p_light.dark);
         assert!(!resolved_light.dark);
-        assert_eq!(resolved_light.colors, colors(false));
     }
 
     #[test]
     fn settings_apply_new_metrics_and_toggles() {
         let ini = Ini::parse(
-            "[xime]\n             theme = paper\n             show_header = false\n             show_selected_bar = true\n             show_shadow = false\n             show_preedit = false\n             show_page_number = false\n             number_with_dot = true\n             [metrics]\n             pad_x = 6\n             font_size = 21\n             opacity = 80\n             min_width = 180\n             show_header = true\n             show_selected_bar = false\n",
+            "[xime]\n             theme = omarchy\n             show_header = false\n             show_selected_bar = true\n             show_shadow = false\n             show_preedit = false\n             show_page_number = false\n             number_with_dot = true\n             [metrics]\n             pad_x = 12\n             font_size = 21\n             opacity = 80\n             min_width = 180\n             show_header = true\n             show_selected_bar = false\n",
         );
         let mut s = Settings::default();
         s.apply(&ini, Path::new("."));
-        assert_eq!(s.theme.name, "paper");
+        assert_eq!(s.theme.name, "omarchy");
         let m = s.theme.metrics;
-        assert_eq!(m.pad_x, 6);
-        assert_eq!(m.pad_y, Metrics::default().pad_y);
+        assert_eq!(m.pad_x, 12);
+        assert_eq!(m.pad_y, omarchy_metrics().pad_y);
         assert_eq!(m.font_size, 21);
         assert_eq!(m.opacity, 80);
         assert_eq!(m.min_width, 180);
@@ -1825,7 +1989,7 @@ mod tests {
     #[test]
     fn new_color_slots_parse_explicitly() {
         let ini = Ini::parse(
-            "[xime]\n             theme = ink\n             [colors]\n             bg = #102030\n             border = #80405060\n             text = #a0b0c0\n             number = #708090\n             accent = #112233\n             selected_bg = #445566\n             selected_text = #ddeeff\n             selected_number = #010203\n             preedit = #040506\n             preedit_caret = #070809\n             selected_bar = #0a0b0c\n",
+            "[xime]\n             theme = omarchy\n             [colors]\n             bg = #102030\n             border = #80405060\n             text = #a0b0c0\n             number = #708090\n             accent = #112233\n             selected_bg = #445566\n             selected_text = #ddeeff\n             selected_number = #010203\n             preedit = #040506\n             preedit_caret = #070809\n             selected_bar = #0a0b0c\n",
         );
         let mut s = Settings::default();
         s.apply(&ini, Path::new("."));

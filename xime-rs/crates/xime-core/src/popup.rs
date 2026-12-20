@@ -139,7 +139,7 @@ impl Default for Style {
             layout: Layout::Horizontal,
             cols: 3,
             dark: false,
-            theme: crate::config::Theme::light(),
+            theme: crate::config::Theme::plasma_light(),
         }
     }
 }
@@ -182,35 +182,35 @@ pub struct Colors {
     pub selected_bar: u32,
 }
 
-/// 系统自动明暗主题的基准配色（`system` 浅/深）。
+/// KDE Plasma Breeze 明暗两套基准配色（`plasma` 浅/深）。
 pub fn colors(dark: bool) -> Colors {
     if dark {
         Colors {
-            bg: argb(247, 0x28, 0x28, 0x2A),
-            border: argb(31, 255, 255, 255),
-            text: argb(255, 0xF5, 0xF5, 0xF7),
-            number: argb(255, 0x98, 0x98, 0x9D),
-            accent: argb(255, 0x5F, 0xBF, 0x84),
-            sel_bg: argb(255, 0x17, 0x78, 0x3F),
+            bg: argb(250, 0x2A, 0x2E, 0x32),
+            border: argb(46, 0xFC, 0xFC, 0xFC),
+            text: argb(255, 0xEF, 0xF0, 0xF1),
+            number: argb(255, 0xA1, 0xA9, 0xB1),
+            accent: argb(255, 0x3D, 0xAE, 0xE9),
+            sel_bg: argb(255, 0x29, 0x80, 0xB9),
             sel_text: argb(255, 255, 255, 255),
-            sel_number: argb(209, 255, 255, 255),
-            preedit: argb(255, 0x5F, 0xBF, 0x84),
-            preedit_caret: argb(255, 0x5F, 0xBF, 0x84),
-            selected_bar: argb(255, 0x5F, 0xBF, 0x84),
+            sel_number: argb(214, 255, 255, 255),
+            preedit: argb(255, 0x3D, 0xAE, 0xE9),
+            preedit_caret: argb(255, 0x3D, 0xAE, 0xE9),
+            selected_bar: argb(255, 0x3D, 0xAE, 0xE9),
         }
     } else {
         Colors {
-            bg: argb(247, 255, 255, 255),
-            border: argb(31, 0, 0, 0),
-            text: argb(255, 0x1D, 0x1D, 0x1F),
-            number: argb(255, 0x6E, 0x6E, 0x73),
-            accent: argb(255, 0x2C, 0x7A, 0x4B),
-            sel_bg: argb(255, 0x2C, 0x7A, 0x4B),
+            bg: argb(250, 0xFC, 0xFC, 0xFC),
+            border: argb(56, 0x23, 0x26, 0x29),
+            text: argb(255, 0x23, 0x26, 0x29),
+            number: argb(255, 0x70, 0x7D, 0x8A),
+            accent: argb(255, 0x29, 0x80, 0xB9),
+            sel_bg: argb(255, 0x29, 0x80, 0xB9),
             sel_text: argb(255, 255, 255, 255),
-            sel_number: argb(209, 255, 255, 255),
-            preedit: argb(255, 0x2C, 0x7A, 0x4B),
-            preedit_caret: argb(255, 0x2C, 0x7A, 0x4B),
-            selected_bar: argb(255, 0x2C, 0x7A, 0x4B),
+            sel_number: argb(214, 255, 255, 255),
+            preedit: argb(255, 0x29, 0x80, 0xB9),
+            preedit_caret: argb(255, 0x3D, 0xAE, 0xE9),
+            selected_bar: argb(255, 0x3D, 0xAE, 0xE9),
         }
     }
 }
@@ -421,14 +421,23 @@ mod tests {
         let lh = c.line_height();
         let v = cands();
 
-        let (_, h) = measure(&c, &v, &style(Layout::Horizontal));
-        assert_eq!(h, lh + PAD_Y * 2);
+        let sh = style(Layout::Horizontal);
+        let (_, h) = measure(&c, &v, &sh);
+        assert_eq!(h, lh + sh.theme.metrics.pad_y * 2);
 
-        let (_, h) = measure(&c, &v, &style(Layout::Vertical));
-        assert_eq!(h, 6 * lh + 5 * ROW_GAP + PAD_Y * 2);
+        let sv = style(Layout::Vertical);
+        let (_, h) = measure(&c, &v, &sv);
+        assert_eq!(
+            h,
+            6 * lh + 5 * sv.theme.metrics.row_gap + sv.theme.metrics.pad_y * 2
+        );
 
-        let (_, h) = measure(&c, &v, &style(Layout::Grid));
-        assert_eq!(h, 2 * lh + ROW_GAP + PAD_Y * 2);
+        let sg = style(Layout::Grid);
+        let (_, h) = measure(&c, &v, &sg);
+        assert_eq!(
+            h,
+            2 * lh + sg.theme.metrics.row_gap + sg.theme.metrics.pad_y * 2
+        );
     }
 
     #[test]
@@ -450,7 +459,7 @@ mod tests {
         // 只有 2 条时候选集不该按 5 列撑宽
         let (w2, _) = measure(&c, &two, &Style { layout: Layout::Grid, cols: 2, dark: false, ..Style::default() });
         assert_eq!(w, w2);
-        assert_eq!(h, c.line_height() + PAD_Y * 2);
+        assert_eq!(h, c.line_height() + s.theme.metrics.pad_y * 2);
     }
 
     #[test]

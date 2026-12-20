@@ -203,7 +203,7 @@ impl SettingsDoc {
                     return Err("主题名不能为空".into());
                 }
                 self.settings.theme = config::resolve_theme(s)
-                    .ok_or_else(|| format!("找不到主题：{s}（可选 system / shuishan / light / paper / night / ink / dark、skin:皮肤名 或 fcitx:主题名）"))?;
+                    .ok_or_else(|| format!("找不到主题：{s}（可选 plasma / omarchy、skin:皮肤名 或 fcitx:主题名）"))?;
                 self.theme_spec = s.to_string();
             }
             id::POPUP_BACKEND => {
@@ -338,15 +338,21 @@ impl SettingsDoc {
     }
 }
 
-/// 从配置原文取 `[xime] theme` 的写法；没写时退回解析后的主题名。
+/// 从配置原文取 `[xime] theme` 的写法；没写或写的是已移除的旧内置名时，退回解析后的主题名。
 ///
 /// 外部皮肤（`skin:ID` / `fcitx:名字` / 文件路径）必须原样保留：
-/// 打开设置页不能把用户手写的主题覆盖成 `system`。
+/// 打开设置页不能把用户手写的主题覆盖掉。
 fn theme_spec_from_text(text: &str, settings: &Settings) -> String {
     let ini = config::Ini::parse(text);
     if let Some(v) = ini.get("xime", "theme") {
         let t = v.trim();
-        if !t.is_empty() {
+        let is_external = t.starts_with("skin:")
+            || t.starts_with("fcitx:")
+            || t.contains('/')
+            || t.ends_with(".toml")
+            || t.ends_with(".ini")
+            || t.ends_with(".conf");
+        if !t.is_empty() && (is_external || config::resolve_theme(t).is_some()) {
             return t.to_string();
         }
     }
@@ -765,13 +771,13 @@ mod tests {
 
     #[test]
     fn switching_theme_rewrites_theme_line_only() {
-        let original = "[xime]\ntheme = light\nshow_shadow = true\n";
+        let original = "[xime]\ntheme = plasma\nshow_shadow = true\n";
         let (dir, path, mut doc) = temp_doc("theme-switch", original);
-        doc.set(id::THEME, Value::Choice("paper".into())).unwrap();
+        doc.set(id::THEME, Value::Choice("omarchy".into())).unwrap();
         doc.save().unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.contains("theme = paper"));
-        assert!(!written.contains("theme = light"));
+        assert!(written.contains("theme = omarchy"));
+        assert!(!written.contains("theme = plasma"));
         assert!(written.contains("show_shadow = true"));
         assert!(doc.set(id::THEME, Value::Choice("no-such-theme".into())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -781,10 +787,10 @@ mod tests {
     fn external_theme_falls_back_to_builtin_when_switched() {
         let original = "[xime]\ntheme = skin:demo\n";
         let (dir, path, mut doc) = temp_doc("theme-fallback", original);
-        doc.set(id::THEME, Value::Choice("shuishan".into())).unwrap();
+        doc.set(id::THEME, Value::Choice("omarchy".into())).unwrap();
         doc.save().unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.contains("theme = shuishan"), "切回内置主题应改写：\n{written}");
+        assert!(written.contains("theme = omarchy"), "切回内置主题应改写：\n{written}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

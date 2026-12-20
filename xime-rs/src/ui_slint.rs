@@ -540,6 +540,7 @@ pub struct SlintUi {
     with_dot: bool,
     show_selected_bar: bool,
     show_shadow: bool,
+    radius: i32,
 }
 
 impl SlintUi {
@@ -576,6 +577,7 @@ impl SlintUi {
             with_dot: m.number_with_dot,
             show_selected_bar: m.show_selected_bar,
             show_shadow: m.show_shadow,
+            radius: m.radius,
         };
         sl.set_scale(scale);
         Some(sl)
@@ -591,6 +593,7 @@ impl SlintUi {
         self.with_dot = m.number_with_dot;
         self.show_selected_bar = m.show_selected_bar;
         self.show_shadow = m.show_shadow;
+        self.radius = m.radius;
         write_style(&self.ui, style, self.layout, self.cols);
     }
 
@@ -678,7 +681,11 @@ impl SlintUi {
             self.show_shadow,
             std::env::var("XIME_SHADOW").ok().as_deref(),
         );
-        self.finish_shadow(cw, ch, &CARD_SHADOW, enabled)
+        let shadow = ShadowParams {
+            radius: self.radius.max(0),
+            ..CARD_SHADOW
+        };
+        self.finish_shadow(cw, ch, &shadow, enabled)
     }
 
     /// 渲染中英切换提示：卡片风徽章。
@@ -692,7 +699,11 @@ impl SlintUi {
             self.show_shadow,
             std::env::var("XIME_SHADOW").ok().as_deref(),
         );
-        self.finish_shadow(cw, ch, &OSD_SHADOW, enabled)
+        let shadow = ShadowParams {
+            radius: self.radius.clamp(0, 8),
+            ..OSD_SHADOW
+        };
+        self.finish_shadow(cw, ch, &shadow, enabled)
     }
 
     /// 对裁剪后的卡片像素应用外阴影并更新输出缓存。

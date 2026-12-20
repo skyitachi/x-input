@@ -38,9 +38,9 @@ pub(crate) fn usage() {
     );
     println!("  --popup FORM        候选窗形态: horizontal(默认) | vertical | grid");
     println!("  --popup-cols N      网格形态的列数（默认 3）");
-    println!("  --theme NAME        候选窗主题: system(默认) | shuishan | light | paper | night | ink | dark");
+    println!("  --theme NAME        候选窗主题: plasma(KDE Plasma) | omarchy(Omarchy)");
     println!("                      | skin:皮肤名 | fcitx:主题名 | 主题文件路径");
-    println!("                      例: --theme skin:demo 或 --theme fcitx:omarchy");
+    println!("                      例: --theme plasma 或 --theme omarchy");
     println!("  --list-themes       分组列出内置主题、MSIME 皮肤包与 fcitx5 主题");
     println!("  --dump-theme        打印当前生效主题的完整色槽、度量与显示开关（排查配置用）");
     println!(
@@ -124,7 +124,7 @@ pub(crate) fn parse_cli_overrides(args: &[String]) -> config::CliOverrides {
             // 走到这里说明名字既不是内置也不是文件，也不是已知 fcitx 主题
             None => {
                 eprintln!(
-                    "xime: 未知主题 {v}\n  可用：system | shuishan | light | paper | night | ink | dark | skin:皮肤名 | fcitx:主题名 | /path/to/skin.toml"
+                    "xime: 未知主题 {v}\n  可用：plasma | omarchy | skin:皮肤名 | fcitx:主题名 | /path/to/skin.toml"
                 );
                 std::process::exit(2);
             }
@@ -264,15 +264,10 @@ pub(crate) fn app_name_watch(secs: u64) {
 
 /// 列出内置主题、MSIME 皮肤包与 fcitx5 主题
 pub(crate) fn list_themes() {
-    println!("内置主题（6 套 + dark 兼容别名）:");
+    println!("内置主题（2 套）:");
     for (name, label) in [
-        ("system", "跟随系统明暗"),
-        ("shuishan", "水杉（深色）"),
-        ("light", "浅色"),
-        ("paper", "纸白"),
-        ("night", "夜青"),
-        ("ink", "墨（深色）"),
-        ("dark", "深色（兼容别名，对齐 system 深色）"),
+        ("plasma", "KDE Plasma（Breeze 风格，自动跟随系统明暗与强调色）"),
+        ("omarchy", "Omarchy（Tokyo Night / Hyprland 风格，支持自动同步 Omarchy 主题）"),
     ] {
         println!("  {name:<12} {label}");
     }

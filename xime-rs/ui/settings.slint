@@ -176,12 +176,11 @@ component Segmented inherits Rectangle {
     in property <[ChoiceOption]> options;
     in property <string> value;
     in property <int> selected;
+    in property <length> cell-w: 72px;
     callback pick(string);
 
     height: Skin.control-h;
-    // 6 个主题选项时每格 72px 会撑破 720px 默认窗口：超过 4 项改用紧凑的
-    // 58px 单格，总宽约 352px，右侧余量充足。
-    width: Math.max(96px, options.length * (options.length > 4 ? 58px : 72px) + 4px);
+    width: Math.max(96px, options.length * (options.length > 4 ? 58px : root.cell-w) + 4px);
     border-radius: Skin.radius-control;
     background: Skin.track;
 
@@ -395,6 +394,7 @@ component FieldRow inherits VerticalLayout {
             options: f.options;
             value: f.value;
             selected: f.selected;
+            cell-w: f.id == "xime.theme" ? 96px : 72px;
             pick(v) => { root.set-value(f.id, v); }
         }
 

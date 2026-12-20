@@ -511,8 +511,8 @@ impl SkinManifest {
     pub fn to_theme(&self, dark: bool) -> Theme {
         let base_key = self.base.trim().to_ascii_lowercase();
         let base_fixed = match base_key.as_str() {
-            "shuishan" | "night" | "ink" => Some(true),
-            "light" | "paper" => Some(false),
+            "omarchy" | "dark" => Some(true),
+            "light" => Some(false),
             _ => None,
         };
         let effective_dark = match (self.supported_mode(), base_fixed) {
@@ -521,16 +521,22 @@ impl SkinManifest {
             (None, None) => dark,
         };
 
-        // 未知 Windows 基底（fluent/wechat 等）统一兜底 system。
+        // 未知基底（fluent/wechat/旧别名等）统一兜底 plasma（按 effective_dark 选 Breeze 明暗）。
         let (mut theme, base_is_system) = match base_key.as_str() {
-            "shuishan" => (Theme::shuishan(), false),
-            "light" => (Theme::light(), false),
-            "paper" => (Theme::paper(), false),
-            "night" => (Theme::night(), false),
-            "ink" => (Theme::ink(), false),
+            "omarchy" => (Theme::omarchy_default(), false),
+            "plasma" => (
+                if effective_dark {
+                    Theme::plasma_dark()
+                } else {
+                    Theme::plasma_light()
+                },
+                true,
+            ),
+            "light" => (Theme::plasma_light(), false),
+            "dark" => (Theme::plasma_dark(), false),
             _ => {
-                let mut t = Theme::light();
-                t.name = "system".into();
+                let mut t = Theme::plasma_light();
+                t.name = "plasma".into();
                 t.dark = effective_dark;
                 t.colors = crate::popup::colors(effective_dark);
                 t.metrics = Metrics::default();
@@ -765,7 +771,7 @@ id = "custom-skin"
 name = "自定义 # 皮肤"
 version = "1.0.0"
 author = 'Someone'
-base = "shuishan"
+base = "omarchy"
 
 [supports]
 layouts = ["horizontal", "vertical"]
@@ -821,7 +827,7 @@ text = "MIT"
         assert_eq!(m.name, "自定义 # 皮肤");
         assert_eq!(m.version, "1.0.0");
         assert_eq!(m.author, "Someone");
-        assert_eq!(m.base, "shuishan");
+        assert_eq!(m.base, "omarchy");
         assert_eq!(m.layouts, vec!["horizontal", "vertical"]);
         assert_eq!(m.themes, vec!["dark"]);
         assert_eq!(m.geometry.min_width_dip, Some(176.0));
@@ -889,14 +895,14 @@ text = "MIT"
         assert_eq!(th.colors.preedit_caret, accent);
         assert_eq!(th.colors.selected_bar, accent);
 
-        m.base = "shuishan".into();
+        m.base = "omarchy".into();
         let th = m.to_theme(false);
-        assert!(th.dark, "shuishan 基底固定深色");
-        // dark 模式未设 accent -> 沿用 base 水杉强调色
-        assert_eq!(th.colors.accent, Theme::shuishan().colors.accent);
+        assert!(th.dark, "omarchy 基底固定深色");
+        // dark 模式未设 accent -> 沿用 base Omarchy 强调色
+        assert_eq!(th.colors.accent, Theme::omarchy_default().colors.accent);
 
         let m2 = parse(
-            "base = \"shuishan\"\n[candidate.dark]\naccent = \"#7FE08E\"\n",
+            "base = \"omarchy\"\n[candidate.dark]\naccent = \"#7FE08E\"\n",
         );
         let th2 = m2.to_theme(false);
         assert_eq!(th2.colors.sel_bg, argb(0x24, 0x7F, 0xE0, 0x8E));
@@ -1132,7 +1138,7 @@ name = "OFL"
     fn supports_themes_can_force_mode() {
         // base 固定深色但皮肤只支持 light -> 选中 light 配色
         let m = parse(
-            "base = \"shuishan\"\n[supports]\nthemes = [\"light\"]\n[candidate.light]\nsurface = \"#FFFFFF\"\n[candidate.dark]\nsurface = \"#000000\"\n",
+            "base = \"omarchy\"\n[supports]\nthemes = [\"light\"]\n[candidate.light]\nsurface = \"#FFFFFF\"\n[candidate.dark]\nsurface = \"#000000\"\n",
         );
         let th = m.to_theme(true);
         assert!(!th.dark);
