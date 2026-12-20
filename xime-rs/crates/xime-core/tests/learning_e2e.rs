@@ -121,6 +121,10 @@ fn e2e_worker() {
         "typo_verify_pairs" => worker_typo_verify_pairs(),
         "typo_off" => worker_typo_off(),
         "typo_shadow" => worker_typo_shadow(),
+        "user_word_promotes_builtin" => worker_user_word_promotes_builtin(),
+        "continuous_and_retype" => worker_continuous_and_retype(),
+        "verify_continuous" => worker_verify_continuous(),
+        "reload_external" => worker_reload_external(),
         other => panic!("未知 e2e case: {other}"),
     }
 }
@@ -340,6 +344,81 @@ fn worker_typo_shadow() {
     assert!(journal.lines().any(|line| line.starts_with("S\t")));
 }
 
+fn worker_user_word_promotes_builtin() {
+    learning::init();
+    let before = engine_for("benji");
+    assert_ne!(before.cands[0], "本机", "初始本机不应排第一");
+    assert!(
+        before.cands.iter().take(6).any(|c| c == "本机"),
+        "本机应原本就在内置词库前 6 名: {:?}",
+        before.cands
+    );
+    assert!(learning::record_user_word(
+        "benji",
+        "本机",
+        learning::DEFAULT_USER_WEIGHT
+    ));
+    let after = engine_for("benji");
+    assert_eq!(after.cands[0], "本机", "用户词应把内置词顶到第一");
+}
+
+fn worker_continuous_and_retype() {
+    learning::init();
+    // 短时间同键改选：先误选「本级」，随即改选「本机」。
+    learning::record_pick("benji", "本级");
+    learning::record_pick("benji", "本机");
+    // 连续选「本机」第二次，累计 2 次。
+    learning::record_pick("benji", "本机");
+    let top = learning::top(usize::MAX);
+    assert_eq!(
+        top.iter()
+            .find(|(word, _, _)| word == "本机")
+            .map(|(_, count, _)| *count),
+        Some(2)
+    );
+    assert!(
+        top.iter().all(|(word, _, _)| word != "本级"),
+        "误选的「本级」应被改选回滚: {top:?}"
+    );
+    let engine = engine_for("benji");
+    assert_eq!(engine.cands[0], "本机");
+}
+
+fn worker_verify_continuous() {
+    learning::init();
+    let top = learning::top(usize::MAX);
+    assert_eq!(
+        top.iter()
+            .find(|(word, _, _)| word == "本机")
+            .map(|(_, count, _)| *count),
+        Some(2),
+        "回放后「本机」应保留 2 次"
+    );
+    assert!(
+        top.iter().all(|(word, _, _)| word != "本级"),
+        "回放同样应回滚误选的「本级」: {top:?}"
+    );
+    let engine = engine_for("benji");
+    assert_eq!(engine.cands[0], "本机");
+}
+
+fn worker_reload_external() {
+    let loaded = learning::init();
+    assert_eq!(loaded, 0);
+    let before = engine_for("benji");
+    assert_ne!(before.cands[0], "本机");
+    // 模拟外部 CLI 改写 learning.tsv。
+    let path = learning::path().expect("learning path");
+    fs::write(
+        &path,
+        "# xime-learning v1\nU\t1700000000\tbenji\t本机\t1000000\n",
+    )
+    .unwrap();
+    assert!(learning::maybe_reload(), "外部修改后应热重载");
+    let after = engine_for("benji");
+    assert_eq!(after.cands[0], "本机");
+}
+
 #[test]
 fn legacy_history_migrates_to_journal() {
     let tmp = TempDir::new("migration");
@@ -372,7 +451,8 @@ fn compaction_triggers_and_replays() {
     let mut content = String::from("# xime-learning v1\n");
     for i in 0..19_996u32 {
         let word = format!("词{:02}", i % 100);
-        let ts = 1_700_000_000u64 + u64::from(i) * 11;
+        // 间隔需同时大于 10s 连续选词窗口与 15s 同键改选回滚窗口。
+        let ts = 1_700_000_000u64 + u64::from(i) * 16;
         content.push_str(&format!("P\t{ts}\tnihao\t{word}\n"));
     }
     fs::write(tmp.journal(), content).unwrap();
@@ -392,6 +472,7 @@ fn compaction_triggers_and_replays() {
         "压缩后不应留下逐条 P 事件:\n{journal}"
     );
     let mut a_lines = 0;
+    let mut k_lines = 0;
     let mut renyao_count = None;
     for line in &lines[1..] {
         let parts: Vec<&str> = line.split('\t').collect();
@@ -400,12 +481,15 @@ fn compaction_triggers_and_replays() {
             if parts.len() == 4 && parts[3] == "呢号" {
                 renyao_count = Some(parts[2].parse::<u32>().unwrap());
             }
+        } else if parts.first().copied() == Some("K") {
+            k_lines += 1;
         }
     }
     assert_eq!(a_lines, 101, "应为 100 个种子词 + 呢号 各一条 A 快照");
+    assert_eq!(k_lines, 101, "按-key 快照应覆盖 100 个种子词 + 呢号");
     assert_eq!(renyao_count, Some(4));
     assert!(
-        lines.len() <= 110,
+        lines.len() <= 210,
         "压缩后行数应显著收缩，实际 {}",
         lines.len()
     );
@@ -570,6 +654,47 @@ fn typo_learning_off_records_p_only() {
         "typo_off",
         &[("XIME_TYPO_LEARNING", "off")],
         "typo_learning_off_records_p_only",
+    );
+}
+
+#[test]
+fn user_word_overrides_existing_builtin_ranking() {
+    let tmp = TempDir::new("user_word_builtin");
+    run_worker(
+        tmp.path(),
+        "user_word_promotes_builtin",
+        &[],
+        "user_word_overrides_existing_builtin_ranking",
+    );
+    let journal = fs::read_to_string(tmp.journal()).unwrap();
+    assert!(journal.contains("\tbenji\t本机\t1000000\n"), "{journal}");
+}
+
+#[test]
+fn continuous_picks_and_retype_correction_roundtrip() {
+    let tmp = TempDir::new("continuous_retype");
+    run_worker(
+        tmp.path(),
+        "continuous_and_retype",
+        &[],
+        "continuous_picks_and_retype_correction_roundtrip",
+    );
+    run_worker(
+        tmp.path(),
+        "verify_continuous",
+        &[],
+        "continuous_picks_and_retype_correction_roundtrip(verify)",
+    );
+}
+
+#[test]
+fn maybe_reload_applies_external_journal_changes() {
+    let tmp = TempDir::new("reload_external");
+    run_worker(
+        tmp.path(),
+        "reload_external",
+        &[],
+        "maybe_reload_applies_external_journal_changes",
     );
 }
 

@@ -1148,6 +1148,7 @@ impl Xime {
 
     fn sync_config(&mut self) {
         self.config.maybe_reload();
+        xime_core::learning::maybe_reload();
         let gen = self.config.generation();
         if gen == self.cfg_gen {
             return;

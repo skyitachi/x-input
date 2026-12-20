@@ -60,6 +60,28 @@ const PERSONAL_MAX_BOOST: f32 = 0.12;
 /// 通过日志添加的用户词默认权重（高于内置词，与 dict.txt 一致）
 pub const DEFAULT_USER_WEIGHT: u32 = 1_000_000;
 
+// ---- 按-key 选词动态词频（标定于 dict.bin 词频分布）----
+/// 每次有效按-key 选词等价叠加的动态词频
+const KEY_PICK_FREQ_PER_EFF: f32 = 50_000.0;
+/// 按-key 自动学习封顶，严格低于手动用户词 DEFAULT_USER_WEIGHT
+const KEY_PICK_FREQ_CAP: u32 = 500_000;
+/// 按-key 选词的半衰期：14 天后权重减半
+const KEY_PICK_HALF_LIFE_SECS: f64 = 14.0 * 24.0 * 60.0 * 60.0;
+/// 最多保留多少个不同拼音键的按-key 记录
+const MAX_KEY_PICK_KEYS: usize = 4096;
+/// 同键短间隔改选判定窗口（秒）
+const RETYPE_CORRECTION_SECS: u64 = 15;
+/// 无按-key 记录时的热路径零锁快路径标志
+static HAS_KEY_PICKS: AtomicBool = AtomicBool::new(false);
+/// 热重载节流间隔（毫秒）
+const RELOAD_THROTTLE_MS: u64 = 1000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
 // ---- 错拼学习（Typo Learning）常量 ----
 /// 错拼习惯比临时选词稳定：30 天半衰期。
 const TYPO_HALF_LIFE_SECS: f64 = 30.0 * 24.0 * 60.0 * 60.0;
@@ -160,6 +182,10 @@ struct PickCtx {
     key: String,
     text: String,
     ts: u64,
+    /// 本次选词前 picks[text].last（新增词条为 0）
+    prev_pick_last: u64,
+    /// 本次选词前 key_picks[key][text].last（新增词条为 0）
+    prev_key_last: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -402,6 +428,8 @@ fn valid_suppress_input(input: &str) -> bool {
 struct State {
     /// 文本 → 选中次数/最近时间（用于候选提频，与原 history 兼容）
     picks: HashMap<String, PickStat>,
+    /// 拼音键 → 文本 → 选中次数/最近时间（按-key 动态词频）
+    key_picks: HashMap<String, HashMap<String, PickStat>>,
     /// 拼音键 → 用户词列表（journal 里的 U/D 以及以后从日志重建）
     user_words: HashMap<String, Vec<UserWordEntry>>,
     /// 个人 bigram：前词 → 后词 → 次数
@@ -424,6 +452,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             picks: HashMap::new(),
+            key_picks: HashMap::new(),
             user_words: HashMap::new(),
             bigrams: HashMap::new(),
             trigrams: HashMap::new(),
@@ -440,6 +469,10 @@ static STORE: OnceLock<RwLock<State>> = OnceLock::new();
 static ENABLED: OnceLock<bool> = OnceLock::new();
 /// 仅供测试/评估器使用：非 0 时固定内部时钟，便于确定性地验证半衰期与 10s 上下文窗口。
 static NOW_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+/// learning.tsv 文件指纹，供节流热重载判断外部修改；自身读写后同步刷新。
+static FILE_STAMP: Mutex<Option<FileStamp>> = Mutex::new(None);
+/// 上次 maybe_reload 检查时间（Unix 毫秒）
+static LAST_RELOAD_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 /// 进程内追加/压缩互斥；跨进程用 `learning.lock` 上的 flock。
 static IO: Mutex<()> = Mutex::new(());
 
@@ -538,10 +571,72 @@ fn parse_u32(s: &str) -> Option<u32> {
 }
 
 impl State {
+    fn ensure_key_pick_capacity(&mut self, key: &str) {
+        if self.key_picks.contains_key(key) || self.key_picks.len() < MAX_KEY_PICK_KEYS {
+            return;
+        }
+        let victim = self
+            .key_picks
+            .iter()
+            .map(|(k, m)| (m.values().map(|e| e.last).max().unwrap_or(0), k.clone()))
+            .min();
+        if let Some((_, k)) = victim {
+            self.key_picks.remove(&k);
+        }
+    }
+
     fn apply_pick(&mut self, ts: u64, key: &str, text: &str) {
         let Some((key, text)) = normalize_pick(key, text) else {
             return;
         };
+
+        // 同键短间隔改选：盲打误上屏后立即回删重选，回滚前一次误选。
+        let retype_prev = self.last.as_ref().and_then(|prev| {
+            (!key.is_empty()
+                && prev.key == key
+                && prev.text != text
+                && ts.saturating_sub(prev.ts) <= RETYPE_CORRECTION_SECS)
+                .then(|| prev.clone())
+        });
+        let retype = retype_prev.is_some();
+        if let Some(prev) = retype_prev {
+            let mut remove_pick = false;
+            if let Some(e) = self.picks.get_mut(&prev.text) {
+                e.count = e.count.saturating_sub(1);
+                if e.count == 0 {
+                    remove_pick = true;
+                } else {
+                    e.last = prev.prev_pick_last;
+                }
+            }
+            if remove_pick {
+                self.picks.remove(&prev.text);
+            }
+
+            let mut remove_key = false;
+            if let Some(inner) = self.key_picks.get_mut(&prev.key) {
+                let mut remove_entry = false;
+                if let Some(e) = inner.get_mut(&prev.text) {
+                    e.count = e.count.saturating_sub(1);
+                    if e.count == 0 {
+                        remove_entry = true;
+                    } else {
+                        e.last = prev.prev_key_last;
+                    }
+                }
+                if remove_entry {
+                    inner.remove(&prev.text);
+                }
+                if inner.is_empty() {
+                    remove_key = true;
+                }
+            }
+            if remove_key {
+                self.key_picks.remove(&prev.key);
+            }
+            self.earlier = None;
+        }
+
         if !self.picks.contains_key(&text) && self.picks.len() >= MAX_ENTRIES {
             if let Some(k) = self
                 .picks
@@ -552,35 +647,54 @@ impl State {
                 self.picks.remove(&k);
             }
         }
+        let prev_pick_last = self.picks.get(&text).map(|e| e.last).unwrap_or(0);
         let stat = self.picks.entry(text.clone()).or_default();
         stat.count = stat.count.saturating_add(1);
         stat.last = stat.last.max(ts);
 
-        let gap_ok = self
-            .last
-            .as_ref()
-            .is_some_and(|p| ts.saturating_sub(p.ts) <= PICK_GAP_SECS);
-        if gap_ok {
-            let prev = self.last.clone().expect("gap_ok 时必有上次选词");
-            self.add_bigram(&prev.text, &text);
-            let pair = (
-                prev.key.clone(),
-                prev.text.clone(),
-                key.clone(),
-                text.clone(),
-            );
-            let e = self.pairs.entry(pair).or_insert(0);
-            *e = e.saturating_add(1);
-            if let Some(ear) = self.earlier.clone() {
-                if prev.ts.saturating_sub(ear.ts) <= PICK_GAP_SECS {
-                    self.add_trigram(&ear.text, &prev.text, &text);
-                }
-            }
-            self.earlier = Some(prev);
-        } else {
-            self.earlier = None;
+        let mut prev_key_last = 0;
+        if !key.is_empty() {
+            self.ensure_key_pick_capacity(&key);
+            let inner = self.key_picks.entry(key.clone()).or_default();
+            prev_key_last = inner.get(&text).map(|e| e.last).unwrap_or(0);
+            let e = inner.entry(text.clone()).or_default();
+            e.count = e.count.saturating_add(1);
+            e.last = e.last.max(ts);
         }
-        self.last = Some(PickCtx { key, text, ts });
+
+        if !retype {
+            let gap_ok = self
+                .last
+                .as_ref()
+                .is_some_and(|p| ts.saturating_sub(p.ts) <= PICK_GAP_SECS);
+            if gap_ok {
+                let prev = self.last.clone().expect("gap_ok 时必有上次选词");
+                self.add_bigram(&prev.text, &text);
+                let pair = (
+                    prev.key.clone(),
+                    prev.text.clone(),
+                    key.clone(),
+                    text.clone(),
+                );
+                let e = self.pairs.entry(pair).or_insert(0);
+                *e = e.saturating_add(1);
+                if let Some(ear) = self.earlier.clone() {
+                    if prev.ts.saturating_sub(ear.ts) <= PICK_GAP_SECS {
+                        self.add_trigram(&ear.text, &prev.text, &text);
+                    }
+                }
+                self.earlier = Some(prev);
+            } else {
+                self.earlier = None;
+            }
+        }
+        self.last = Some(PickCtx {
+            key,
+            text,
+            ts,
+            prev_pick_last,
+            prev_key_last,
+        });
     }
 
     fn add_bigram(&mut self, prev: &str, word: &str) {
@@ -673,6 +787,27 @@ impl State {
             "A" if parts.len() >= 4 => {
                 if let (Some(last), Some(count)) = (parse_u64(parts[1]), parse_u32(parts[2])) {
                     self.apply_pick_agg(last, count, parts[3]);
+                }
+            }
+            "K" if parts.len() >= 5 => {
+                if let (Some(last), Some(count)) = (parse_u64(parts[1]), parse_u32(parts[2])) {
+                    let key = parts[3];
+                    let text = clean_field(parts[4]);
+                    if count > 0
+                        && user_key_ok(key)
+                        && !text.is_empty()
+                        && text.chars().count() <= MAX_LEN
+                    {
+                        self.ensure_key_pick_capacity(key);
+                        let e = self
+                            .key_picks
+                            .entry(key.to_string())
+                            .or_default()
+                            .entry(text)
+                            .or_default();
+                        e.count = e.count.saturating_add(count);
+                        e.last = e.last.max(last);
+                    }
                 }
             }
             "B" if parts.len() >= 4 => {
@@ -842,6 +977,16 @@ fn snapshot_lines(st: &State) -> String {
         out.push_str(&format!("A\t{}\t{}\t{}\n", p.last, p.count, text));
     }
 
+    let mut key_picks: Vec<_> = st.key_picks.iter().collect();
+    key_picks.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, inner) in key_picks {
+        let mut entries: Vec<_> = inner.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (text, p) in entries {
+            out.push_str(&format!("K\t{}\t{}\t{}\t{}\n", p.last, p.count, key, text));
+        }
+    }
+
     let mut prevs: Vec<_> = st.bigrams.iter().collect();
     prevs.sort_by(|a, b| a.0.cmp(b.0));
     for (prev, words) in prevs {
@@ -944,13 +1089,39 @@ fn with_lock<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+fn stamp_for_path(p: &Path) -> FileStamp {
+    match fs::metadata(p) {
+        Ok(md) => FileStamp {
+            mtime: md.modified().ok(),
+            len: md.len(),
+        },
+        Err(_) => FileStamp {
+            mtime: None,
+            len: 0,
+        },
+    }
+}
+
+fn current_file_stamp() -> FileStamp {
+    path()
+        .map(|p| stamp_for_path(&p))
+        .unwrap_or(FileStamp {
+            mtime: None,
+            len: 0,
+        })
+}
+
+fn record_file_stamp() {
+    let s = current_file_stamp();
+    *FILE_STAMP.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+}
+
 fn load_from_disk_locked() -> State {
-    if let Some(p) = path() {
+    let st = if let Some(p) = path() {
         if let Ok(text) = fs::read_to_string(&p) {
-            return replay_lines(text.lines());
-        }
-        // 首次升级：从旧版 history.tsv 迁移
-        if let Some(lp) = legacy_path() {
+            replay_lines(text.lines())
+        } else if let Some(lp) = legacy_path().filter(|lp| lp.is_file()) {
+            // 首次升级：从旧版 history.tsv 迁移
             if let Ok(text) = fs::read_to_string(&lp) {
                 let st = parse_legacy_history(&text);
                 if write_snapshot_atomic(&p, &snapshot_lines(&st)).is_ok() {
@@ -958,11 +1129,18 @@ fn load_from_disk_locked() -> State {
                         let _ = fs::rename(&lp, mp);
                     }
                 }
-                return st;
+                st
+            } else {
+                State::default()
             }
+        } else {
+            State::default()
         }
-    }
-    State::default()
+    } else {
+        State::default()
+    };
+    record_file_stamp();
+    st
 }
 
 /// 启动时加载学习日志（含旧 history.tsv 迁移）。返回选词文本种数。
@@ -988,6 +1166,7 @@ pub fn init() -> usize {
     if let Some(store) = STORE.get() {
         if let Ok(g) = store.read() {
             refresh_typo_flag(&g);
+            HAS_KEY_PICKS.store(!g.key_picks.is_empty(), Ordering::Relaxed);
         }
     }
     n
@@ -1007,6 +1186,7 @@ pub fn eval_reload() -> usize {
     let st = with_lock(load_from_disk_locked);
     let n = st.picks.len();
     let has_typo = !st.typo.is_empty();
+    let has_key_picks = !st.key_picks.is_empty();
     match STORE.get() {
         Some(store) => {
             let mut g = store.write().unwrap_or_else(|e| e.into_inner());
@@ -1017,7 +1197,45 @@ pub fn eval_reload() -> usize {
         }
     }
     HAS_TYPO_STATE.store(has_typo, Ordering::Relaxed);
+    HAS_KEY_PICKS.store(has_key_picks, Ordering::Relaxed);
     n
+}
+
+/// 文件指纹变化时在节流窗口内热重载 learning.tsv。返回是否真的重载了内存态。
+pub fn maybe_reload() -> bool {
+    if NOW_OVERRIDE.load(Ordering::Relaxed) != 0 || STORE.get().is_none() {
+        return false;
+    }
+    let Some(p) = path() else { return false };
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_RELOAD_CHECK_MS.load(Ordering::Relaxed);
+    if last != 0 && t.saturating_sub(last) < RELOAD_THROTTLE_MS {
+        return false;
+    }
+    LAST_RELOAD_CHECK_MS.store(t, Ordering::Relaxed);
+    let current = stamp_for_path(&p);
+    {
+        let cached = FILE_STAMP.lock().unwrap_or_else(|e| e.into_inner());
+        if *cached == Some(current) {
+            return false;
+        }
+    }
+    let st = with_lock(load_from_disk_locked);
+    let has_typo = !st.typo.is_empty();
+    let has_key_picks = !st.key_picks.is_empty();
+    let Some(store) = STORE.get() else {
+        return false;
+    };
+    {
+        let mut g = store.write().unwrap_or_else(|e| e.into_inner());
+        *g = st;
+    }
+    HAS_TYPO_STATE.store(has_typo, Ordering::Relaxed);
+    HAS_KEY_PICKS.store(has_key_picks, Ordering::Relaxed);
+    true
 }
 
 fn append_payload_and_maybe_compact(payload: &str, need_compact: bool) {
@@ -1043,10 +1261,13 @@ fn append_payload_and_maybe_compact(payload: &str, need_compact: bool) {
             if let Ok(text) = fs::read_to_string(&p) {
                 let snap = snapshot_lines(&replay_lines(text.lines()));
                 if write_snapshot_atomic(&p, &snap).is_ok() {
+                    record_file_stamp();
                     return true;
                 }
             }
         }
+        // 仍在 flock 内刷新指纹：避免把并发外部写入误记成当前进程自身写入。
+        record_file_stamp();
         false
     });
     if compacted {
@@ -1095,7 +1316,7 @@ pub fn record_pick_with_typo(key: &str, text: &str, typo: Option<TypoFeedback<'_
         Some(fb) if typo_mode() != TypoMode::Off => validate_feedback(fb),
         _ => None,
     };
-    let (need_compact, applied) = {
+    let (need_compact, applied, has_key_picks) = {
         let mut g = match store.write() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -1113,8 +1334,13 @@ pub fn record_pick_with_typo(key: &str, text: &str, typo: Option<TypoFeedback<'_
                 g.events = g.events.saturating_add(1);
             }
         }
-        (g.events >= COMPACT_AT, applied)
+        (
+            g.events >= COMPACT_AT,
+            applied,
+            !g.key_picks.is_empty(),
+        )
     };
+    HAS_KEY_PICKS.store(has_key_picks, Ordering::Relaxed);
     if applied {
         HAS_TYPO_STATE.store(true, Ordering::Relaxed);
     }
@@ -1374,12 +1600,60 @@ fn personal_boost(count: u32) -> f32 {
     }
 }
 
+fn key_pick_bonus(count: u32, last: u64, now: u64) -> u32 {
+    if count == 0 {
+        return 0;
+    }
+    let decay = if last == 0 {
+        1.0
+    } else {
+        let age = now.saturating_sub(last);
+        0.5_f64.powf(age as f64 / KEY_PICK_HALF_LIFE_SECS) as f32
+    };
+    let eff = count as f32 * decay;
+    if eff < 0.05 {
+        return 0;
+    }
+    let raw = (eff * KEY_PICK_FREQ_PER_EFF).round();
+    (raw as u32).min(KEY_PICK_FREQ_CAP)
+}
+
+/// 给精确查表命中的候选原地叠加按-key 动态词频并维持降序；`val_id` 不变。
+pub fn apply_key_pick_boosts(key: &str, hits: &mut [crate::dict::Hit]) {
+    if key.is_empty() || hits.is_empty() || !HAS_KEY_PICKS.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(store) = STORE.get() else { return };
+    let g = match store.read() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let Some(inner) = g.key_picks.get(key) else {
+        return;
+    };
+    let now = now();
+    let mut changed = false;
+    for h in hits.iter_mut() {
+        if let Some(stat) = inner.get(h.val) {
+            let bonus = key_pick_bonus(stat.count, stat.last, now);
+            if bonus > 0 {
+                h.freq = h.freq.saturating_add(bonus);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        hits.sort_by(|a, b| b.freq.cmp(&a.freq));
+    }
+}
+
 fn rerank_with(state: &State, cands: &mut Vec<String>, cost: &mut Vec<f32>, now: u64) {
-    rerank_with_origins_inner(state, cands, cost, None, now);
+    rerank_with_origins_inner(state, "", cands, cost, None, now);
 }
 
 fn rerank_with_origins_inner(
     state: &State,
+    key: &str,
     cands: &mut Vec<String>,
     cost: &mut Vec<f32>,
     mut origins: Option<&mut [Option<TypoTag>]>,
@@ -1387,7 +1661,10 @@ fn rerank_with_origins_inner(
 ) {
     if cands.len() < 2
         || cands.len() != cost.len()
-        || (state.picks.is_empty() && state.bigrams.is_empty() && state.trigrams.is_empty())
+        || (state.picks.is_empty()
+            && state.key_picks.is_empty()
+            && state.bigrams.is_empty()
+            && state.trigrams.is_empty())
     {
         return;
     }
@@ -1409,11 +1686,25 @@ fn rerank_with_origins_inner(
     let mut adjusted: Vec<f32> = Vec::with_capacity(cands.len());
     let mut changed = false;
     for (i, c) in cands.iter().enumerate() {
-        let mut b = state
-            .picks
-            .get(c.as_str())
-            .map(|e| boost_of(e.count, e.last, now))
-            .unwrap_or(0.0);
+        // 已在 exact_into 词图阶段吃过按-key 线性词频加成的候选，此处不再叠加
+        // 全局 picks 减免，避免重复计分（仍保留个人上下文加成）。
+        // 必须确认该 (key, 文本) 确实是静态词库单条目：整句解码产物并未在
+        // exact_into 中加频，仍需保留全局 picks 重排。
+        let boosted_by_key = !key.is_empty()
+            && state
+                .key_picks
+                .get(key)
+                .is_some_and(|m| m.contains_key(c.as_str()))
+            && crate::dict::contains_exact(key, c);
+        let mut b = if boosted_by_key {
+            0.0
+        } else {
+            state
+                .picks
+                .get(c.as_str())
+                .map(|e| boost_of(e.count, e.last, now))
+                .unwrap_or(0.0)
+        };
         if let Some(lp) = active {
             let bg = state
                 .bigrams
@@ -1501,7 +1792,7 @@ pub fn rerank(_key: &str, cands: &mut Vec<String>, cost: &mut Vec<f32>) {
 
 /// 与 [`rerank`] 相同，同时保持候选来源元数据与候选对齐，并启用字面首选保护护栏。
 pub fn rerank_with_origins(
-    _key: &str,
+    key: &str,
     cands: &mut Vec<String>,
     cost: &mut Vec<f32>,
     origins: &mut Option<Box<Vec<Option<TypoTag>>>>,
@@ -1515,7 +1806,7 @@ pub fn rerank_with_origins(
         Err(e) => e.into_inner(),
     };
     let slice = origins.as_deref_mut().map(|v| v.as_mut_slice());
-    rerank_with_origins_inner(&g, cands, cost, slice, now());
+    rerank_with_origins_inner(&g, key, cands, cost, slice, now());
 }
 
 /// 次数最高的 n 条，供 `xime --history` 查看。返回 (文本, 次数, 最近时间)。
@@ -1586,6 +1877,7 @@ pub fn clear() -> bool {
                 Err(_) => ok = false,
             }
         }
+        record_file_stamp();
     });
     if let Some(store) = STORE.get() {
         if let Ok(mut g) = store.write() {
@@ -1593,6 +1885,7 @@ pub fn clear() -> bool {
         }
     }
     HAS_TYPO_STATE.store(false, Ordering::Relaxed);
+    HAS_KEY_PICKS.store(false, Ordering::Relaxed);
     ok
 }
 
@@ -1606,8 +1899,12 @@ pub fn clear_typos() -> bool {
             ok = false;
             return;
         };
-        if p.is_file() && write_snapshot_atomic(&p, &snapshot_lines(&st)).is_err() {
-            ok = false;
+        if p.is_file() {
+            if write_snapshot_atomic(&p, &snapshot_lines(&st)).is_ok() {
+                record_file_stamp();
+            } else {
+                ok = false;
+            }
         }
     });
     if let Some(store) = STORE.get() {
@@ -1843,6 +2140,8 @@ D\t4\tni\t妮
             key: "wo".into(),
             text: "我".into(),
             ts: NOW,
+            prev_pick_last: 0,
+            prev_key_last: 0,
         });
         st.add_bigram("我", "想");
         let mut cands: Vec<String> = ["你", "想"].iter().map(|s| s.to_string()).collect();
@@ -1863,11 +2162,15 @@ D\t4\tni\t妮
             key: "wo".into(),
             text: "我".into(),
             ts: NOW - 1,
+            prev_pick_last: 0,
+            prev_key_last: 0,
         });
         st.last = Some(PickCtx {
             key: "xiang".into(),
             text: "想".into(),
             ts: NOW,
+            prev_pick_last: 0,
+            prev_key_last: 0,
         });
         st.add_trigram("我", "想", "去");
         let mut cands: Vec<String> = ["你", "去"].iter().map(|s| s.to_string()).collect();
@@ -2071,11 +2374,264 @@ D\t4\tni\t妮
         let mut cost = vec![5.0, 5.2];
         let mut origins = Some(Box::new(vec![None, Some(tag)]));
         let slice = origins.as_deref_mut().map(|v| v.as_mut_slice());
-        rerank_with_origins_inner(&st, &mut cands, &mut cost, slice, NOW);
+        rerank_with_origins_inner(&st, "", &mut cands, &mut cost, slice, NOW);
         assert_eq!(cands[0], "你好", "字面首选不能被错拼候选借提频反超");
         assert_eq!(cands[1], "呢号");
         assert_eq!(origins.as_ref().unwrap()[0], None);
         assert_eq!(origins.as_ref().unwrap()[1], Some(tag));
         assert!(cost[1] >= cost[0] + 1e-4 - 1e-6);
+    }
+
+    #[test]
+    fn key_pick_bonus_grows_decays_and_caps() {
+        let day = 24 * 60 * 60;
+        assert_eq!(key_pick_bonus(0, NOW, NOW), 0);
+        assert_eq!(key_pick_bonus(1, NOW, NOW), 50_000);
+        assert_eq!(key_pick_bonus(2, NOW, NOW), 100_000);
+        assert_eq!(key_pick_bonus(10, NOW, NOW), KEY_PICK_FREQ_CAP);
+        assert_eq!(key_pick_bonus(100, NOW, NOW), KEY_PICK_FREQ_CAP);
+        // 14 天半衰期：2 次在 14 天后等价 1 次，28 天后等价 0.5 次。
+        assert_eq!(key_pick_bonus(2, NOW - 14 * day, NOW), 50_000);
+        assert_eq!(key_pick_bonus(2, NOW - 28 * day, NOW), 25_000);
+        // last == 0 不衰减。
+        assert_eq!(key_pick_bonus(1, 0, NOW), 50_000);
+        assert_eq!(key_pick_bonus(1, NOW - 1000 * day, NOW), 0);
+    }
+
+    #[test]
+    fn retype_correction_rolls_back_wrong_pick_and_skips_dirty_bigram() {
+        let mut st = State::default();
+        st.apply_pick(NOW, "benji", "本级");
+        st.apply_pick(NOW + 4, "benji", "本机");
+        assert!(!st.picks.contains_key("本级"), "误选应回滚归零并删除");
+        assert!(
+            !st.key_picks["benji"].contains_key("本级"),
+            "按-key 误选也应回滚"
+        );
+        assert_eq!(st.picks["本机"].count, 1);
+        assert_eq!(st.key_picks["benji"]["本机"].count, 1);
+        assert!(
+            st.bigrams.get("本级").is_none(),
+            "改选不得建立 本级 -> 本机 脏 bigram"
+        );
+        assert!(st.pairs.is_empty());
+        assert!(st.earlier.is_none());
+
+        // 多次旧选后改选：只回滚 1 次并恢复之前的时间戳。
+        let mut st = State::default();
+        st.apply_pick(NOW, "benji", "本级");
+        st.apply_pick(NOW + 100, "benji", "本级");
+        assert_eq!(st.picks["本级"].count, 2);
+        assert_eq!(st.key_picks["benji"]["本级"].count, 2);
+        st.apply_pick(NOW + 106, "benji", "本机");
+        assert_eq!(st.picks["本级"].count, 1);
+        assert_eq!(st.picks["本级"].last, NOW);
+        assert_eq!(st.key_picks["benji"]["本级"].count, 1);
+        assert_eq!(st.key_picks["benji"]["本级"].last, NOW);
+        assert_eq!(st.picks["本机"].count, 1);
+
+        // 超过 15s 的同键改选不回滚。
+        let mut st = State::default();
+        st.apply_pick(NOW, "benji", "本级");
+        st.apply_pick(NOW + 16, "benji", "本机");
+        assert_eq!(st.picks["本级"].count, 1);
+        assert_eq!(st.key_picks["benji"]["本级"].count, 1);
+        assert_eq!(st.picks["本机"].count, 1);
+    }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_key_picks() {
+        let mut st = State::default();
+        st.apply_pick(NOW, "benji", "本机");
+        st.apply_pick(NOW + 20, "benji", "本机");
+        st.apply_pick(NOW + 40, "feishu", "飞书");
+        let snap = snapshot_lines(&st);
+        assert!(snap.contains("\nK\t"), "{snap}");
+        assert!(
+            snap.contains(&format!("K\t{}\t2\tbenji\t本机\n", NOW + 20)),
+            "{snap}"
+        );
+        assert!(
+            snap.contains(&format!("K\t{}\t1\tfeishu\t飞书\n", NOW + 40)),
+            "{snap}"
+        );
+        let reparsed = replay_lines(snap.lines());
+        assert_eq!(snapshot_lines(&reparsed), snap);
+        assert_eq!(reparsed.key_picks["benji"]["本机"].count, 2);
+        assert_eq!(reparsed.key_picks["benji"]["本机"].last, NOW + 20);
+        assert_eq!(reparsed.key_picks["feishu"]["飞书"].count, 1);
+    }
+
+    struct ResetLearning;
+    impl Drop for ResetLearning {
+        fn drop(&mut self) {
+            if let Some(store) = STORE.get() {
+                if let Ok(mut g) = store.write() {
+                    *g = State::default();
+                }
+            }
+            HAS_KEY_PICKS.store(false, Ordering::Relaxed);
+            HAS_TYPO_STATE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn engine_for(input: &str) -> crate::engine::Engine {
+        let mut e = crate::engine::Engine::new();
+        for ch in input.chars() {
+            e.push_char(ch);
+        }
+        e
+    }
+
+    #[test]
+    fn key_pick_promotes_homophone_in_engine_and_sentence() {
+        crate::dict::init();
+        // 基线：没有学习态时模糊路径对 zongguo -> 中国 的代价。
+        let baseline_cost = {
+            let e = engine_for("zongguo");
+            e.cands
+                .iter()
+                .position(|c| c == "中国")
+                .map(|i| e.cost[i])
+        };
+        let mut base_hits = Vec::new();
+        crate::dict::exact_into_static(
+            "zhongguo",
+            6,
+            crate::zh::Variant::Hans,
+            &mut base_hits,
+        );
+        let base_zhongguo = *base_hits
+            .iter()
+            .find(|h| h.val == "中国")
+            .expect("内置词库应包含 zhongguo -> 中国");
+        assert_ne!(base_zhongguo.val_id, u32::MAX);
+
+        let t = now();
+        let mut st = State::default();
+        st.apply_pick(t - 20, "benji", "本机");
+        st.apply_pick(t, "benji", "本机");
+        // 人为构造高按-key 权重：模糊/错拼路径不得吃到这份加成。
+        st.key_picks.insert(
+            "zhongguo".to_string(),
+            HashMap::from([(
+                "中国".to_string(),
+                PickStat {
+                    count: 10,
+                    last: t,
+                },
+            )]),
+        );
+        let store = STORE.get_or_init(|| RwLock::new(State::default()));
+        *store.write().unwrap_or_else(|e| e.into_inner()) = st;
+        HAS_KEY_PICKS.store(true, Ordering::Relaxed);
+        let _reset = ResetLearning;
+
+        // 字面路径吃加成且保留内置 val_id；静态/模糊路径不吃加成。
+        let mut lit_hits = Vec::new();
+        crate::dict::exact_into("zhongguo", 6, crate::zh::Variant::Hans, &mut lit_hits);
+        let lit_zhongguo = lit_hits.iter().find(|h| h.val == "中国").unwrap();
+        assert!(lit_zhongguo.freq > base_zhongguo.freq);
+        assert_eq!(lit_zhongguo.val_id, base_zhongguo.val_id);
+        let mut static_hits = Vec::new();
+        crate::dict::exact_into_static(
+            "zhongguo",
+            6,
+            crate::zh::Variant::Hans,
+            &mut static_hits,
+        );
+        let static_zhongguo = static_hits.iter().find(|h| h.val == "中国").unwrap();
+        assert_eq!(
+            static_zhongguo.freq, base_zhongguo.freq,
+            "exact_into_static 不得叠加按-key 动态词频"
+        );
+        let after_cost = {
+            let e = engine_for("zongguo");
+            e.cands
+                .iter()
+                .position(|c| c == "中国")
+                .map(|i| e.cost[i])
+        };
+        match (baseline_cost, after_cost) {
+            (Some(a), Some(b)) => assert!(
+                (a - b).abs() < 1e-6,
+                "模糊音路径不得吃按-key 加成：{a} vs {b}"
+            ),
+            (None, None) => {}
+            other => panic!("模糊路径候选集合异常: {other:?}"),
+        }
+
+        // 选中 benji -> 本机 两次后应立即登顶，并带动长句词图解码。
+        let benji = engine_for("benji");
+        assert_eq!(benji.cands[0], "本机");
+        let sentence = engine_for("benjidizhi");
+        assert_eq!(sentence.cands[0], "本机地址");
+    }
+
+    #[test]
+    fn rerank_key_boost_only_skips_picks_for_exact_dict_entries() {
+        crate::dict::init();
+        assert!(!crate::dict::contains_exact("womenyihui", "我们也会"));
+        assert!(crate::dict::contains_exact("benji", "本机"));
+
+        // 多词整句不在 exact_into 的单条目产物中：即便 key_picks 有记录，
+        // 仍应保留全局 picks 重排提升。
+        let mut st = State::default();
+        st.picks.insert(
+            "我们也会".into(),
+            PickStat {
+                count: 4,
+                last: NOW,
+            },
+        );
+        st.key_picks.insert(
+            "womenyihui".into(),
+            HashMap::from([(
+                "我们也会".into(),
+                PickStat {
+                    count: 4,
+                    last: NOW,
+                },
+            )]),
+        );
+        let mut cands = vec!["我们一会".into(), "我们也会".into()];
+        let mut cost = vec![5.0, 5.1];
+        rerank_with_origins_inner(
+            &st,
+            "womenyihui",
+            &mut cands,
+            &mut cost,
+            None,
+            NOW,
+        );
+        assert_eq!(cands[0], "我们也会", "多词整句应保留全局 picks 重排");
+        let expected = 5.1_f32 - boost_of(4, NOW, NOW);
+        assert!((cost[0] - expected).abs() < 1e-5, "cost={:?}", cost);
+
+        // 精确单词典词已由 exact_into 按-key 加频，此处不得重复叠加 picks 减免。
+        let mut st = State::default();
+        st.picks.insert(
+            "本机".into(),
+            PickStat {
+                count: 100,
+                last: NOW,
+            },
+        );
+        st.key_picks.insert(
+            "benji".into(),
+            HashMap::from([(
+                "本机".into(),
+                PickStat {
+                    count: 2,
+                    last: NOW,
+                },
+            )]),
+        );
+        let mut cands = vec!["本级".into(), "本机".into()];
+        let mut cost = vec![5.0, 5.1];
+        rerank_with_origins_inner(&st, "benji", &mut cands, &mut cost, None, NOW);
+        assert_eq!(cands[0], "本级", "精确词不得重复计分反超");
+        assert!((cost[0] - 5.0).abs() < 1e-6, "cost={:?}", cost);
+        assert!((cost[1] - 5.1).abs() < 1e-6, "cost={:?}", cost);
     }
 }

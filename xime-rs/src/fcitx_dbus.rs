@@ -132,6 +132,7 @@ impl InputContext {
     /// FocusIn，若这里 reset 会把用户正在打的拼音抹掉。
     fn refresh_app_rule_if_needed(&self) {
         self.config.maybe_reload();
+        xime_core::learning::maybe_reload();
         let latest = self.config.apps_generation();
         let latest_memory = crate::app_mode::stamp();
         if self.apps_gen.load(Ordering::Acquire) == latest
@@ -660,6 +661,7 @@ impl InputMethod {    async fn create_input_context(
 
         // 新建上下文前先看一眼磁盘：用户刚改完 [apps] 后立刻打开新窗口也应生效。
         self.config.maybe_reload();
+        xime_core::learning::maybe_reload();
 
         // 解析顺序：上次记住的 > [apps] 配置规则 > None（跟随全局）。
         let chinese_override = program

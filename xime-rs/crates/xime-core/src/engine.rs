@@ -321,7 +321,7 @@ impl Decoder {
                     let Some(pen) = reader.penalty(kind, typed, intended, allow_discount) else {
                         return;
                     };
-                    dict::exact_into(v, HITS, variant, &mut hits);
+                    dict::exact_into_static(v, HITS, variant, &mut hits);
                     for h in &hits {
                         edges.push(Edge {
                             to: len,

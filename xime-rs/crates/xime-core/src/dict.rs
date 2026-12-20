@@ -199,7 +199,21 @@ fn push_hit(out: &mut Vec<Hit>, cap: usize, h: Hit) {
     if !h.keep {
         return;
     }
-    if out.iter().any(|x| x.val == h.val) {
+    if let Some(idx) = out.iter().position(|x| x.val == h.val) {
+        if h.freq <= out[idx].freq {
+            return;
+        }
+        // 同形词条升级：保留内置词已有的有效 val_id，避免三元模型上下文丢失。
+        let keep_val_id = out[idx].val_id;
+        out[idx].freq = h.freq;
+        if keep_val_id == u32::MAX && h.val_id != u32::MAX {
+            out[idx].val_id = h.val_id;
+        }
+        let mut i = idx;
+        while i > 0 && out[i].freq > out[i - 1].freq {
+            out.swap(i, i - 1);
+            i -= 1;
+        }
         return;
     }
     if out.len() < cap {
@@ -275,6 +289,27 @@ pub fn word_count() -> usize {
     tables().word_count
 }
 
+/// `p` 的精确静态词条中是否存在 `val`（只看 dict.bin，零分配）。
+pub(crate) fn contains_exact(p: &str, val: &str) -> bool {
+    let t = tables();
+    let plen = p.len();
+    let mut i = t.lower_bound(p);
+    if i >= t.word_count || t.key_len(i) != plen || t.key(i) != p {
+        return false;
+    }
+    while i < t.word_count && t.key_len(i) == plen {
+        let k = t.key(i);
+        if k != p {
+            break;
+        }
+        if t.val(i) == val {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// 精确查表（复用调用方缓冲，避免热路径分配）
 ///
 /// 这里有个容易踩的性能坑：如果按「前缀匹配」扫描，查 "n" 这种单字母键时
@@ -285,6 +320,16 @@ pub fn word_count() -> usize {
 /// 直接算出来（`val_off - key_off - 1`）。于是只需二分定位后检查：
 /// 长度不等于查询串 → key 必然不是 p，立即结束。
 pub fn exact_into(p: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>) {
+    exact_into_impl(p, cap, variant, out, true);
+}
+
+/// 精确查表（静态词库 + 手动用户词），不叠加按-key 自动学习提频。
+/// 供模糊音/错拼修复路径使用，避免学习词频抢占字面首选。
+pub fn exact_into_static(p: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>) {
+    exact_into_impl(p, cap, variant, out, false);
+}
+
+fn exact_into_impl(p: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>, with_key_boost: bool) {
     out.clear();
     let t = tables();
     let plen = p.len();
@@ -311,6 +356,9 @@ pub fn exact_into(p: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>) {
             }
             i += 1;
         }
+    }
+    if with_key_boost {
+        crate::learning::apply_key_pick_boosts(p, out);
     }
     for u in users() {
         if u.key == p {
@@ -399,3 +447,60 @@ pub fn initials_into(s: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>) 
     }
 }
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_word_overrides_existing_builtin_hit_and_keeps_val_id() {
+        init();
+        let mut hits = Vec::new();
+        exact_into_static("benji", 6, Variant::Hans, &mut hits);
+        let idx = hits
+            .iter()
+            .position(|h| h.val == "本机")
+            .expect("内置词库应包含 benji -> 本机");
+        let builtin = hits[idx];
+        assert_ne!(builtin.val_id, u32::MAX, "内置词条必须带有效 val_id");
+        let before_freq = builtin.freq;
+        let cap = hits.len();
+
+        // 模拟用户词（U 事件）高权重覆盖同一词形：应升级 freq 而非被丢弃。
+        push_hit(
+            &mut hits,
+            cap,
+            Hit {
+                val: "本机",
+                freq: USER_FREQ,
+                key_len: "benji".len(),
+                keep: true,
+                val_id: u32::MAX,
+            },
+        );
+        assert_eq!(hits[0].val, "本机", "高权重用户词应跃升到首位");
+        let upgraded = hits.iter().find(|h| h.val == "本机").unwrap();
+        assert_eq!(upgraded.freq, USER_FREQ);
+        assert!(upgraded.freq > before_freq);
+        assert_eq!(upgraded.val_id, builtin.val_id, "必须保留内置词的有效 val_id");
+
+        // 更低权重不得重复插入或降级已有高权重。
+        push_hit(
+            &mut hits,
+            cap,
+            Hit {
+                val: "本机",
+                freq: 1,
+                key_len: "benji".len(),
+                keep: true,
+                val_id: u32::MAX,
+            },
+        );
+        assert_eq!(hits.iter().filter(|h| h.val == "本机").count(), 1);
+        assert_eq!(
+            hits.iter().find(|h| h.val == "本机").unwrap().freq,
+            USER_FREQ
+        );
+    }
+}
