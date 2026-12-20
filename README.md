@@ -21,14 +21,14 @@
 
 ## 安装（推荐：直接下载 Release）
 
-到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.10.0）：
+到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.10.1）：
 
 ```sh
 # Debian / Ubuntu
-sudo apt install ./xime_0.10.0_amd64.deb
+sudo apt install ./xime_0.10.1_amd64.deb
 
 # Arch / Omarchy 等
-sudo pacman -U ./xime-0.10.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./xime-0.10.1-1-x86_64.pkg.tar.zst
 
 xime-setup --status     # 查看接线结果与协议自检
 ```

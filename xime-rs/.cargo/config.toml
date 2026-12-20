@@ -3,3 +3,8 @@ replace-with = "rsproxy-sparse"
 
 [source.rsproxy-sparse]
 registry = "sparse+https://rsproxy.cn/index/"
+
+[env]
+# 开发/测试固定读仓库内 data/：避免本机装过旧版 xime 时 cargo test 误读
+# /usr/share/xime 里的旧词库而出现「本机过、CI 挂」的假通过。
+XIME_DATA_DIR = { value = "data", relative = true, force = false }

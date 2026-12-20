@@ -27,14 +27,14 @@ and starts typing Chinese right after installing a single package.
 
 ## Install (prebuilt packages)
 
-Download the latest [Release](https://github.com/skyitachi/xime/releases) (currently v0.10.0):
+Download the latest [Release](https://github.com/skyitachi/xime/releases) (currently v0.10.1):
 
 ```sh
 # Debian / Ubuntu
-sudo apt install ./xime_0.10.0_amd64.deb
+sudo apt install ./xime_0.10.1_amd64.deb
 
 # Arch / Omarchy and friends
-sudo pacman -U ./xime-0.10.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./xime-0.10.1-1-x86_64.pkg.tar.zst
 
 xime-setup --status     # check wiring and protocol self-test
 ```
