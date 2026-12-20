@@ -60,15 +60,21 @@ pub(crate) fn usage() {
     println!("                      用于 GNOME：Mutter 不实现 zwp_input_method_v2，而 GTK4 /");
     println!("                      Firefox / Chromium 只认 IBus；需要 ibus-daemon 在跑");
     println!("  --query 拼音        打印该拼音串的候选与解码代价（调参用）");
-    println!("  --render-test PATH [拼音] [页码]  把候选窗渲染成 BMP（可用 --popup/--theme 预览各形态）");
+    println!(
+        "  --render-test PATH [拼音] [页码]  把候选窗渲染成 BMP（可用 --popup/--theme 预览各形态）"
+    );
     println!("  --add-word KEY VALUE [WEIGHT]  写入用户词到学习日志（KEY 为不带声调的拼音）");
     println!("  --del-word KEY VALUE           从学习日志删除用户词");
     println!("  --clear-typos                  只清空错拼学习与原样抑制记录");
     println!("  --unsuppress-typo INPUT        解除某个原样上屏串的错拼抑制");
     println!("  --ui-probe PATH [拼音] [scale] [页码]  用 Slint 软件渲染器画候选条写 BMP（可指定缩放/页码）");
     println!("  --osd-probe PATH [标签] [scale]  同上，画中英切换提示（默认「EN」）");
-    println!("  --popup-x11-test [x,y] ['候选|候选']  把 X11 自绘候选窗贴到指定位置亮 8 秒（不接 DBus）");
-    println!("  --popup-layer-test [x,y] ['候选|候选']  同上，走 layer-shell overlay 层（能压住启动器）");
+    println!(
+        "  --popup-x11-test [x,y] ['候选|候选']  把 X11 自绘候选窗贴到指定位置亮 8 秒（不接 DBus）"
+    );
+    println!(
+        "  --popup-layer-test [x,y] ['候选|候选']  同上，走 layer-shell overlay 层（能压住启动器）"
+    );
     println!("  --probe             枚举合成器提供的全局对象");
     println!("  --bench             解码性能测试");
     println!("  --keymap-test PATH  解析一份 XKB keymap 并抽查按键");
@@ -84,7 +90,9 @@ pub(crate) fn usage() {
     println!("  konsole = en        # 终端默认英文（支持尾通配 code* = en）");
     println!("  workbuddy = zh      # 聊天/文档默认中文");
     println!("  （多条命中取最具体的：精确名 > 长前缀 > 短前缀）");
-    println!("  （Wayland 经桌面焦点组件、DBus 前端经 fcitx5 program 字段获取；IBus 链路通常拿不到）");
+    println!(
+        "  （Wayland 经桌面焦点组件、DBus 前端经 fcitx5 program 字段获取；IBus 链路通常拿不到）"
+    );
 }
 
 /// 取 `--flag value` 的值
@@ -258,7 +266,9 @@ pub(crate) fn app_name_watch(secs: u64) {
     if !got_any {
         println!("  没收到任何推送。");
         println!("  - KDE：确认 `xime --install-app-hooks` 已跑过，或在系统设置里启用该脚本");
-        println!("  - GNOME：扩展要重新登录后才被枚举，然后 `gnome-extensions enable xime-focus@xime`");
+        println!(
+            "  - GNOME：扩展要重新登录后才被枚举，然后 `gnome-extensions enable xime-focus@xime`"
+        );
     }
 }
 
@@ -266,8 +276,14 @@ pub(crate) fn app_name_watch(secs: u64) {
 pub(crate) fn list_themes() {
     println!("内置主题（2 套）:");
     for (name, label) in [
-        ("plasma", "KDE Plasma（Breeze 风格，自动跟随系统明暗与强调色）"),
-        ("omarchy", "Omarchy（Tokyo Night / Hyprland 风格，支持自动同步 Omarchy 主题）"),
+        (
+            "plasma",
+            "KDE Plasma（Breeze 风格，自动跟随系统明暗与强调色）",
+        ),
+        (
+            "omarchy",
+            "Omarchy（Tokyo Night / Hyprland 风格，支持自动同步 Omarchy 主题）",
+        ),
     ] {
         println!("  {name:<12} {label}");
     }
@@ -276,9 +292,7 @@ pub(crate) fn list_themes() {
     println!("MSIME 皮肤包（--theme skin:名字，或直接给 skin.toml 路径）:");
     let skins = xime_core::skin::list_skins();
     if skins.is_empty() {
-        println!(
-            "  未安装（放到 ~/.config/xime/skins/<名字>/skin.toml 即可被扫描到）"
-        );
+        println!("  未安装（放到 ~/.config/xime/skins/<名字>/skin.toml 即可被扫描到）");
     } else {
         for (id, path) in skins {
             println!("  skin:{:<12} {}", id, path.display());
@@ -1015,10 +1029,17 @@ mod tests {
 
     #[test]
     fn parse_cli_overrides_reads_style_flags() {
-        let args: Vec<String> = ["--popup", "vertical", "--popup-cols", "4", "--theme", "dark"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let args: Vec<String> = [
+            "--popup",
+            "vertical",
+            "--popup-cols",
+            "4",
+            "--theme",
+            "dark",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let o = parse_cli_overrides(&args);
         assert_eq!(o.layout, Some(popup::Layout::Vertical));
         assert_eq!(o.cols, Some(4));

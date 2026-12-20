@@ -41,9 +41,20 @@ pub fn sync(c: &mut Conn, id: u32) -> io::Result<()> {
 }
 
 // --- wl_registry
-pub fn bind(c: &mut Conn, reg: u32, name: u32, iface: &str, version: u32, id: u32) -> io::Result<()> {
+pub fn bind(
+    c: &mut Conn,
+    reg: u32,
+    name: u32,
+    iface: &str,
+    version: u32,
+    id: u32,
+) -> io::Result<()> {
     // request 0: bind(name uint, id new_id) + 契约要求的接口名与版本
-    c.send(reg, 0, Msg::new().u32(name).string(iface).u32(version).new_id(id))
+    c.send(
+        reg,
+        0,
+        Msg::new().u32(name).string(iface).u32(version).new_id(id),
+    )
 }
 
 // --- wl_compositor
@@ -70,6 +81,7 @@ pub fn create_pool(c: &mut Conn, shm: u32, id: u32, fd: RawFd, size: i32) -> io:
 }
 
 // --- wl_shm_pool
+#[allow(clippy::too_many_arguments)]
 pub fn pool_create_buffer(
     c: &mut Conn,
     pool: u32,
@@ -81,7 +93,17 @@ pub fn pool_create_buffer(
     format: u32,
 ) -> io::Result<()> {
     // request 0
-    c.send(pool, 0, Msg::new().new_id(id).i32(offset).i32(w).i32(h).i32(stride).u32(format))
+    c.send(
+        pool,
+        0,
+        Msg::new()
+            .new_id(id)
+            .i32(offset)
+            .i32(w)
+            .i32(h)
+            .i32(stride)
+            .u32(format),
+    )
 }
 
 // request 1
@@ -96,7 +118,13 @@ pub fn buffer_destroy(c: &mut Conn, buffer: u32) -> io::Result<()> {
 }
 
 // --- wl_surface
-pub fn surface_attach(c: &mut Conn, surf: u32, buffer: Option<u32>, x: i32, y: i32) -> io::Result<()> {
+pub fn surface_attach(
+    c: &mut Conn,
+    surf: u32,
+    buffer: Option<u32>,
+    x: i32,
+    y: i32,
+) -> io::Result<()> {
     // request 1: attach(buffer object, x int, y int)
     let b = buffer.unwrap_or(0);
     c.send(surf, 1, Msg::new().u32(b).i32(x).i32(y))
@@ -122,7 +150,14 @@ pub fn surface_set_input_region(c: &mut Conn, surf: u32, region: u32) -> io::Res
     c.send(surf, 5, Msg::new().u32(region))
 }
 
-pub fn surface_damage_buffer(c: &mut Conn, surf: u32, x: i32, y: i32, w: i32, h: i32) -> io::Result<()> {
+pub fn surface_damage_buffer(
+    c: &mut Conn,
+    surf: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> io::Result<()> {
     // request 9（since v4）：按缓冲像素坐标标脏，比 surface 坐标更适合高 DPI
     c.send(surf, 9, Msg::new().i32(x).i32(y).i32(w).i32(h))
 }
@@ -162,7 +197,12 @@ pub fn layer_get_surface(
     c.send(
         shell,
         0,
-        Msg::new().new_id(id).u32(surface).u32(output).u32(layer).string(namespace),
+        Msg::new()
+            .new_id(id)
+            .u32(surface)
+            .u32(output)
+            .u32(layer)
+            .string(namespace),
     )
 }
 
@@ -185,7 +225,14 @@ pub fn layer_set_exclusive_zone(c: &mut Conn, ls: u32, zone: i32) -> io::Result<
 }
 
 // request 3: set_margin(top int, right int, bottom int, left int)
-pub fn layer_set_margin(c: &mut Conn, ls: u32, top: i32, right: i32, bottom: i32, left: i32) -> io::Result<()> {
+pub fn layer_set_margin(
+    c: &mut Conn,
+    ls: u32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    left: i32,
+) -> io::Result<()> {
     c.send(ls, 3, Msg::new().i32(top).i32(right).i32(bottom).i32(left))
 }
 
@@ -203,7 +250,6 @@ pub fn layer_ack(c: &mut Conn, ls: u32, serial: u32) -> io::Result<()> {
 pub fn layer_destroy(c: &mut Conn, ls: u32) -> io::Result<()> {
     c.send(ls, 7, &Msg::new())
 }
-
 
 // --- wp_fractional_scale_manager_v1
 pub fn get_fractional_scale(c: &mut Conn, mgr: u32, surf: u32, id: u32) -> io::Result<()> {
@@ -292,7 +338,15 @@ pub fn vk_modifiers(
     group: u32,
 ) -> io::Result<()> {
     // request 2
-    c.send(vk, 2, Msg::new().u32(depressed).u32(latched).u32(locked).u32(group))
+    c.send(
+        vk,
+        2,
+        Msg::new()
+            .u32(depressed)
+            .u32(latched)
+            .u32(locked)
+            .u32(group),
+    )
 }
 
 // ---------------------------------------------------------------- input-method v1
@@ -329,7 +383,13 @@ pub fn ctx_commit_string(c: &mut Conn, ctx: u32, serial: u32, text: &str) -> io:
 // 按其 C++ 实现是 `preedit_string(serial, text, commit)`。发 int 会被服务端当成
 // 长度为 0 的字符串，直接报 `NULL string received on non-nullable type` 并断连接。
 // v1 前端的唯一现实目标就是 KWin，所以这里按 KWin 的 ABI 发。
-pub fn ctx_preedit(c: &mut Conn, ctx: u32, serial: u32, text: &str, commit: &str) -> io::Result<()> {
+pub fn ctx_preedit(
+    c: &mut Conn,
+    ctx: u32,
+    serial: u32,
+    text: &str,
+    commit: &str,
+) -> io::Result<()> {
     c.send(ctx, 2, Msg::new().u32(serial).string(text).string(commit))
 }
 
@@ -344,8 +404,19 @@ pub fn ctx_grab_keyboard(c: &mut Conn, ctx: u32, id: u32) -> io::Result<()> {
 
 // request 10: key(serial uint, time uint, key uint, state uint)
 // 参数与 wl_keyboard.key 完全一致，所以「未消费的键原样还回去」不需要虚拟键盘。
-pub fn ctx_key(c: &mut Conn, ctx: u32, serial: u32, time: u32, key: u32, state: u32) -> io::Result<()> {
-    c.send(ctx, 10, Msg::new().u32(serial).u32(time).u32(key).u32(state))
+pub fn ctx_key(
+    c: &mut Conn,
+    ctx: u32,
+    serial: u32,
+    time: u32,
+    key: u32,
+    state: u32,
+) -> io::Result<()> {
+    c.send(
+        ctx,
+        10,
+        Msg::new().u32(serial).u32(time).u32(key).u32(state),
+    )
 }
 
 // request 11: modifiers(serial, depressed, latched, locked, group)
@@ -361,7 +432,12 @@ pub fn ctx_modifiers(
     c.send(
         ctx,
         11,
-        Msg::new().u32(serial).u32(depressed).u32(latched).u32(locked).u32(group),
+        Msg::new()
+            .u32(serial)
+            .u32(depressed)
+            .u32(latched)
+            .u32(locked)
+            .u32(group),
     )
 }
 
@@ -491,7 +567,14 @@ pub fn decoration_set_mode(c: &mut Conn, deco: u32, mode: u32) -> io::Result<()>
 // 实际走的是 wp_cursor_shape_manager_v1（能跟随桌面光标主题），
 // 这个留作「没有 cursor-shape 协议」时的兜底。
 #[allow(dead_code)]
-pub fn pointer_set_cursor(c: &mut Conn, ptr: u32, serial: u32, surface: u32, hx: i32, hy: i32) -> io::Result<()> {
+pub fn pointer_set_cursor(
+    c: &mut Conn,
+    ptr: u32,
+    serial: u32,
+    surface: u32,
+    hx: i32,
+    hy: i32,
+) -> io::Result<()> {
     c.send(ptr, 0, Msg::new().u32(serial).u32(surface).i32(hx).i32(hy))
 }
 

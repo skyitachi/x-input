@@ -96,13 +96,7 @@ impl SlintView {
         let mut out = Vec::with_capacity((w * h * 3) as usize);
         for px in &buf {
             let a = px.alpha as u32;
-            let un = |v: u8| {
-                if a == 0 {
-                    0u8
-                } else {
-                    ((v as u32 * 255 / a).min(255)) as u8
-                }
-            };
+            let un = |v: u8| (v as u32 * 255).checked_div(a).unwrap_or(0).min(255) as u8;
             out.push(un(px.red));
             out.push(un(px.green));
             out.push(un(px.blue));
@@ -245,10 +239,7 @@ fn to_field(f: &FormField) -> FieldData {
                 .collect();
             // 选中下标在这里算。界面侧按 value 反查要遍历数组，
             // 每个后端都得重写一遍，不如统一在 Rust 里算好。
-            let sel = options
-                .iter()
-                .position(|(k, _)| k == value)
-                .unwrap_or(0) as i32;
+            let sel = options.iter().position(|(k, _)| k == value).unwrap_or(0) as i32;
             (
                 0,
                 value.clone(),
@@ -607,10 +598,24 @@ impl PickerState {
         ui.set_picker_items(ModelRc::new(VecModel::from(Vec::<AppCandidate>::new())));
     }
 
-    fn add_key(&mut self, key: &str, mode: &str, ui: &SettingsWindow, ctl: &mut dyn Controller) -> bool {
-        let mode = if mode.eq_ignore_ascii_case("zh") { "zh" } else { "en" };
+    fn add_key(
+        &mut self,
+        key: &str,
+        mode: &str,
+        ui: &SettingsWindow,
+        ctl: &mut dyn Controller,
+    ) -> bool {
+        let mode = if mode.eq_ignore_ascii_case("zh") {
+            "zh"
+        } else {
+            "en"
+        };
         let _ = exec(
-            Cmd::TableAdd(model::id::APPS.to_string(), key.to_string(), mode.to_string()),
+            Cmd::TableAdd(
+                model::id::APPS.to_string(),
+                key.to_string(),
+                mode.to_string(),
+            ),
             ctl,
         );
         self.reset(ui);
@@ -720,12 +725,10 @@ impl PickerState {
 /// 取一个表格项的当前行。界面只报告「删第 i 行」，实际内容得从模型拿，
 /// 不然界面上显示的和真正会写的会不一致。
 fn current_rows(ctl: &dyn Controller, id: &str) -> Option<Vec<Vec<String>>> {
-    ctl.model()
-        .field(id)
-        .and_then(|f| match &f.value {
-            FieldValue::Table { rows, .. } => Some(rows.clone()),
-            _ => None,
-        })
+    ctl.model().field(id).and_then(|f| match &f.value {
+        FieldValue::Table { rows, .. } => Some(rows.clone()),
+        _ => None,
+    })
 }
 
 fn encode_rows(rows: &[Vec<String>]) -> String {
@@ -745,9 +748,9 @@ fn encode_rows(rows: &[Vec<String>]) -> String {
 mod tests {
     use super::*;
     // ModelRc 的 row_count / row_data 由 Model trait 提供
-    use slint::Model;
     use crate::settings::form::Diag;
     use crate::settings::model::SettingsDoc;
+    use slint::Model;
 
     #[test]
     fn field_mapping_covers_every_kind() {
@@ -781,11 +784,13 @@ mod tests {
 
     #[test]
     fn app_rows_map_to_table_rows() {
-        let mut s = crate::config::Settings::default();
-        s.apps = vec![crate::config::AppRule {
-            pattern: "konsole".into(),
-            chinese: false,
-        }];
+        let s = crate::config::Settings {
+            apps: vec![crate::config::AppRule {
+                pattern: "konsole".into(),
+                chinese: false,
+            }],
+            ..Default::default()
+        };
         let doc = {
             let mut d = SettingsDoc::load();
             d.settings = s;
@@ -812,7 +817,11 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// 跑一遍队列里的命令，再把新快照推回界面（和 window.rs 的主循环一致）。
-    fn pump(ui: &SettingsWindow, ctl: &mut crate::settings::App, q: &Rc<std::cell::RefCell<Vec<Cmd>>>) {
+    fn pump(
+        ui: &SettingsWindow,
+        ctl: &mut crate::settings::App,
+        q: &Rc<std::cell::RefCell<Vec<Cmd>>>,
+    ) {
         let pending: Vec<Cmd> = q.borrow_mut().drain(..).collect();
         assert!(!pending.is_empty(), "界面回调没有产生命令，接线断了");
         for c in pending {
@@ -887,14 +896,21 @@ mod tests {
         let pair = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
         assert_eq!(
             rows(&ctl),
-            vec![pair("alacritty", "zh"), pair("firefox", "en"), pair("konsole", "en")]
+            vec![
+                pair("alacritty", "zh"),
+                pair("firefox", "en"),
+                pair("konsole", "en")
+            ]
         );
 
         // 删掉表里第 1 行（alacritty），且必须删的是模型里的那一行，
         // 不是界面上显示的那一行
         ui.invoke_table_remove(id::APPS.into(), 0);
         pump(&ui, &mut ctl, &q);
-        assert_eq!(rows(&ctl), vec![pair("firefox", "en"), pair("konsole", "en")]);
+        assert_eq!(
+            rows(&ctl),
+            vec![pair("firefox", "en"), pair("konsole", "en")]
+        );
 
         // 3. 数字项
         ui.invoke_set_number(id::COLS.into(), 4);
@@ -911,15 +927,30 @@ mod tests {
 
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("# 手写的说明"), "注释被抹了：\n{written}");
-        assert!(written.contains("layout = grid"), "布局没写进去：\n{written}");
+        assert!(
+            written.contains("layout = grid"),
+            "布局没写进去：\n{written}"
+        );
         assert!(written.contains("cols = 4"), "列数没写进去：\n{written}");
-        assert!(written.contains("theme = dark"), "没改的键被动了：\n{written}");
-        assert!(written.contains("[other]") && written.contains("keep = me"), "别的段被动了：\n{written}");
+        assert!(
+            written.contains("theme = dark"),
+            "没改的键被动了：\n{written}"
+        );
+        assert!(
+            written.contains("[other]") && written.contains("keep = me"),
+            "别的段被动了：\n{written}"
+        );
         let apps = written.split("[apps]").nth(1).unwrap();
         let apps = apps.split("[other]").next().unwrap();
-        assert!(apps.contains("firefox = en"), "[apps] 少了新规则：\n{written}");
+        assert!(
+            apps.contains("firefox = en"),
+            "[apps] 少了新规则：\n{written}"
+        );
         assert!(!apps.contains("alacritty"), "删掉的行还在：\n{written}");
-        assert!(apps.contains("konsole = en"), "原有的规则被顺手删了：\n{written}");
+        assert!(
+            apps.contains("konsole = en"),
+            "原有的规则被顺手删了：\n{written}"
+        );
 
         // 备份是原文，不是改后的
         let bak = std::fs::read_to_string(dir.join("config.ini.bak")).unwrap();
@@ -940,7 +971,10 @@ mod tests {
         let path = dir.join("config.ini");
         std::fs::write(&path, "[xime]\nlayout = horizontal\n").unwrap();
 
-        let mut ctl = App::with_doc(SettingsDoc::from_text(path.clone(), "[xime]\nlayout = horizontal\n"));
+        let mut ctl = App::with_doc(SettingsDoc::from_text(
+            path.clone(),
+            "[xime]\nlayout = horizontal\n",
+        ));
         assert!(!ctl.is_dirty());
         ctl.apply(Action::Set {
             id: id::LAYOUT.into(),
@@ -973,12 +1007,24 @@ mod pointer {
         let win = ui.window();
         let pt = LogicalPosition::new(x, y);
         win.dispatch_event(WindowEvent::PointerMoved { position: pt });
-        win.dispatch_event(WindowEvent::PointerPressed { position: pt, button: PointerEventButton::Left });
-        win.dispatch_event(WindowEvent::PointerReleased { position: pt, button: PointerEventButton::Left });
+        win.dispatch_event(WindowEvent::PointerPressed {
+            position: pt,
+            button: PointerEventButton::Left,
+        });
+        win.dispatch_event(WindowEvent::PointerReleased {
+            position: pt,
+            button: PointerEventButton::Left,
+        });
     }
 
     /// 建一页能点的界面。返回 (窗口适配器, 界面, 命令队列)。
-    fn setup(m: &FormModel) -> (Rc<MinimalSoftwareWindow>, SettingsWindow, Rc<std::cell::RefCell<Vec<Cmd>>>) {
+    fn setup(
+        m: &FormModel,
+    ) -> (
+        Rc<MinimalSoftwareWindow>,
+        SettingsWindow,
+        Rc<std::cell::RefCell<Vec<Cmd>>>,
+    ) {
         let w = install_platform();
         w.set_size(slint::PhysicalSize::new(720, 620));
         let ui = SettingsWindow::new().unwrap();
@@ -988,7 +1034,8 @@ mod pointer {
         push_model(&ui, m);
         ui.show().unwrap();
         w.request_redraw();
-        let mut buf = vec![slint::platform::software_renderer::PremultipliedRgbaColor::default(); 720 * 620];
+        let mut buf =
+            vec![slint::platform::software_renderer::PremultipliedRgbaColor::default(); 720 * 620];
         // 首帧必须画一次，Slint 才算完成布局
         w.draw_if_needed(|r| {
             r.render(&mut buf, 720);
@@ -1018,7 +1065,7 @@ mod pointer {
             ui.set_current(0);
             let y = m0.title_h + m0.pad + head + gap + (btn + gap) * i as f32 + btn / 2.0;
             click(&ui, 84.0, y);
-            assert_eq!(ui.get_current(), i as i32, "点第 {i} 个导航按钮没切到第 {i} 页");
+            assert_eq!(ui.get_current(), i, "点第 {i} 个导航按钮没切到第 {i} 页");
         }
         assert!(take(&q).is_empty(), "切页不该产生写操作");
     }
@@ -1046,13 +1093,17 @@ mod pointer {
             }
         }
         // 当前值那一格点下去不会发命令，所以第一轮只能收到另外两个
-        assert!(hit.contains("vertical") && hit.contains("grid"), "扫到的值：{hit:?}");
+        assert!(
+            hit.contains("vertical") && hit.contains("grid"),
+            "扫到的值：{hit:?}"
+        );
 
         // 切到竖排，再扫一遍，这次应当能点到「横排」
         click(&ui, 575.0, (tb + 103) as f32);
         let got = take(&q);
         assert!(
-            got.iter().any(|c| matches!(c, Cmd::Set(k, v) if k == id::LAYOUT && v == "vertical")),
+            got.iter()
+                .any(|c| matches!(c, Cmd::Set(k, v) if k == id::LAYOUT && v == "vertical")),
             "点竖排没发出对应的值：{got:?}"
         );
         let mut back = BTreeSet::new();
@@ -1066,7 +1117,10 @@ mod pointer {
                 }
             }
         }
-        assert!(back.contains("horizontal"), "改成竖排后点不回横排，扫到：{back:?}");
+        assert!(
+            back.contains("horizontal"),
+            "改成竖排后点不回横排，扫到：{back:?}"
+        );
     }
 
     #[test]
@@ -1079,7 +1133,10 @@ mod pointer {
         // 底栏在窗口最下面。「关闭」永远可用；「保存」在没改动时是禁用的，
         // 顺便验证禁用态真的收不到点击。
         click(&ui, 680.0, 596.0);
-        assert!(matches!(take(&q).as_slice(), [Cmd::Close]), "右下角应当是关闭按钮");
+        assert!(
+            matches!(take(&q).as_slice(), [Cmd::Close]),
+            "右下角应当是关闭按钮"
+        );
 
         click(&ui, 600.0, 596.0);
         assert!(take(&q).is_empty(), "没有改动时保存按钮不该响应点击");
@@ -1090,10 +1147,8 @@ mod pointer {
     // -----------------------------------------------------------------------
 
     fn picker_catalog(tag: &str) -> (AppCatalog, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "xime-picker-test-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xime-picker-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1111,10 +1166,8 @@ mod pointer {
     }
 
     fn picker_app(tag: &str) -> crate::settings::App {
-        let dir = std::env::temp_dir().join(format!(
-            "xime-picker-ctl-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xime-picker-ctl-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.ini");

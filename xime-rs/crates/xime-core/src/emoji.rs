@@ -92,7 +92,11 @@ impl Glyphs {
     fn parse() -> Glyphs {
         let raw = crate::data::emoji();
         assert!(raw.len() > ATLAS_HDR, "emoji 图集被截断");
-        assert_eq!(&raw[0..8], ATLAS_MAGIC, "emoji 图集标记不匹配，请重新跑 make emoji");
+        assert_eq!(
+            &raw[0..8],
+            ATLAS_MAGIC,
+            "emoji 图集标记不匹配，请重新跑 make emoji"
+        );
 
         let cell = rd32(raw, 8) as i32;
         let cols = rd32(raw, 16) as i32;
@@ -163,11 +167,7 @@ impl Glyphs {
         let y0 = fy.floor() as i32;
         let tx = fx - x0 as f32;
         let ty = fy - y0 as f32;
-        let top = mix(
-            self.pixel(cell, x0, y0),
-            self.pixel(cell, x0 + 1, y0),
-            tx,
-        );
+        let top = mix(self.pixel(cell, x0, y0), self.pixel(cell, x0 + 1, y0), tx);
         let bot = mix(
             self.pixel(cell, x0, y0 + 1),
             self.pixel(cell, x0 + 1, y0 + 1),
@@ -221,7 +221,10 @@ impl Keys {
     /// 第 i 条的键。blob 里是 NUL 结尾的 ASCII，直接当 &str 用。
     fn key_at(&self, i: usize) -> &'static str {
         let o = self.off_at(i);
-        let end = self.blob[o..].iter().position(|&b| b == 0).map_or(self.blob.len(), |p| o + p);
+        let end = self.blob[o..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(self.blob.len(), |p| o + p);
         // blob 是 ASCII 且内容来自我们自己的生成器，越界即数据损坏
         std::str::from_utf8(&self.blob[o..end]).unwrap_or("")
     }

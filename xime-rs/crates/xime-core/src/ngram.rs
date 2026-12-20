@@ -72,7 +72,18 @@ struct Model {
 }
 
 fn empty() -> Model {
-    Model { raw: &[], v: 0, n_bg: 0, n_tg: 0, uni_p: 0, uni_bow: 0, bg_off: 0, bg: 0, tg_off: 0, tg: 0 }
+    Model {
+        raw: &[],
+        v: 0,
+        n_bg: 0,
+        n_tg: 0,
+        uni_p: 0,
+        uni_bow: 0,
+        bg_off: 0,
+        bg: 0,
+        tg_off: 0,
+        tg: 0,
+    }
 }
 
 fn data() -> &'static Model {
@@ -92,7 +103,7 @@ fn data() -> &'static Model {
         let tg_off = bg + n_bg * BG_ENTRY;
         let tg = tg_off + (n_bg + 1) * 4;
         // 截断/溢出防御：文件不完整时整体退化
-        let end = tg.checked_add(n_tg * TG_ENTRY).unwrap_or(usize::MAX);
+        let end = tg.saturating_add(n_tg * TG_ENTRY);
         if end > raw.len() {
             return empty();
         }

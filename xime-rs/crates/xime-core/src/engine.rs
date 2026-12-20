@@ -10,9 +10,9 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use crate::ngram;
 use crate::dict;
 use crate::fuzzy::{self, TypoKind, TypoTag};
+use crate::ngram;
 use crate::zh::{self, Variant};
 
 pub const MAX_INPUT: usize = 32;
@@ -84,10 +84,13 @@ struct Edge {
 /// 若把 1 MiB 的 `cost_cache` 与路径/边工作区挂在每个 `Engine` 实例上，开 20 个窗口
 /// 就会凭空多出几十 MB 冷缓存；抽成进程级共享后，每个 `Engine` 只有几百字节的
 /// 会话态，且跨窗口切焦点直接命中热缓存（`cost_cache` 仅依赖静态 `ngram.bin`，纯函数）。
+/// 解码路径条目：`(代价, 已解码文本, 末词 val_id, 倒数第二词 val_id, 错拼来源)`。
+/// 后两个 val_id 是句首时为 u32::MAX 哨兵，供三元查询。
+type PathItem = (f32, String, u32, u32, Option<TypoTag>);
+
 struct Decoder {
     /// 每个输入位置上的 N 条最优路径。跨次重算复用，避免每次按键都重新分配。
-    /// 后两维是末词与倒数第二词的 val_id（句首为 u32::MAX 哨兵），供三元查询。
-    paths: Vec<Vec<(f32, String, u32, u32, Option<TypoTag>)>>,
+    paths: Vec<Vec<PathItem>>,
     /// 当前位置的出边缓冲，复用
     edges: Vec<Edge>,
     /// 词库查表结果缓冲，复用
@@ -121,6 +124,8 @@ impl Decoder {
         DECODER.get_or_init(|| Mutex::new(Decoder::new()))
     }
 
+    // 盒装 Vec 让极少用到的 origins 只占 8 字节，不把 Engine 撑大；保持现状。
+    #[allow(clippy::box_collection)]
     fn decode(
         &mut self,
         input: &str,
@@ -208,7 +213,7 @@ impl Decoder {
             } else {
                 t.clone()
             };
-            if cands.iter().any(|x| *x == text) {
+            if cands.contains(&text) {
                 continue;
             }
             cands.push(text);
@@ -239,7 +244,9 @@ impl Decoder {
         let rem = len - i;
 
         for l in 1..=rem.min(MAX_KEY) {
-            let Some(sub) = input.get(i..i + l) else { continue };
+            let Some(sub) = input.get(i..i + l) else {
+                continue;
+            };
             // 只有「整个输入就是一个完整音节」时才会走到放宽的 cap；其余情况
             // l 等于全长意味着多音节输入的最后一段，仍是 HITS。
             let cap = if l == len && i == 0 { hits_cap } else { HITS };
@@ -258,7 +265,9 @@ impl Decoder {
 
         // 简拼：每个音节只打首字母，"nh" -> 你好/南海
         for l in 2..=rem.min(6) {
-            let Some(sub) = input.get(i..i + l) else { continue };
+            let Some(sub) = input.get(i..i + l) else {
+                continue;
+            };
             dict::initials_into(sub, HITS, variant, &mut self.hits);
             for h in &self.hits {
                 self.edges.push(Edge {
@@ -341,32 +350,16 @@ impl Decoder {
                 match sp.bad {
                     // 整串都是合法音节：每个音节试一次等长的声母/韵母替换
                     None => fuzzy::for_each_variant_with_meta(
-                        sub,
-                        &syl,
-                        sp.n,
-                        &mut fbuf,
-                        &mut fbuf2,
-                        &mut push,
+                        sub, &syl, sp.n, &mut fbuf, &mut fbuf2, &mut push,
                     ),
                     // 坏尾不像任何音节：整段当拼写错去修
                     Some(bad) if !fuzzy::is_syllable_prefix(&sub[bad..]) => {
-                        fuzzy::for_each_repair_with_meta(
-                            sub,
-                            bad,
-                            &mut fbuf,
-                            &mut fbuf2,
-                            &mut push,
-                        )
+                        fuzzy::for_each_repair_with_meta(sub, bad, &mut fbuf, &mut fbuf2, &mut push)
                     }
                     // 坏尾是音节前缀（像是还在打），但并回上一音节后就不像了：
                     // 说明是上一音节打错，而不是正在输入（nihap -> ni|ha|p -> nihao）
                     Some(_) if sp.n > 0 => fuzzy::for_each_tail_repair_with_meta(
-                        sub,
-                        &syl,
-                        sp.n,
-                        &mut fbuf,
-                        &mut fbuf2,
-                        &mut push,
+                        sub, &syl, sp.n, &mut fbuf, &mut fbuf2, &mut push,
                     ),
                     _ => {}
                 }
@@ -394,6 +387,7 @@ pub struct Engine {
     /// 输出形态：简体（默认）/ 繁体
     pub variant: Variant,
     /// 与 cands 对齐的来源元数据；没有近似候选时为 None（零分配）。
+    #[allow(clippy::box_collection)]
     origins: Option<Box<Vec<Option<TypoTag>>>>,
 }
 
@@ -550,7 +544,7 @@ impl Engine {
             let mut slot = self.cands.len().min(EMOJI_SLOT);
 
             for s in crate::emoji::Keys::get().search(&self.input, EMOJI_CANDS) {
-                if self.cands.iter().any(|x| *x == s) {
+                if self.cands.contains(&s) {
                     continue;
                 }
                 self.cands.insert(slot, s);
@@ -562,6 +556,12 @@ impl Engine {
                 slot += 1;
             }
         }
+    }
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -598,8 +598,9 @@ fn word_cost(freq: u32) -> f32 {
 ///
 /// 先按代价剪枝再拼接文本：绝大多数 (路径, 边) 组合进不了前 6 名，
 /// 省掉这些拼接是热路径上最大的一笔开销。
+#[allow(clippy::too_many_arguments)]
 fn push_path(
-    list: &mut Vec<(f32, String, u32, u32, Option<TypoTag>)>,
+    list: &mut Vec<PathItem>,
     cap: usize,
     a: &str,
     b: &str,
@@ -804,7 +805,11 @@ mod tests {
             assert_eq!(top(input), want, "输入 {input}");
         }
         // 精确输入不受影响：模糊匹配只是追加带惩罚的边
-        for (input, want) in [("zhongguo", "中国"), ("shijian", "时间"), ("nanfang", "南方")] {
+        for (input, want) in [
+            ("zhongguo", "中国"),
+            ("shijian", "时间"),
+            ("nanfang", "南方"),
+        ] {
             assert_eq!(top(input), want, "精确输入 {input}");
         }
     }
@@ -958,7 +963,15 @@ mod tests {
     fn simplified_no_traditional() {
         crate::dict::init();
         let hant = "變學國說後髮幹麵裡臺灣龍鳳愛寶藏";
-        for input in ["biancheng", "toufa", "ganjing", "houlai", "taiwan", "xuexi", "shuofa"] {
+        for input in [
+            "biancheng",
+            "toufa",
+            "ganjing",
+            "houlai",
+            "taiwan",
+            "xuexi",
+            "shuofa",
+        ] {
             let c = all(input);
             assert!(!c.is_empty(), "{input} 无候选");
             for cand in &c {

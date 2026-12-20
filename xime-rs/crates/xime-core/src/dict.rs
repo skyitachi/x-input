@@ -45,7 +45,11 @@ impl Tables {
     fn parse() -> Tables {
         let raw = crate::data::dict();
         assert!(raw.len() > HDR, "词库文件被截断");
-        assert_eq!(&raw[0..8], MAGIC, "词库文件标记不匹配，请重新执行 make dict");
+        assert_eq!(
+            &raw[0..8],
+            MAGIC,
+            "词库文件标记不匹配，请重新执行 make dict"
+        );
 
         let wc = rd32(raw, 8) as usize;
         let bl = rd32(raw, 12) as usize;
@@ -265,7 +269,9 @@ fn load_user_dict(path: &str) -> Vec<UserWord> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((k, v)) = line.split_once('\t') else { continue };
+        let Some((k, v)) = line.split_once('\t') else {
+            continue;
+        };
         let (k, v) = (k.trim(), v.trim());
         if k.is_empty() || v.is_empty() || !k.bytes().all(|b| b.is_ascii_lowercase()) {
             continue;
@@ -273,7 +279,11 @@ fn load_user_dict(path: &str) -> Vec<UserWord> {
         // 词表在进程生命周期内不变，leak 成 'static 以统一候选串的生命周期
         let k: &'static str = Box::leak(k.to_string().into_boxed_str());
         let v: &'static str = Box::leak(v.to_string().into_boxed_str());
-        out.push(UserWord { key: k, val: v, freq: USER_FREQ });
+        out.push(UserWord {
+            key: k,
+            val: v,
+            freq: USER_FREQ,
+        });
     }
     out
 }
@@ -329,7 +339,13 @@ pub fn exact_into_static(p: &str, cap: usize, variant: Variant, out: &mut Vec<Hi
     exact_into_impl(p, cap, variant, out, false);
 }
 
-fn exact_into_impl(p: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>, with_key_boost: bool) {
+fn exact_into_impl(
+    p: &str,
+    cap: usize,
+    variant: Variant,
+    out: &mut Vec<Hit>,
+    with_key_boost: bool,
+) {
     out.clear();
     let t = tables();
     let plen = p.len();
@@ -363,12 +379,32 @@ fn exact_into_impl(p: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>, wi
     for u in users() {
         if u.key == p {
             // 用户词表由用户自己写，不做简繁分类
-            push_hit(out, cap, Hit { val: u.val, freq: u.freq, key_len: plen, keep: true, val_id: u32::MAX });
+            push_hit(
+                out,
+                cap,
+                Hit {
+                    val: u.val,
+                    freq: u.freq,
+                    key_len: plen,
+                    keep: true,
+                    val_id: u32::MAX,
+                },
+            );
         }
     }
     // 学习日志里的用户词（journal U/D 与回放结果）；词形是 intern 的 'static
     crate::learning::user_words_exact(p, |val, freq, key_len| {
-        push_hit(out, cap, Hit { val, freq, key_len, keep: true, val_id: u32::MAX });
+        push_hit(
+            out,
+            cap,
+            Hit {
+                val,
+                freq,
+                key_len,
+                keep: true,
+                val_id: u32::MAX,
+            },
+        );
     });
 }
 
@@ -408,11 +444,31 @@ pub fn prefix_into(p: &str, max_extra: usize, cap: usize, variant: Variant, out:
     for u in users() {
         let kl = u.key.len();
         if kl > p.len() && kl - p.len() <= max_extra && u.key.starts_with(p) {
-            push_hit(out, cap, Hit { val: u.val, freq: u.freq, key_len: kl, keep: true, val_id: u32::MAX });
+            push_hit(
+                out,
+                cap,
+                Hit {
+                    val: u.val,
+                    freq: u.freq,
+                    key_len: kl,
+                    keep: true,
+                    val_id: u32::MAX,
+                },
+            );
         }
     }
     crate::learning::user_words_prefix(p, max_extra, |val, freq, key_len| {
-        push_hit(out, cap, Hit { val, freq, key_len, keep: true, val_id: u32::MAX });
+        push_hit(
+            out,
+            cap,
+            Hit {
+                val,
+                freq,
+                key_len,
+                keep: true,
+                val_id: u32::MAX,
+            },
+        );
     });
 }
 
@@ -446,8 +502,6 @@ pub fn initials_into(s: &str, cap: usize, variant: Variant, out: &mut Vec<Hit>) 
         i += 1;
     }
 }
-
-
 
 #[cfg(test)]
 mod tests {
@@ -483,7 +537,10 @@ mod tests {
         let upgraded = hits.iter().find(|h| h.val == "本机").unwrap();
         assert_eq!(upgraded.freq, USER_FREQ);
         assert!(upgraded.freq > before_freq);
-        assert_eq!(upgraded.val_id, builtin.val_id, "必须保留内置词的有效 val_id");
+        assert_eq!(
+            upgraded.val_id, builtin.val_id,
+            "必须保留内置词的有效 val_id"
+        );
 
         // 更低权重不得重复插入或降级已有高权重。
         push_hit(

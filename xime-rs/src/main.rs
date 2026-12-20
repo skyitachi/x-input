@@ -12,8 +12,8 @@ mod x11_popup;
 
 // 核心引擎已迁入 xime-core；桥接回 crate 根，保持主包内既有 `crate::*` 引用零改动。
 pub(crate) use xime_core::{
-    app_mode, config, data, dict, emoji, emoji_vec, en, engine, font, keymap, learning, popup, render,
-    session, zh,
+    app_mode, config, data, dict, emoji, emoji_vec, en, engine, font, keymap, learning, popup,
+    render, session, zh,
 };
 
 // 底层 Wayland 模块已迁入 xime-wl；这里桥接回 crate 根，保持主包内既有
@@ -218,7 +218,9 @@ fn main() {
         }
         let cfg = config::Settings::load();
         if cfg.apps.is_empty() {
-            println!("  （[apps] 未配置规则；在 ~/.config/xime/config.ini 加 [apps] 段，如 konsole=en）");
+            println!(
+                "  （[apps] 未配置规则；在 ~/.config/xime/config.ini 加 [apps] 段，如 konsole=en）"
+            );
         } else {
             println!("  [apps] 规则：");
             for r in &cfg.apps {
@@ -242,7 +244,10 @@ fn main() {
         let probe = ["konsole", "workbuddy", "code", "code-insiders", "kate"];
         let hits: Vec<(&str, &str)> = probe
             .iter()
-            .filter_map(|p| cfg.app_default(p).map(|zh| (*p, if zh { "中文" } else { "英文" })))
+            .filter_map(|p| {
+                cfg.app_default(p)
+                    .map(|zh| (*p, if zh { "中文" } else { "英文" }))
+            })
             .collect();
         if !hits.is_empty() {
             println!("  自检（常见程序名命中情况）：");
@@ -560,11 +565,27 @@ mod main_tests {
         assert!(should_skip_wayland_env(None, None, None));
         assert!(should_skip_wayland_env(Some("   "), None, Some("KDE")));
         // GNOME / Unity：Mutter 不实现 zwp_input_method_v2
-        assert!(should_skip_wayland_env(Some("wayland-0"), None, Some("GNOME")));
-        assert!(should_skip_wayland_env(None, Some("5"), Some("ubuntu:GNOME")));
-        assert!(should_skip_wayland_env(Some("wayland-1"), None, Some("Unity")));
+        assert!(should_skip_wayland_env(
+            Some("wayland-0"),
+            None,
+            Some("GNOME")
+        ));
+        assert!(should_skip_wayland_env(
+            None,
+            Some("5"),
+            Some("ubuntu:GNOME")
+        ));
+        assert!(should_skip_wayland_env(
+            Some("wayland-1"),
+            None,
+            Some("Unity")
+        ));
         // 正常 Wayland 桌面
-        assert!(!should_skip_wayland_env(Some("wayland-0"), None, Some("KDE")));
+        assert!(!should_skip_wayland_env(
+            Some("wayland-0"),
+            None,
+            Some("KDE")
+        ));
         assert!(!should_skip_wayland_env(None, Some("5"), Some("Hyprland")));
         assert!(!should_skip_wayland_env(Some("wayland-0"), None, None));
     }

@@ -16,6 +16,9 @@
 //! 走哪套协议由服务名 `org.fcitx.Fcitx5` 是否被占用决定（见文档第十五节）。
 //!
 //! 协议实现依据 `docs/fcitx5-dbus-frontend.md`，并经 Phase 0/0.5 实测验证。
+// zbus 的 #[interface] 宏会为 D-Bus 方法生成带多个参数的包装函数，参数个数由协议决定，
+// 不是这里能精简的。
+#![allow(clippy::too_many_arguments)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,11 +30,11 @@ use zbus::Connection;
 
 use crate::en;
 use crate::engine::Engine;
-use crate::session::{
-    CtxInner, FCITX_LAYOUT_HORIZONTAL, Global, IM_EN, IM_ZH, Outcome, PAGE_SIZE, Snapshot, pick_engine,
-    pick_for, snapshot,
-};
 use crate::session::PopupSink;
+use crate::session::{
+    pick_engine, pick_for, snapshot, CtxInner, Global, Outcome, Snapshot, FCITX_LAYOUT_HORIZONTAL,
+    IM_EN, IM_ZH, PAGE_SIZE,
+};
 use crate::zh::Variant;
 
 const IM_PATH: &str = "/org/freedesktop/portal/inputmethod";
@@ -82,6 +85,12 @@ struct InputContext {
     apps_memory_stamp: AtomicU64,
     inner: Mutex<CtxInner>,
 }
+
+/// 自绘候选窗所需的句柄与客户区矩形 `(x, y, w, h)`。
+type DrawnHere = Option<(
+    std::sync::Arc<dyn crate::session::PopupSink>,
+    (i32, i32, i32, i32),
+)>;
 
 impl InputContext {
     fn new(
@@ -147,13 +156,13 @@ impl InputContext {
             Err(_) => return,
         };
         let memory = program.as_deref().and_then(crate::app_mode::get);
-        let new_override =
-            Self::resolve_override(program.as_deref(), &self.config, memory);
+        let new_override = Self::resolve_override(program.as_deref(), &self.config, memory);
 
         if let Ok(mut st) = self.inner.lock() {
             st.chinese_override = new_override;
             self.apps_gen.store(latest, Ordering::Release);
-            self.apps_memory_stamp.store(latest_memory, Ordering::Release);
+            self.apps_memory_stamp
+                .store(latest_memory, Ordering::Release);
         }
         if focused {
             self.global.set_active_override(new_override);
@@ -290,8 +299,10 @@ impl InputContext {
             st.cursor = Some((x, y, w, h));
         }
         self.global.remember_rect(Some((x, y, w, h)));
-        self.global
-            .log(&format!("ic{} 光标矩形 {}x{} @{x},{y} 缩放{scale}", self.id, w, h));
+        self.global.log(&format!(
+            "ic{} 光标矩形 {}x{} @{x},{y} 缩放{scale}",
+            self.id, w, h
+        ));
     }
 
     async fn set_supported_capability(&self, caps: u64) {
@@ -308,8 +319,10 @@ impl InputContext {
                 st.reset_all();
             }
         }
-        self.global
-            .log(&format!("ic{} 当前能力 {caps:#x} 敏感={sensitive}", self.id));
+        self.global.log(&format!(
+            "ic{} 当前能力 {caps:#x} 敏感={sensitive}",
+            self.id
+        ));
     }
 
     async fn set_surrounding_text(&self, text: String, cursor: u32, anchor: u32) {
@@ -374,8 +387,7 @@ impl InputContext {
             None
         };
 
-        let has_commit =
-            out.commit.as_deref().is_some_and(|s| !s.is_empty()) || leftover.is_some();
+        let has_commit = out.commit.as_deref().is_some_and(|s| !s.is_empty()) || leftover.is_some();
 
         // 顺序严格照 fcitx5：
         //   有提交时  UI(收候选窗) → CommitString → FormattedPreedit(空)
@@ -504,9 +516,7 @@ impl InputContext {
     }
 
     /// 自绘模式下：拿到了光标矩形和弹窗句柄，就由 xime 自己出窗
-    fn drawn_here(
-        &self,
-    ) -> Option<(std::sync::Arc<dyn crate::session::PopupSink>, (i32, i32, i32, i32))> {
+    fn drawn_here(&self) -> DrawnHere {
         let popup = self.global.popup()?;
         let rect = self.inner.lock().ok().and_then(|st| st.cursor)?;
         // fcitx5 的 `SetCursorRect` 给的是「相对应用客户区」的坐标，layer-shell
@@ -588,7 +598,11 @@ impl InputContext {
             .take(PAGE_SIZE)
             .map(|c| (c.clone(), String::new()))
             .collect();
-        let hint = if cands.is_empty() { 0 } else { FCITX_LAYOUT_HORIZONTAL };
+        let hint = if cands.is_empty() {
+            0
+        } else {
+            FCITX_LAYOUT_HORIZONTAL
+        };
         let _ = Self::update_client_side_ui(
             emitter,
             preedit,
@@ -640,7 +654,8 @@ struct InputMethod {
 }
 
 #[interface(name = "org.fcitx.Fcitx.InputMethod1")]
-impl InputMethod {    async fn create_input_context(
+impl InputMethod {
+    async fn create_input_context(
         &self,
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(connection)] _conn: &Connection,
@@ -873,7 +888,11 @@ fn install_popup(
 
     if matches!(backend, PopupBackend::Auto | PopupBackend::Layer) {
         if let Some(p) = crate::layer_popup::Popup::spawn(config.clone()) {
-            eprintln!("xime-dbus: 候选窗由 xime 自绘（后端 {}，配置 popup_backend={}）", p.backend(), backend.label());
+            eprintln!(
+                "xime-dbus: 候选窗由 xime 自绘（后端 {}，配置 popup_backend={}）",
+                p.backend(),
+                backend.label()
+            );
             global.set_popup(Some(std::sync::Arc::new(p)));
             return;
         }
@@ -982,10 +1001,13 @@ pub(crate) fn run_with_global(
         let conn = match zbus::connection::Builder::session()
             .name(svc.as_str())
             .serve_at(IM_PATH, im)
-            .serve_at(CONTROLLER_PATH, Controller {
-                global: global.clone(),
-                config: config.clone(),
-            })
+            .serve_at(
+                CONTROLLER_PATH,
+                Controller {
+                    global: global.clone(),
+                    config: config.clone(),
+                },
+            )
             .build()
             .await
         {
@@ -1058,9 +1080,7 @@ pub(crate) fn run_with_global(
                     std::process::exit(3);
                 }
                 // --both：绝不能 exit，否则同进程的 Wayland 前端会被一起杀掉。
-                eprintln!(
-                    "xime-dbus: 丢失服务名 {svc}，停止 DBus 线程（Wayland 前端继续运行）"
-                );
+                eprintln!("xime-dbus: 丢失服务名 {svc}，停止 DBus 线程（Wayland 前端继续运行）");
                 break;
             }
             let owner = args.name().as_str().to_string();
@@ -1130,11 +1150,7 @@ mod tests {
         store.replace_for_test(settings);
 
         assert_eq!(
-            InputContext::resolve_override(
-                Some("xime-test-nonexistent-app"),
-                &store,
-                Some(true)
-            ),
+            InputContext::resolve_override(Some("xime-test-nonexistent-app"), &store, Some(true)),
             Some(true),
             "用户记忆必须压过 [apps] 规则"
         );

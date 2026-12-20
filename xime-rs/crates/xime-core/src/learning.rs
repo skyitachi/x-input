@@ -5,9 +5,10 @@
 //!   `~/.local/state/xime/learning.tsv`）只追加事件，重新启动/压缩后靠 replay
 //!   重建内存里的选词统计、用户词和个人 bigram/trigram。
 //! - **事件类型**：
-//!   - `P ts key text`：选中候选上屏（key 是当时的拼音串，可空）
-//!   - `U ts key text weight`：用户词 upsert（来自 CLI 或以后的手动编辑）
-//!   - `D ts key text`：用户词删除（墓碑）
+//! - `P ts key text`：选中候选上屏（key 是当时的拼音串，可空）
+//! - `U ts key text weight`：用户词 upsert（来自 CLI 或以后的手动编辑）
+//! - `D ts key text`：用户词删除（墓碑）
+//!
 //!   压缩时会写入聚合快照行：`A` 选词统计、`B`/`T` 个人 bigram/trigram、
 //!   `Q` 连续选词对、`U` 当前仍有效的用户词。
 //! - **兼容**：首次初始化若没有 `learning.tsv` 但存在旧版 `history.tsv`，会自动
@@ -425,6 +426,7 @@ fn valid_suppress_input(input: &str) -> bool {
         && input.bytes().all(|b| b.is_ascii_lowercase())
 }
 
+#[derive(Default)]
 struct State {
     /// 文本 → 选中次数/最近时间（用于候选提频，与原 history 兼容）
     picks: HashMap<String, PickStat>,
@@ -446,23 +448,6 @@ struct State {
     earlier: Option<PickCtx>,
     /// 本进程启动/压缩后累计的选词事件数（触发压缩）
     events: usize,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        State {
-            picks: HashMap::new(),
-            key_picks: HashMap::new(),
-            user_words: HashMap::new(),
-            bigrams: HashMap::new(),
-            trigrams: HashMap::new(),
-            pairs: HashMap::new(),
-            typo: TypoState::default(),
-            last: None,
-            earlier: None,
-            events: 0,
-        }
-    }
 }
 
 static STORE: OnceLock<RwLock<State>> = OnceLock::new();
@@ -1075,7 +1060,13 @@ fn with_lock<T>(f: impl FnOnce() -> T) -> T {
     if let Some(d) = lockp.parent() {
         let _ = fs::create_dir_all(d);
     }
-    let Ok(file) = OpenOptions::new().create(true).write(true).open(&lockp) else {
+    // 锁文件只当 flock 的载体，内容无关；显式 truncate(false) 避免每次加锁清空它
+    let Ok(file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lockp)
+    else {
         return f();
     };
     let fd = file.as_raw_fd();
@@ -1103,12 +1094,10 @@ fn stamp_for_path(p: &Path) -> FileStamp {
 }
 
 fn current_file_stamp() -> FileStamp {
-    path()
-        .map(|p| stamp_for_path(&p))
-        .unwrap_or(FileStamp {
-            mtime: None,
-            len: 0,
-        })
+    path().map(|p| stamp_for_path(&p)).unwrap_or(FileStamp {
+        mtime: None,
+        len: 0,
+    })
 }
 
 fn record_file_stamp() {
@@ -1334,11 +1323,7 @@ pub fn record_pick_with_typo(key: &str, text: &str, typo: Option<TypoFeedback<'_
                 g.events = g.events.saturating_add(1);
             }
         }
-        (
-            g.events >= COMPACT_AT,
-            applied,
-            !g.key_picks.is_empty(),
-        )
+        (g.events >= COMPACT_AT, applied, !g.key_picks.is_empty())
     };
     HAS_KEY_PICKS.store(has_key_picks, Ordering::Relaxed);
     if applied {
@@ -1643,7 +1628,7 @@ pub fn apply_key_pick_boosts(key: &str, hits: &mut [crate::dict::Hit]) {
         }
     }
     if changed {
-        hits.sort_by(|a, b| b.freq.cmp(&a.freq));
+        hits.sort_by_key(|h| std::cmp::Reverse(h.freq));
     }
 }
 
@@ -1756,7 +1741,7 @@ fn rerank_with_origins_inner(
     let old_cost = std::mem::take(cost);
     let old_orig: Vec<Option<TypoTag>> = origins
         .as_deref()
-        .map(|slice| slice.iter().copied().collect())
+        .map(|slice| slice.to_vec())
         .unwrap_or_default();
     cands.reserve(old.len());
     cost.reserve(old_cost.len());
@@ -1770,7 +1755,7 @@ fn rerank_with_origins_inner(
             }
         }
     }
-    if let Some(slice) = origins.as_deref_mut() {
+    if let Some(slice) = origins {
         for (dst, src) in slice.iter_mut().zip(new_orig) {
             *dst = src;
         }
@@ -2135,14 +2120,16 @@ D\t4\tni\t妮
 
     #[test]
     fn personal_bigram_boosts_next_word_only_when_recent() {
-        let mut st = State::default();
-        st.last = Some(PickCtx {
-            key: "wo".into(),
-            text: "我".into(),
-            ts: NOW,
-            prev_pick_last: 0,
-            prev_key_last: 0,
-        });
+        let mut st = State {
+            last: Some(PickCtx {
+                key: "wo".into(),
+                text: "我".into(),
+                ts: NOW,
+                prev_pick_last: 0,
+                prev_key_last: 0,
+            }),
+            ..State::default()
+        };
         st.add_bigram("我", "想");
         let mut cands: Vec<String> = ["你", "想"].iter().map(|s| s.to_string()).collect();
         let mut cost = vec![1.0, 1.0];
@@ -2157,14 +2144,16 @@ D\t4\tni\t妮
 
     #[test]
     fn personal_trigram_boosts_expected_next_word() {
-        let mut st = State::default();
-        st.earlier = Some(PickCtx {
-            key: "wo".into(),
-            text: "我".into(),
-            ts: NOW - 1,
-            prev_pick_last: 0,
-            prev_key_last: 0,
-        });
+        let mut st = State {
+            earlier: Some(PickCtx {
+                key: "wo".into(),
+                text: "我".into(),
+                ts: NOW - 1,
+                prev_pick_last: 0,
+                prev_key_last: 0,
+            }),
+            ..State::default()
+        };
         st.last = Some(PickCtx {
             key: "xiang".into(),
             text: "想".into(),
@@ -2411,7 +2400,7 @@ D\t4\tni\t妮
         assert_eq!(st.picks["本机"].count, 1);
         assert_eq!(st.key_picks["benji"]["本机"].count, 1);
         assert!(
-            st.bigrams.get("本级").is_none(),
+            !st.bigrams.contains_key("本级"),
             "改选不得建立 本级 -> 本机 脏 bigram"
         );
         assert!(st.pairs.is_empty());
@@ -2489,18 +2478,10 @@ D\t4\tni\t妮
         // 基线：没有学习态时模糊路径对 zongguo -> 中国 的代价。
         let baseline_cost = {
             let e = engine_for("zongguo");
-            e.cands
-                .iter()
-                .position(|c| c == "中国")
-                .map(|i| e.cost[i])
+            e.cands.iter().position(|c| c == "中国").map(|i| e.cost[i])
         };
         let mut base_hits = Vec::new();
-        crate::dict::exact_into_static(
-            "zhongguo",
-            6,
-            crate::zh::Variant::Hans,
-            &mut base_hits,
-        );
+        crate::dict::exact_into_static("zhongguo", 6, crate::zh::Variant::Hans, &mut base_hits);
         let base_zhongguo = *base_hits
             .iter()
             .find(|h| h.val == "中国")
@@ -2514,13 +2495,7 @@ D\t4\tni\t妮
         // 人为构造高按-key 权重：模糊/错拼路径不得吃到这份加成。
         st.key_picks.insert(
             "zhongguo".to_string(),
-            HashMap::from([(
-                "中国".to_string(),
-                PickStat {
-                    count: 10,
-                    last: t,
-                },
-            )]),
+            HashMap::from([("中国".to_string(), PickStat { count: 10, last: t })]),
         );
         let store = STORE.get_or_init(|| RwLock::new(State::default()));
         *store.write().unwrap_or_else(|e| e.into_inner()) = st;
@@ -2534,12 +2509,7 @@ D\t4\tni\t妮
         assert!(lit_zhongguo.freq > base_zhongguo.freq);
         assert_eq!(lit_zhongguo.val_id, base_zhongguo.val_id);
         let mut static_hits = Vec::new();
-        crate::dict::exact_into_static(
-            "zhongguo",
-            6,
-            crate::zh::Variant::Hans,
-            &mut static_hits,
-        );
+        crate::dict::exact_into_static("zhongguo", 6, crate::zh::Variant::Hans, &mut static_hits);
         let static_zhongguo = static_hits.iter().find(|h| h.val == "中国").unwrap();
         assert_eq!(
             static_zhongguo.freq, base_zhongguo.freq,
@@ -2547,10 +2517,7 @@ D\t4\tni\t妮
         );
         let after_cost = {
             let e = engine_for("zongguo");
-            e.cands
-                .iter()
-                .position(|c| c == "中国")
-                .map(|i| e.cost[i])
+            e.cands.iter().position(|c| c == "中国").map(|i| e.cost[i])
         };
         match (baseline_cost, after_cost) {
             (Some(a), Some(b)) => assert!(
@@ -2596,14 +2563,7 @@ D\t4\tni\t妮
         );
         let mut cands = vec!["我们一会".into(), "我们也会".into()];
         let mut cost = vec![5.0, 5.1];
-        rerank_with_origins_inner(
-            &st,
-            "womenyihui",
-            &mut cands,
-            &mut cost,
-            None,
-            NOW,
-        );
+        rerank_with_origins_inner(&st, "womenyihui", &mut cands, &mut cost, None, NOW);
         assert_eq!(cands[0], "我们也会", "多词整句应保留全局 picks 重排");
         let expected = 5.1_f32 - boost_of(4, NOW, NOW);
         assert!((cost[0] - expected).abs() < 1e-5, "cost={:?}", cost);

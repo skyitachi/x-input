@@ -106,10 +106,7 @@ mod tests {
 
     #[test]
     fn im_state_stamp_changes_on_write_and_clear() {
-        let dir = std::env::temp_dir().join(format!(
-            "xime-im-state-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("xime-im-state-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("xime-im-state");

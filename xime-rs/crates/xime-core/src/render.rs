@@ -42,7 +42,11 @@ fn blend_into(dst: &mut u32, src_pm: u32, ga: u32) {
 
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Canvas {
-        Canvas { px: vec![0; (w.max(1) * h.max(1)) as usize], w: w.max(1), h: h.max(1) }
+        Canvas {
+            px: vec![0; (w.max(1) * h.max(1)) as usize],
+            w: w.max(1),
+            h: h.max(1),
+        }
     }
 
     pub fn clear(&mut self, color: u32) {
@@ -150,7 +154,7 @@ impl Canvas {
             if let Some((cell, adv)) = e.lookup(cp) {
                 if let Some(r) = crate::emoji_vec::render(cp, EMOJI_BOX) {
                     let ox = cursor + (adv as i32 - r.w) / 2;
-                    let oy = y_top + (e.cell as i32 - r.w) / 2;
+                    let oy = y_top + (e.cell - r.w) / 2;
                     for gy in 0..r.w {
                         let py = oy + gy;
                         if py < 0 || py >= self.h {
@@ -252,7 +256,11 @@ impl Canvas {
         for y in (0..self.h).rev() {
             for x in 0..self.w {
                 let p = self.px[(y * self.w + x) as usize];
-                f.write_all(&[(p & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, ((p >> 16) & 0xFF) as u8])?;
+                f.write_all(&[
+                    (p & 0xFF) as u8,
+                    ((p >> 8) & 0xFF) as u8,
+                    ((p >> 16) & 0xFF) as u8,
+                ])?;
             }
             for _ in 0..pad {
                 f.write_all(&[0])?;
@@ -313,7 +321,11 @@ mod tests {
         c.text(26, 6, "😀", argb(255, 0, 0, 0));
         let d = ink_centre(&c, 2, 26);
         let e = ink_centre(&c, 26, 60);
-        assert!((d - e).abs() <= 2.0, "emoji 与数字的竖直中位线差 {} px", d - e);
+        assert!(
+            (d - e).abs() <= 2.0,
+            "emoji 与数字的竖直中位线差 {} px",
+            d - e
+        );
     }
 
     #[test]

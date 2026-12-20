@@ -24,14 +24,14 @@ use std::thread;
 use std::time::Duration;
 
 use x11rb::connection::{Connection, RequestConnection};
-use x11rb::wrapper::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ColormapAlloc, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
     EventMask, Gcontext, ImageFormat, ImageOrder, PropMode, Screen, StackMode, VisualClass,
     Visualid, Window, WindowClass,
 };
-use x11rb::rust_connection::RustConnection;
 use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::config::{self, ConfigStore};
 use crate::popup::{self, CandidateFrame, Mode, ShadowInsets, Style};
@@ -105,7 +105,10 @@ impl Popup {
 
     /// 显示一帧统一候选/提示帧。
     pub fn show_frame(&self, rect: (i32, i32, i32, i32), frame: &CandidateFrame) {
-        let _ = self.tx.send(Cmd::Show { rect, frame: frame.clone() });
+        let _ = self.tx.send(Cmd::Show {
+            rect,
+            frame: frame.clone(),
+        });
     }
 
     /// 兼容旧探针/调用方的候选显示入口。
@@ -159,17 +162,19 @@ struct Win {
 impl Win {
     fn new(config: Arc<ConfigStore>) -> Result<Win, String> {
         let style = config.style();
-        let (conn, screen_num) =
-            x11rb::connect(None).map_err(|e| format!("连不上 X11: {e}"))?;
+        let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("连不上 X11: {e}"))?;
         let setup = conn.setup();
         // 像素按 u32 直接投递，要求服务器是低位字节序（x86 / arm64 都满足）
         if setup.image_byte_order != ImageOrder::LSB_FIRST {
             return Err("X 服务器是大端序，暂不支持".into());
         }
         let screen: &Screen = &setup.roots[screen_num];
-        let (screen_w, screen_h) = (screen.width_in_pixels as i32, screen.height_in_pixels as i32);
-        let (depth, visual) = pick_visual(screen)
-            .ok_or("找不到 depth 32 的 ARGB visual（没有合成器？）")?;
+        let (screen_w, screen_h) = (
+            screen.width_in_pixels as i32,
+            screen.height_in_pixels as i32,
+        );
+        let (depth, visual) =
+            pick_visual(screen).ok_or("找不到 depth 32 的 ARGB visual（没有合成器？）")?;
 
         let cmap = conn.generate_id().map_err(|e| e.to_string())?;
         conn.create_colormap(ColormapAlloc::NONE, cmap, screen.root, visual)
@@ -291,11 +296,7 @@ impl Win {
         }
     }
 
-    fn show(
-        &mut self,
-        rect: (i32, i32, i32, i32),
-        frame: CandidateFrame,
-    ) -> Result<(), String> {
+    fn show(&mut self, rect: (i32, i32, i32, i32), frame: CandidateFrame) -> Result<(), String> {
         if frame.cands.is_empty() {
             return self.hide();
         }
@@ -353,8 +354,7 @@ impl Win {
                     while rw > max_w && n > 1 && n > shown.selected + 1 {
                         n -= 1;
                         shown.cands.truncate(n);
-                        let Some((w2, h2, p2, s2)) =
-                            ui.render_frame(&shown, self.scale, &style)
+                        let Some((w2, h2, p2, s2)) = ui.render_frame(&shown, self.scale, &style)
                         else {
                             return self.hide();
                         };
@@ -425,7 +425,9 @@ impl Win {
 
     fn hide(&mut self) -> Result<(), String> {
         if self.mapped {
-            self.conn.unmap_window(self.win).map_err(|e| e.to_string())?;
+            self.conn
+                .unmap_window(self.win)
+                .map_err(|e| e.to_string())?;
             self.conn.flush().map_err(|e| e.to_string())?;
             self.mapped = false;
         }
@@ -453,10 +455,7 @@ impl Win {
         }
         let row_bytes = w as usize * 4;
         let all: &[u8] = unsafe {
-            std::slice::from_raw_parts(
-                self.pixels.as_ptr() as *const u8,
-                self.pixels.len() * 4,
-            )
+            std::slice::from_raw_parts(self.pixels.as_ptr() as *const u8, self.pixels.len() * 4)
         };
         let budget = self.conn.maximum_request_bytes().saturating_sub(64);
         let rows_per = (budget / row_bytes.max(1)).max(1);

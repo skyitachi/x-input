@@ -86,7 +86,12 @@ pub struct ShadowInsets {
 }
 
 impl ShadowInsets {
-    pub const ZERO: ShadowInsets = ShadowInsets { left: 0, top: 0, right: 0, bottom: 0 };
+    pub const ZERO: ShadowInsets = ShadowInsets {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
 }
 
 /// 统一渲染帧：候选窗与切换提示共用同一套字段，贯通所有前端。
@@ -259,7 +264,10 @@ pub fn measure(c: &Canvas, cands: &[String], style: &Style) -> (i32, i32) {
             for (i, cand) in cands.iter().enumerate() {
                 item_w = item_w.max(c.text_width(&label(i, cand, true)) + m.item_pad_x * 2);
             }
-            (item_w + m.pad_x * 2, n * rh + (n - 1) * m.row_gap + m.pad_y * 2)
+            (
+                item_w + m.pad_x * 2,
+                n * rh + (n - 1) * m.row_gap + m.pad_y * 2,
+            )
         }
         Layout::Grid => {
             let cols = (style.cols.max(1) as i32).min(n);
@@ -345,7 +353,14 @@ pub fn paint(c: &mut Canvas, cands: &[String], style: &Style, mode: Mode) {
     }
 
     // 选中项用 sel_bg 圆角高亮块；序号与正文分别走 number / text 色槽
-    let item = |c: &mut Canvas, x: i32, y: i32, w: i32, idx: usize, cand: &str, with_dot: bool, sel: bool| {
+    let item = |c: &mut Canvas,
+                x: i32,
+                y: i32,
+                w: i32,
+                idx: usize,
+                cand: &str,
+                with_dot: bool,
+                sel: bool| {
         if sel {
             c.round_rect(
                 x,
@@ -408,11 +423,23 @@ mod tests {
     use super::*;
 
     fn cands() -> Vec<String> {
-        vec!["你好".into(), "你号".into(), "呢好".into(), "妮好".into(), "泥壕".into(), "拟好".into()]
+        vec![
+            "你好".into(),
+            "你号".into(),
+            "呢好".into(),
+            "妮好".into(),
+            "泥壕".into(),
+            "拟好".into(),
+        ]
     }
 
     fn style(layout: Layout) -> Style {
-        Style { layout, cols: 3, dark: false, ..Style::default() }
+        Style {
+            layout,
+            cols: 3,
+            dark: false,
+            ..Style::default()
+        }
     }
 
     #[test]
@@ -454,10 +481,24 @@ mod tests {
     fn grid_cols_bounded_by_candidates() {
         let c = Canvas::new(1, 1);
         let two = vec!["你好".to_string(), "你号".to_string()];
-        let s = Style { layout: Layout::Grid, cols: 5, dark: false, ..Style::default() };
+        let s = Style {
+            layout: Layout::Grid,
+            cols: 5,
+            dark: false,
+            ..Style::default()
+        };
         let (w, h) = measure(&c, &two, &s);
         // 只有 2 条时候选集不该按 5 列撑宽
-        let (w2, _) = measure(&c, &two, &Style { layout: Layout::Grid, cols: 2, dark: false, ..Style::default() });
+        let (w2, _) = measure(
+            &c,
+            &two,
+            &Style {
+                layout: Layout::Grid,
+                cols: 2,
+                dark: false,
+                ..Style::default()
+            },
+        );
         assert_eq!(w, w2);
         assert_eq!(h, c.line_height() + s.theme.metrics.pad_y * 2);
     }
@@ -477,7 +518,12 @@ mod tests {
     fn draw_within_bounds_and_reusable() {
         for layout in [Layout::Horizontal, Layout::Vertical, Layout::Grid] {
             for dark in [false, true] {
-                let s = Style { layout, cols: 3, dark, ..Style::default() };
+                let s = Style {
+                    layout,
+                    cols: 3,
+                    dark,
+                    ..Style::default()
+                };
                 let v = cands();
                 let probe = Canvas::new(1, 1);
                 let (w, h) = measure(&probe, &v, &s);
@@ -510,9 +556,36 @@ mod tests {
     fn visible_count_varies_by_shape() {
         assert_eq!(style(Layout::Horizontal).max_items(), 6);
         assert_eq!(style(Layout::Vertical).max_items(), 9);
-        assert_eq!(Style { layout: Layout::Grid, cols: 3, dark: false, ..Style::default() }.max_items(), 9);
-        assert_eq!(Style { layout: Layout::Grid, cols: 9, dark: false, ..Style::default() }.max_items(), 9);
-        assert_eq!(Style { layout: Layout::Grid, cols: 2, dark: false, ..Style::default() }.max_items(), 6);
+        assert_eq!(
+            Style {
+                layout: Layout::Grid,
+                cols: 3,
+                dark: false,
+                ..Style::default()
+            }
+            .max_items(),
+            9
+        );
+        assert_eq!(
+            Style {
+                layout: Layout::Grid,
+                cols: 9,
+                dark: false,
+                ..Style::default()
+            }
+            .max_items(),
+            9
+        );
+        assert_eq!(
+            Style {
+                layout: Layout::Grid,
+                cols: 2,
+                dark: false,
+                ..Style::default()
+            }
+            .max_items(),
+            6
+        );
     }
 
     #[test]

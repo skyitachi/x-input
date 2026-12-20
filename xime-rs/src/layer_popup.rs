@@ -135,7 +135,10 @@ impl Popup {
 
     /// 显示一帧统一候选/提示帧。
     pub fn show_frame(&self, rect: (i32, i32, i32, i32), frame: &CandidateFrame) {
-        let _ = self.tx.send(Cmd::Show { rect, frame: frame.clone() });
+        let _ = self.tx.send(Cmd::Show {
+            rect,
+            frame: frame.clone(),
+        });
     }
 
     /// 兼容旧探针/调用方的候选显示入口。
@@ -316,8 +319,15 @@ impl Win {
             proto::IFACE_COMPOSITOR => {
                 self.comp_ver = version.min(4);
                 self.comp = self.conn.alloc_id();
-                proto::bind(&mut self.conn, self.reg, name, &iface, self.comp_ver, self.comp)
-                    .map_err(e)?;
+                proto::bind(
+                    &mut self.conn,
+                    self.reg,
+                    name,
+                    &iface,
+                    self.comp_ver,
+                    self.comp,
+                )
+                .map_err(e)?;
             }
             proto::IFACE_SHM => {
                 self.shm_global = self.conn.alloc_id();
@@ -327,15 +337,29 @@ impl Win {
             proto::IFACE_LAYER_SHELL => {
                 self.shell = self.conn.alloc_id();
                 // v2 起有 set_layer，v4 是 wlroots 目前的稳定上限；用不上更新版本的特性
-                proto::bind(&mut self.conn, self.reg, name, &iface, version.min(4), self.shell)
-                    .map_err(e)?;
+                proto::bind(
+                    &mut self.conn,
+                    self.reg,
+                    name,
+                    &iface,
+                    version.min(4),
+                    self.shell,
+                )
+                .map_err(e)?;
             }
             proto::IFACE_OUTPUT => {
                 // 位置换算需要 geometry(0) 与 mode(1)；scale(3) 用来决定渲染倍数
                 let id = self.conn.alloc_id();
                 proto::bind(&mut self.conn, self.reg, name, &iface, version.min(4), id)
                     .map_err(e)?;
-                self.outputs.push(Output { id, x: 0, y: 0, w: 0, h: 0, scale: 1 });
+                self.outputs.push(Output {
+                    id,
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                    scale: 1,
+                });
             }
             _ => {}
         }
@@ -516,7 +540,16 @@ impl Win {
         y = wy.clamp(0, (out.h - lh).max(0));
 
         self.ensure_surface(out_idx, lw, lh)?;
-        self.pending = Some(Frame { x, y, lw, lh, pw, ph, scale, pixels });
+        self.pending = Some(Frame {
+            x,
+            y,
+            lw,
+            lh,
+            pw,
+            ph,
+            scale,
+            pixels,
+        });
         self.flush()
     }
 
@@ -649,11 +682,7 @@ impl Win {
     }
 
     /// 画一帧，返回（物理宽、物理高、ARGB8888 像素、阴影逻辑留白）
-    fn render(
-        &mut self,
-        frame: &CandidateFrame,
-        scale: i32,
-    ) -> (i32, i32, Vec<u32>, ShadowInsets) {
+    fn render(&mut self, frame: &CandidateFrame, scale: i32) -> (i32, i32, Vec<u32>, ShadowInsets) {
         self.config.maybe_reload();
         let style = self.config.style();
         if let Some(ui) = self.ui.as_ref() {
@@ -728,7 +757,8 @@ impl Win {
         proto::layer_set_exclusive_zone(&mut self.conn, ls, -1).map_err(|e| e.to_string())?;
         proto::layer_set_keyboard(&mut self.conn, ls, proto::KEYBOARD_NONE)
             .map_err(|e| e.to_string())?;
-        proto::layer_set_size(&mut self.conn, ls, lw as u32, lh as u32).map_err(|e| e.to_string())?;
+        proto::layer_set_size(&mut self.conn, ls, lw as u32, lh as u32)
+            .map_err(|e| e.to_string())?;
         proto::layer_set_margin(&mut self.conn, ls, 0, 0, 0, 0).map_err(|e| e.to_string())?;
         // 首次提交（不带缓冲）→ 合成器回 configure，之后才能挂缓冲
         proto::surface_commit(&mut self.conn, surf).map_err(|e| e.to_string())?;
@@ -741,5 +771,4 @@ impl Win {
         self.configured = false;
         Ok(())
     }
-
 }

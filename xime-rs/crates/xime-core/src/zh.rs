@@ -79,7 +79,11 @@ impl Zh {
     fn parse() -> Zh {
         let raw = crate::data::zh();
         assert!(raw.len() > HDR, "简繁数据被截断");
-        assert_eq!(&raw[0..8], MAGIC, "简繁数据标记不匹配，请重新执行 scripts/gen-zh.py");
+        assert_eq!(
+            &raw[0..8],
+            MAGIC,
+            "简繁数据标记不匹配，请重新执行 scripts/gen-zh.py"
+        );
 
         let n_cmap = rd32(raw, 8) as usize;
         let n_ph = rd32(raw, 12) as usize;
@@ -113,7 +117,16 @@ impl Zh {
             max_phrase = max_phrase.max(s.chars().count());
         }
 
-        Zh { cmap, phrase, trad, mongrel, blob, n_words, max_phrase, starts }
+        Zh {
+            cmap,
+            phrase,
+            trad,
+            mongrel,
+            blob,
+            n_words,
+            max_phrase,
+            starts,
+        }
     }
 
     #[inline]
@@ -157,7 +170,10 @@ impl Zh {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => {
-                    return Some(cstr_at(self.blob, rd32(self.phrase, mid * PAIR + 4) as usize))
+                    return Some(cstr_at(
+                        self.blob,
+                        rd32(self.phrase, mid * PAIR + 4) as usize,
+                    ))
                 }
             }
         }
@@ -175,7 +191,8 @@ impl Zh {
 
     #[inline]
     fn any_needed(&self, s: &str) -> bool {
-        s.chars().any(|c| self.char_map(c).is_some() || self.starts_phrase(c))
+        s.chars()
+            .any(|c| self.char_map(c).is_some() || self.starts_phrase(c))
     }
 }
 
@@ -312,7 +329,10 @@ mod tests {
             }
             // 繁体模式只会隐藏得比简体模式少（非规范写法两边都隐藏）
             if keep_entry(i, Variant::Hans) {
-                assert!(keep_entry(i, Variant::Hant), "简体可见的条目繁体也应可见: {i}");
+                assert!(
+                    keep_entry(i, Variant::Hant),
+                    "简体可见的条目繁体也应可见: {i}"
+                );
             }
         }
         assert_eq!(hidden, nw - visible(Variant::Hans), "隐藏计数不一致");

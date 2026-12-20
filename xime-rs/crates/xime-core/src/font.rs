@@ -33,7 +33,11 @@ impl Atlas {
     fn parse() -> Atlas {
         let raw = crate::data::atlas();
         assert!(raw.len() > HDR, "图集文件被截断");
-        assert_eq!(&raw[0..8], MAGIC, "图集文件标记不匹配，请重新执行 make font");
+        assert_eq!(
+            &raw[0..8],
+            MAGIC,
+            "图集文件标记不匹配，请重新执行 make font"
+        );
 
         let cell_w = rd32(raw, 8) as i32;
         let cell_h = rd32(raw, 12) as i32;

@@ -136,7 +136,11 @@ pub fn omarchy_metrics() -> Metrics {
 }
 
 fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
-    let f = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round().clamp(0.0, 255.0) as u8;
+    let f = |x: u8, y: u8| {
+        (x as f32 * (1.0 - t) + y as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
 }
 
@@ -299,8 +303,12 @@ impl Theme {
     pub fn from_fcitx(ini: &Ini, name: &str) -> Theme {
         let bg = ini.color("InputPanel/Background", "Color", Theme::light().colors.bg);
         // fcitx 没有「深色主题」标记键，用背景亮度判断（BT.601 luma）
-        let luma = ((77 * ((bg >> 16) & 0xFF) + 150 * ((bg >> 8) & 0xFF) + 29 * (bg & 0xFF)) >> 8) as u32;
-        let mut th = if luma < 128 { Theme::dark() } else { Theme::light() };
+        let luma = (77 * ((bg >> 16) & 0xFF) + 150 * ((bg >> 8) & 0xFF) + 29 * (bg & 0xFF)) >> 8;
+        let mut th = if luma < 128 {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
 
         th.name = name.to_string();
         th.dark = luma < 128;
@@ -353,7 +361,10 @@ impl Theme {
 
     /// 从 xime 自己的配置格式映射
     pub fn from_xime(ini: &Ini, name: &str) -> Theme {
-        let dark = ini.get("xime", "dark").and_then(parse_bool_loose).unwrap_or(false);
+        let dark = ini
+            .get("xime", "dark")
+            .and_then(parse_bool_loose)
+            .unwrap_or(false);
         let mut th = if dark { Theme::dark() } else { Theme::light() };
         th.name = name.to_string();
         th.colors = apply_colors_ini(ini, th.colors);
@@ -394,7 +405,9 @@ impl Ini {
                 if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
                     v = &v[1..v.len() - 1];
                 }
-                map.entry(section.clone()).or_default().insert(k.to_string(), v.to_string());
+                map.entry(section.clone())
+                    .or_default()
+                    .insert(k.to_string(), v.to_string());
             }
         }
         Ini { map }
@@ -405,15 +418,22 @@ impl Ini {
     }
 
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
-        self.map.get(&section.to_ascii_lowercase())?.get(key).map(|s| s.as_str())
+        self.map
+            .get(&section.to_ascii_lowercase())?
+            .get(key)
+            .map(|s| s.as_str())
     }
 
     pub fn i32(&self, section: &str, key: &str, default: i32) -> i32 {
-        self.get(section, key).and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+        self.get(section, key)
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
     }
 
     pub fn color(&self, section: &str, key: &str, default: u32) -> u32 {
-        self.get(section, key).and_then(parse_color).unwrap_or(default)
+        self.get(section, key)
+            .and_then(parse_color)
+            .unwrap_or(default)
     }
 
     /// 有 `[InputPanel]` 段就是 fcitx 主题
@@ -437,8 +457,18 @@ pub fn parse_color(s: &str) -> Option<u32> {
             (n(1)? * 17) as u8,
             (n(2)? * 17) as u8,
         )),
-        6 => Some(crate::render::argb(255, b(0)? as u8, b(2)? as u8, b(4)? as u8)),
-        8 => Some(crate::render::argb(b(0)? as u8, b(2)? as u8, b(4)? as u8, b(6)? as u8)),
+        6 => Some(crate::render::argb(
+            255,
+            b(0)? as u8,
+            b(2)? as u8,
+            b(4)? as u8,
+        )),
+        8 => Some(crate::render::argb(
+            b(0)? as u8,
+            b(2)? as u8,
+            b(4)? as u8,
+            b(6)? as u8,
+        )),
         _ => None,
     }
 }
@@ -556,7 +586,11 @@ fn apply_metrics_ini(ini: &Ini, m: &mut Metrics) {
     m.border_w = ini.i32("metrics", "border_width", d.border_w);
     // 字号优先读 [xime]（设置页写回的位置），兼容旧配置写在 [metrics]。
     m.font_size = ini
-        .i32("xime", "font_size", ini.i32("metrics", "font_size", d.font_size))
+        .i32(
+            "xime",
+            "font_size",
+            ini.i32("metrics", "font_size", d.font_size),
+        )
         .clamp(10, 28);
     m.opacity = ini
         .i32("metrics", "opacity", d.opacity as i32)
@@ -734,13 +768,17 @@ fn load_omarchy_current_theme() -> Option<Theme> {
 }
 
 fn is_kde_desktop() -> bool {
-    ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .any(|v| {
-            let lc = v.to_ascii_lowercase();
-            lc.contains("kde") || lc.contains("plasma")
-        })
+    [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ]
+    .iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .any(|v| {
+        let lc = v.to_ascii_lowercase();
+        lc.contains("kde") || lc.contains("plasma")
+    })
 }
 
 fn is_omarchy_desktop() -> bool {
@@ -749,10 +787,14 @@ fn is_omarchy_desktop() -> bool {
             return true;
         }
     }
-    ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .any(|v| v.to_ascii_lowercase().contains("hyprland"))
+    [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ]
+    .iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .any(|v| v.to_ascii_lowercase().contains("hyprland"))
 }
 
 fn kdeglobals_dark() -> Option<bool> {
@@ -802,12 +844,7 @@ fn gtk_settings_dark() -> Option<bool> {
     None
 }
 
-fn resolve_dark_choice<G, K, T>(
-    override_value: Option<&str>,
-    gnome: G,
-    kde: K,
-    gtk: T,
-) -> bool
+fn resolve_dark_choice<G, K, T>(override_value: Option<&str>, gnome: G, kde: K, gtk: T) -> bool
 where
     G: FnOnce() -> Option<bool>,
     K: FnOnce() -> Option<bool>,
@@ -889,7 +926,9 @@ pub fn find_fcitx(name: &str) -> Option<PathBuf> {
 pub fn list_fcitx() -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     for dir in fcitx_dirs() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         let mut items: Vec<_> = rd.filter_map(|e| e.ok()).collect();
         items.sort_by_key(|e| e.file_name());
         for e in items {
@@ -909,7 +948,7 @@ pub fn list_fcitx() -> Vec<(String, PathBuf)> {
 /// 把内部预乘颜色还原成 `#RRGGBB` / `#AARRGGBB`（打印用）
 pub fn to_hex(c: u32) -> String {
     let a = (c >> 24) & 0xFF;
-    let un = |v: u32| if a == 0 { 0 } else { (v * 255 / a).min(255) };
+    let un = |v: u32| (v * 255).checked_div(a).unwrap_or(0).min(255);
     let (r, g, b) = (un((c >> 16) & 0xFF), un((c >> 8) & 0xFF), un(c & 0xFF));
     if a == 255 {
         format!("#{r:02x}{g:02x}{b:02x}")
@@ -954,7 +993,9 @@ pub fn resolve_theme(spec: &str) -> Option<Theme> {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "theme".into())
         } else {
-            p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+            p.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
         };
         return Some(if ini.is_fcitx() {
             Theme::from_fcitx(&ini, &name)
@@ -1118,7 +1159,11 @@ impl Settings {
         }
         if let Some(v) = ini.get("xime", "theme") {
             // 相对名按配置文件所在目录找，便于把主题和配置放在一起
-            let cand = if v.contains('/') { PathBuf::from(v) } else { base.join(v) };
+            let cand = if v.contains('/') {
+                PathBuf::from(v)
+            } else {
+                base.join(v)
+            };
             if let Some(t) = resolve_theme(cand.to_str().unwrap_or(v)) {
                 self.theme = t;
             } else if let Some(t) = resolve_theme(v) {
@@ -1317,7 +1362,12 @@ impl ConfigStore {
     /// 真实启动入口：从磁盘加载初始配置并记录指纹。
     pub fn load(overrides: CliOverrides) -> Arc<ConfigStore> {
         let settings = Settings::load();
-        Self::build(settings, overrides, Box::new(Settings::load), Box::new(stamp))
+        Self::build(
+            settings,
+            overrides,
+            Box::new(Settings::load),
+            Box::new(stamp),
+        )
     }
 
     /// 测试入口：不读宿主配置文件。`replace_for_test()` 可继续驱动内存变更。
@@ -1350,7 +1400,10 @@ impl ConfigStore {
         let style = style_from(&settings, &overrides);
         let stamp = stamper();
         Arc::new(ConfigStore {
-            gate: Mutex::new(ReloadGate { checked_at: None, stamp }),
+            gate: Mutex::new(ReloadGate {
+                checked_at: None,
+                stamp,
+            }),
             reload_io: Mutex::new(()),
             generation: AtomicU64::new(1),
             apps_generation: AtomicU64::new(1),
@@ -1431,7 +1484,8 @@ impl ConfigStore {
                 };
                 self.generation.store(generation, Ordering::Release);
                 if apps_changed {
-                    self.apps_generation.store(apps_generation, Ordering::Release);
+                    self.apps_generation
+                        .store(apps_generation, Ordering::Release);
                 }
                 (true, backend_changed, generation)
             } else {
@@ -1502,10 +1556,19 @@ mod tests {
 
     #[test]
     fn color_three_formats() {
-        assert_eq!(parse_color("#fff"), Some(crate::render::argb(255, 255, 255, 255)));
-        assert_eq!(parse_color("#1a1b26"), Some(crate::render::argb(255, 26, 27, 38)));
+        assert_eq!(
+            parse_color("#fff"),
+            Some(crate::render::argb(255, 255, 255, 255))
+        );
+        assert_eq!(
+            parse_color("#1a1b26"),
+            Some(crate::render::argb(255, 26, 27, 38))
+        );
         // #AARRGGBB：alpha 在前
-        assert_eq!(parse_color("#801a1b26"), Some(crate::render::argb(128, 26, 27, 38)));
+        assert_eq!(
+            parse_color("#801a1b26"),
+            Some(crate::render::argb(128, 26, 27, 38))
+        );
         assert_eq!(parse_color("zzz"), None);
         assert_eq!(parse_color("#12345"), None);
     }
@@ -1538,7 +1601,10 @@ mod tests {
         let t = Theme::from_fcitx(&ini, "omarchy");
         assert_eq!(t.colors.text, crate::render::argb(255, 0xa9, 0xb1, 0xd6));
         assert_eq!(t.colors.accent, crate::render::argb(255, 0x7a, 0xa2, 0xf7));
-        assert_eq!(t.colors.sel_text, crate::render::argb(255, 0x1a, 0x1b, 0x26));
+        assert_eq!(
+            t.colors.sel_text,
+            crate::render::argb(255, 0x1a, 0x1b, 0x26)
+        );
         // 内边距是 ContentMargin + Background/Margin 叠加
         assert_eq!(t.metrics.pad_x, 8);
         assert_eq!(t.metrics.pad_y, 8);
@@ -1598,7 +1664,11 @@ mod tests {
         let mut s = Settings::default();
         s.apply(&ini, Path::new("."));
         for program in ["wps", "wpsoffice", "/usr/bin/wps", "et", "wpp", "wpspdf"] {
-            assert_eq!(s.app_default(program), Some(true), "{program} 应命中 wps 规则");
+            assert_eq!(
+                s.app_default(program),
+                Some(true),
+                "{program} 应命中 wps 规则"
+            );
         }
         assert_eq!(s.app_default("konsole"), None, "别的应用不受影响");
 
@@ -1650,12 +1720,32 @@ mod tests {
     fn default_theme_matches_hardcoded() {
         let d = Metrics::default();
         assert_eq!(
-            (d.pad_x, d.pad_y, d.item_pad_x, d.item_gap, d.row_gap, d.radius),
-            (crate::popup::PAD_X, crate::popup::PAD_Y, crate::popup::ITEM_PAD_X,
-             crate::popup::ITEM_GAP, crate::popup::ROW_GAP, crate::popup::RADIUS)
+            (
+                d.pad_x,
+                d.pad_y,
+                d.item_pad_x,
+                d.item_gap,
+                d.row_gap,
+                d.radius
+            ),
+            (
+                crate::popup::PAD_X,
+                crate::popup::PAD_Y,
+                crate::popup::ITEM_PAD_X,
+                crate::popup::ITEM_GAP,
+                crate::popup::ROW_GAP,
+                crate::popup::RADIUS
+            )
         );
         assert_eq!(
-            (d.pad_x, d.pad_y, d.item_pad_x, d.item_gap, d.row_gap, d.radius),
+            (
+                d.pad_x,
+                d.pad_y,
+                d.item_pad_x,
+                d.item_gap,
+                d.row_gap,
+                d.radius
+            ),
             (4, 4, 8, 2, 1, 10)
         );
         assert_eq!((d.hl_radius, d.hl_pad_y, d.border_w), (6, 1, 1));
@@ -1798,7 +1888,10 @@ color8 = "#928374"
         }
         // 已移除的旧 5 套 MSIME 配色不再作为内置主题返回
         for removed in ["shuishan", "paper", "night", "ink", "no-such-theme-xyz"] {
-            assert!(resolve_theme(removed).is_none(), "{removed} 不应再作为内置主题存在");
+            assert!(
+                resolve_theme(removed).is_none(),
+                "{removed} 不应再作为内置主题存在"
+            );
         }
     }
 
@@ -1827,7 +1920,10 @@ color8 = "#928374"
             parse_kdeglobals_dark("[Colors:Window]\nBackgroundNormal=239,240,241\n"),
             Some(false)
         );
-        assert_eq!(parse_kdeglobals_dark("[Other]\nBackgroundNormal=1,2,3\n"), None);
+        assert_eq!(
+            parse_kdeglobals_dark("[Other]\nBackgroundNormal=1,2,3\n"),
+            None
+        );
 
         assert_eq!(
             parse_gtk_settings_dark("gtk-application-prefer-dark-theme=true\n"),
@@ -1837,7 +1933,10 @@ color8 = "#928374"
             parse_gtk_settings_dark("gtk-theme-name=Adwaita-dark\n"),
             Some(true)
         );
-        assert_eq!(parse_gtk_settings_dark("gtk-theme-name=Adwaita\n"), Some(false));
+        assert_eq!(
+            parse_gtk_settings_dark("gtk-theme-name=Adwaita\n"),
+            Some(false)
+        );
         assert_eq!(parse_gtk_settings_dark(""), None);
 
         // 优先级与短路：覆盖值命中后不再查询后续来源
@@ -1970,7 +2069,10 @@ color8 = "#928374"
         let accent = argb(255, 0x33, 0x66, 0x99);
         let white = argb(255, 255, 255, 255);
         assert_eq!(s.theme.colors.accent, accent);
-        assert_eq!(s.theme.colors.sel_bg, accent, "旧配置只写 accent 时选中底跟随 accent");
+        assert_eq!(
+            s.theme.colors.sel_bg, accent,
+            "旧配置只写 accent 时选中底跟随 accent"
+        );
         assert_eq!(s.theme.colors.sel_text, white, "旧配置默认选中文字为白色");
         assert_eq!(s.theme.colors.sel_number, white);
         assert_eq!(s.theme.colors.preedit, accent);
@@ -1979,7 +2081,9 @@ color8 = "#928374"
         assert_eq!(s.theme.colors.bg, Theme::light().colors.bg);
 
         // 旧 selected_text 同时作用于选中序号
-        let ini_old = Ini::parse("[xime]\ntheme = light\n[colors]\naccent = #336699\nselected_text = #ffeeaa\n");
+        let ini_old = Ini::parse(
+            "[xime]\ntheme = light\n[colors]\naccent = #336699\nselected_text = #ffeeaa\n",
+        );
         let mut s_old = Settings::default();
         s_old.apply(&ini_old, Path::new("."));
         assert_eq!(s_old.theme.colors.sel_text, argb(255, 0xff, 0xee, 0xaa));
@@ -2008,9 +2112,8 @@ color8 = "#928374"
         assert_eq!(c.selected_bar, argb(255, 0x0a, 0x0b, 0x0c));
 
         // 短别名 sel_bg / sel_text / sel_number 也可用
-        let ini2 = Ini::parse(
-            "[colors]\nsel_bg = #010203\nsel_text = #040506\nsel_number = #070809\n",
-        );
+        let ini2 =
+            Ini::parse("[colors]\nsel_bg = #010203\nsel_text = #040506\nsel_number = #070809\n");
         let mut s2 = Settings::default();
         s2.apply(&ini2, Path::new("."));
         assert_eq!(s2.theme.colors.sel_bg, argb(255, 1, 2, 3));
@@ -2044,10 +2147,7 @@ color8 = "#928374"
     }
 
     fn stamp_tmp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "xime-stamp-test-{tag}-{}",
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("xime-stamp-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -2130,10 +2230,7 @@ color8 = "#928374"
             chinese: false,
         });
         assert!(store.replace_for_test(apps_only));
-        assert!(
-            store.apps_generation() > a0,
-            "[apps] 变化必须递增 apps_gen"
-        );
+        assert!(store.apps_generation() > a0, "[apps] 变化必须递增 apps_gen");
 
         let g2 = store.generation();
         let a2 = store.apps_generation();
@@ -2171,10 +2268,7 @@ color8 = "#928374"
         std::thread::sleep(Duration::from_millis(450));
         current.lock().unwrap().cols = 8;
         stamp.store(3, Ordering::SeqCst);
-        assert!(
-            store.maybe_reload(),
-            "节流窗口过后应检测到新指纹并重载"
-        );
+        assert!(store.maybe_reload(), "节流窗口过后应检测到新指纹并重载");
         assert_eq!(store.style().cols, 8);
     }
 }

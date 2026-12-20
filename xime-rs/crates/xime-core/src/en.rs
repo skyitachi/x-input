@@ -92,7 +92,11 @@ fn data() -> &'static En {
     static D: OnceLock<En> = OnceLock::new();
     D.get_or_init(|| {
         let raw = crate::data::en();
-        assert_eq!(&raw[..8], MAGIC, "data/en.bin 格式不符（重新运行 scripts/gen-en.py）");
+        assert_eq!(
+            &raw[..8],
+            MAGIC,
+            "data/en.bin 格式不符（重新运行 scripts/gen-en.py）"
+        );
         let n = rd32(raw, 8) as usize;
         let bl = rd32(raw, 12) as usize;
         let idx = &raw[HDR..HDR + n * ENTRY];
@@ -261,6 +265,12 @@ impl EnEngine {
     }
 }
 
+impl Default for EnEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,7 +308,10 @@ mod tests {
         assert!(words.contains(&"hello"), "hel 应能补全出 hello: {words:?}");
         assert!(words.contains(&"help"), "hel 应能补全出 help: {words:?}");
         // 低频词不该挤进前九（helicopter 排名远在 hello 之后）
-        assert!(!words.contains(&"helicopter"), "低频词不该进前九: {words:?}");
+        assert!(
+            !words.contains(&"helicopter"),
+            "低频词不该进前九: {words:?}"
+        );
     }
 
     #[test]
@@ -311,7 +324,10 @@ mod tests {
                     c.to_ascii_lowercase().starts_with(p),
                     "{p} 的候选 {c} 不是前缀匹配"
                 );
-                assert!(seen.insert(c.to_ascii_lowercase()), "{p} 的候选出现重复: {c}");
+                assert!(
+                    seen.insert(c.to_ascii_lowercase()),
+                    "{p} 的候选出现重复: {c}"
+                );
             }
         }
     }
@@ -353,7 +369,9 @@ mod tests {
         e.recompute(9);
         assert_eq!(e.case_mode(), Case::Upper);
         assert!(
-            e.cands[0].chars().all(|c| c.is_uppercase() || !c.is_alphabetic()),
+            e.cands[0]
+                .chars()
+                .all(|c| c.is_uppercase() || !c.is_alphabetic()),
             "Caps Lock 下应整词大写: {}",
             e.cands[0]
         );
@@ -364,7 +382,10 @@ mod tests {
         let mut e = typed("hel", 9);
         e.backspace(9);
         assert_eq!(e.buf, "he");
-        assert!(e.cands.iter().all(|c| c.to_ascii_lowercase().starts_with("he")));
+        assert!(e
+            .cands
+            .iter()
+            .all(|c| c.to_ascii_lowercase().starts_with("he")));
         e.backspace(9);
         e.backspace(9);
         assert!(!e.active());
@@ -376,7 +397,11 @@ mod tests {
     fn candidate_count_within_limit() {
         for cap in [1, 2, 6, 9] {
             let e = typed("a", cap);
-            assert!(e.cands.len() <= cap.max(1), "cap={cap} 时出了 {} 条", e.cands.len());
+            assert!(
+                e.cands.len() <= cap.max(1),
+                "cap={cap} 时出了 {} 条",
+                e.cands.len()
+            );
         }
     }
 
@@ -393,15 +418,27 @@ mod tests {
         assert_eq!(e.cands[0], "heLlo", "首选补全必须保留词中间的大写");
         assert_eq!(e.case_mode(), Case::Mixed, "形态标签要反映词中间的大写");
 
-        let dup = e.cands.iter().filter(|c| c.eq_ignore_ascii_case("hello")).count();
-        assert_eq!(dup, 1, "补全已等于原样时不该再追加一条重复的: {:?}", e.cands);
+        let dup = e
+            .cands
+            .iter()
+            .filter(|c| c.eq_ignore_ascii_case("hello"))
+            .count();
+        assert_eq!(
+            dup, 1,
+            "补全已等于原样时不该再追加一条重复的: {:?}",
+            e.cands
+        );
     }
 
     #[test]
     fn typed_case_applies_to_prefix_only() {
         // 前三位来自缓冲（H、e、L），只有推测出来的 `p` 用小写
         let e = typed("HeL", 9);
-        assert_eq!(e.cands[0].to_lowercase(), "help", "候选内容仍应是小写的 help");
+        assert_eq!(
+            e.cands[0].to_lowercase(),
+            "help",
+            "候选内容仍应是小写的 help"
+        );
         assert_eq!(e.cands[0], "HeLp");
     }
 }

@@ -984,7 +984,9 @@ impl Xime {
         if let Some(p) = &program {
             self.log(&format!(
                 "焦点应用 {p}（{}）→ {}",
-                crate::app_name::last().map(|(_, s)| s.label()).unwrap_or("-"),
+                crate::app_name::last()
+                    .map(|(_, s)| s.label())
+                    .unwrap_or("-"),
                 match override_ {
                     Some(true) => "中文",
                     Some(false) => "英文",
@@ -1032,8 +1034,7 @@ impl Xime {
         let label = if self.eff_chinese() { "中" } else { "EN" }.to_string();
         if self.popup_update(&[label], popup::Mode::Osd).is_ok() && self.visible {
             self.osd_deadline = Some(
-                std::time::Instant::now()
-                    + std::time::Duration::from_millis(session::MODE_OSD_MS),
+                std::time::Instant::now() + std::time::Duration::from_millis(session::MODE_OSD_MS),
             );
         }
     }
@@ -1297,7 +1298,11 @@ impl Xime {
         } else {
             let page_size = self.style.max_items().max(1);
             let total = cands.len();
-            let page_index = if mode == popup::Mode::En { 0 } else { self.sess.page };
+            let page_index = if mode == popup::Mode::En {
+                0
+            } else {
+                self.sess.page
+            };
             let (start, end) = page_range(total, page_index, page_size);
             let preedit = if mode == popup::Mode::En {
                 self.sess.en.preedit().to_string()
@@ -1326,8 +1331,7 @@ impl Xime {
         let (w, h, pixels): (i32, i32, Vec<u32>) = match slint_ui.as_ref() {
             Some(ui) if frame.mode == popup::Mode::Osd => {
                 let label = frame.cands[0].as_str();
-                let Some((w, h, pixels, _insets)) =
-                    ui.render_osd(label, self.scale, &self.style)
+                let Some((w, h, pixels, _insets)) = ui.render_osd(label, self.scale, &self.style)
                 else {
                     return Ok(());
                 };
@@ -1579,11 +1583,7 @@ mod tests {
     }
 
     impl session::PopupSink for RecordingSink {
-        fn show_frame(
-            &self,
-            _rect: (i32, i32, i32, i32),
-            _frame: &popup::CandidateFrame,
-        ) {
+        fn show_frame(&self, _rect: (i32, i32, i32, i32), _frame: &popup::CandidateFrame) {
             self.calls.lock().unwrap().push("show");
         }
 
@@ -1662,7 +1662,11 @@ xkb_symbols "pc+us" {
         GrabRelease(u32),
         VkCreate(u32),
         VkKeymap(u32),
-        VkKey { vk: u32, key: u32, state: u32 },
+        VkKey {
+            vk: u32,
+            key: u32,
+            state: u32,
+        },
         VkMods {
             vk: u32,
             depressed: u32,
@@ -1670,7 +1674,10 @@ xkb_symbols "pc+us" {
             locked: u32,
             group: u32,
         },
-        Other { obj: u32, opcode: u16 },
+        Other {
+            obj: u32,
+            opcode: u16,
+        },
     }
 
     fn make_test_xime() -> (Xime, Conn) {
@@ -1741,12 +1748,7 @@ xkb_symbols "pc+us" {
             mods_locked: 0,
             group: 0,
             consumed: vec![false; CONSUMED_MAX],
-            global: session::Global::with_initial(
-                true,
-                crate::zh::Variant::Hans,
-                false,
-                "test",
-            ),
+            global: session::Global::with_initial(true, crate::zh::Variant::Hans, false, "test"),
             en_passthrough: true,
             terminal_purpose: false,
             selftest_done: true,
@@ -1808,7 +1810,11 @@ xkb_symbols "pc+us" {
                 let _time = m.args.u32();
                 let key = m.args.u32();
                 let state = m.args.u32();
-                out.push(WireReq::VkKey { vk: *vk, key, state });
+                out.push(WireReq::VkKey {
+                    vk: *vk,
+                    key,
+                    state,
+                });
             } else if *vk != 0 && m.obj == *vk && m.opcode == 2 {
                 let depressed = m.args.u32();
                 let latched = m.args.u32();
@@ -1836,7 +1842,9 @@ xkb_symbols "pc+us" {
         let mut shm = Shm::new("test-km", bytes.len()).unwrap();
         shm.upload_bytes(bytes);
         let mut msg = wire::Msg::new();
-        msg.u32(KEYMAP_FORMAT_XKB_V1).fd(shm.fd).u32(bytes.len() as u32);
+        msg.u32(KEYMAP_FORMAT_XKB_V1)
+            .fd(shm.fd)
+            .u32(bytes.len() as u32);
         srv.send(grab, 0, &msg).unwrap();
     }
 
@@ -1931,11 +1939,23 @@ xkb_symbols "pc+us" {
         let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
         let rel_w = reqs
             .iter()
-            .position(|r| *r == WireReq::VkKey { vk, key: 17, state: KEY_RELEASED })
+            .position(|r| {
+                *r == WireReq::VkKey {
+                    vk,
+                    key: 17,
+                    state: KEY_RELEASED,
+                }
+            })
             .expect("应补发 W(17) 松开");
         let rel_ctrl = reqs
             .iter()
-            .position(|r| *r == WireReq::VkKey { vk, key: 29, state: KEY_RELEASED })
+            .position(|r| {
+                *r == WireReq::VkKey {
+                    vk,
+                    key: 29,
+                    state: KEY_RELEASED,
+                }
+            })
             .expect("应补发 Left Ctrl(29) 松开");
         let grab_rel = reqs
             .iter()
@@ -1954,7 +1974,10 @@ xkb_symbols "pc+us" {
             })
             .expect("应在 grab 释放后清零 depressed/latched 并保留 locked/group");
 
-        assert!(rel_w < grab_rel && rel_ctrl < grab_rel, "按键松开必须在释放 grab 前发出");
+        assert!(
+            rel_w < grab_rel && rel_ctrl < grab_rel,
+            "按键松开必须在释放 grab 前发出"
+        );
         assert!(grab_rel < clear_mods, "修饰键清零必须在释放 grab 后发出");
         assert!(!x.vk_pressed.iter().any(|&p| p));
         assert_eq!(x.grab, 0);
@@ -1986,7 +2009,9 @@ xkb_symbols "pc+us" {
         pump(&mut x);
         let switch_reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
         assert!(
-            !switch_reqs.iter().any(|r| matches!(r, WireReq::GrabRelease(_))),
+            !switch_reqs
+                .iter()
+                .any(|r| matches!(r, WireReq::GrabRelease(_))),
             "同帧切换输入框不应拆掉现有 grab"
         );
         assert_eq!(x.grab, first_grab);
@@ -1996,7 +2021,11 @@ xkb_symbols "pc+us" {
         send_grab_mods(&mut srv, grab, 0, 0, 0, 0);
         pump(&mut x);
         let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
-        assert!(reqs.contains(&WireReq::VkKey { vk, key: 29, state: KEY_RELEASED }));
+        assert!(reqs.contains(&WireReq::VkKey {
+            vk,
+            key: 29,
+            state: KEY_RELEASED
+        }));
         assert!(reqs.contains(&WireReq::VkMods {
             vk,
             depressed: 0,
@@ -2030,7 +2059,11 @@ xkb_symbols "pc+us" {
         pump(&mut x);
 
         let _ = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
-        assert_eq!(x.vk_mods, Some((0, 0, 0, 0)), "Shift 松开后 vk_mods 必须回到 0");
+        assert_eq!(
+            x.vk_mods,
+            Some((0, 0, 0, 0)),
+            "Shift 松开后 vk_mods 必须回到 0"
+        );
     }
 
     #[test]
@@ -2058,7 +2091,9 @@ xkb_symbols "pc+us" {
 
         let reqs = drain_server(&mut srv, x.im, x.vk_manager, &mut vk, &mut grab);
         assert!(
-            !reqs.iter().any(|r| matches!(r, WireReq::VkKey { key: 38, .. })),
+            !reqs
+                .iter()
+                .any(|r| matches!(r, WireReq::VkKey { key: 38, .. })),
             "Shift+a 不该回注成小写 a 去组字"
         );
         assert!(
@@ -2101,7 +2136,11 @@ xkb_symbols "pc+us" {
             .iter()
             .filter(|r| matches!(r, WireReq::Other { obj, opcode: 0 } if *obj == x.im))
             .collect();
-        assert_eq!(commits.len(), 1, "组字 + 大写字母合并成一次 commit，避免顺序错乱");
+        assert_eq!(
+            commits.len(),
+            1,
+            "组字 + 大写字母合并成一次 commit，避免顺序错乱"
+        );
     }
 
     #[test]
@@ -2134,8 +2173,14 @@ xkb_symbols "pc+us" {
             "回注字母前必须先把 Shift 修饰态同步给虚拟键盘"
         );
         assert!(
-            reqs.iter()
-                .any(|r| matches!(r, WireReq::VkKey { key: 38, state: KEY_PRESSED, .. })),
+            reqs.iter().any(|r| matches!(
+                r,
+                WireReq::VkKey {
+                    key: 38,
+                    state: KEY_PRESSED,
+                    ..
+                }
+            )),
             "英文直通模式下字母要原样回注，大写交给客户端 xkb"
         );
     }
@@ -2208,8 +2253,9 @@ xkb_symbols "pc+us" {
     fn wayland_toggle_does_not_trigger_dbus_popup_osd() {
         let (mut x, _srv) = make_test_xime();
         let calls = Arc::new(Mutex::new(Vec::new()));
-        x.global
-            .set_popup(Some(Arc::new(RecordingSink { calls: calls.clone() })));
+        x.global.set_popup(Some(Arc::new(RecordingSink {
+            calls: calls.clone(),
+        })));
         // 走 per-app 覆盖分支，避免 toggle() 改写宿主 $XDG_RUNTIME_DIR/xime-im-state。
         x.sess.chinese_override = Some(true);
 

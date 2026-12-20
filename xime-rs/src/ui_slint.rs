@@ -190,8 +190,7 @@ fn shadow_enabled_with(show_shadow: bool, env: Option<&str>) -> bool {
 fn erfc_approx(x: f32) -> f32 {
     let z = x.abs();
     let t = 1.0 / (1.0 + 0.5 * z);
-    let poly = ((((((((0.17087277 * t - 0.82215223) * t + 1.48851587) * t - 1.13520398)
-        * t
+    let poly = ((((((((0.17087277 * t - 0.82215223) * t + 1.488_515_9) * t - 1.135_204) * t
         + 0.27886807)
         * t
         - 0.18628806)
@@ -200,9 +199,9 @@ fn erfc_approx(x: f32) -> f32 {
         * t
         + 0.37409196)
         * t
-        + 1.00002368)
+        + 1.000_023_7)
         * t
-        - 1.26551223;
+        - 1.265_512_2;
     let ans = t * (-z * z + poly).exp();
     if x >= 0.0 {
         ans
@@ -246,7 +245,11 @@ pub fn apply_card_shadow(
     if !enabled || w <= 0 || h <= 0 || pixels.len() < (w * h) as usize {
         return (w, h, pixels.to_vec(), ShadowInsets::ZERO);
     }
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     let sx = |v: i32| ((v.max(0) as f32) * scale).round() as i32;
     let (il, ir, it, ib) = (
         sx(params.left),
@@ -268,7 +271,7 @@ pub fn apply_card_shadow(
     let off_y = params.offset_y * scale;
     let shadow_cy = card_cy + off_y;
     let r_px = (params.radius.max(0) as f32) * scale;
-    let sigma = (params.sigma.max(0.01) as f32) * scale;
+    let sigma = params.sigma.max(0.01) * scale;
     let inv_sigma_sqrt2 = 1.0 / (sigma * std::f32::consts::SQRT_2);
     let alpha = params.alpha.clamp(0.0, 1.0);
 
@@ -346,7 +349,11 @@ pub fn shadow_window_pos_scaled(
     insets: ShadowInsets,
     scale: f32,
 ) -> (i32, i32) {
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     let sx = (insets.left as f32 * scale).round() as i32;
     let sy = (insets.top as f32 * scale).round() as i32;
     (card_x - sx, card_y - sy)
@@ -354,8 +361,8 @@ pub fn shadow_window_pos_scaled(
 
 /// 预乘 ARGB8888（config 内部表示）→ Slint 颜色（反预乘回直通 alpha）。
 fn to_slint_color(pm: u32) -> slint::Color {
-    let a = ((pm >> 24) & 0xFF) as u32;
-    let un = |v: u32| if a == 0 { 0 } else { (v * 255 / a).min(255) };
+    let a = (pm >> 24) & 0xFF;
+    let un = |v: u32| (v * 255).checked_div(a).unwrap_or(0).min(255);
     slint::Color::from_argb_u8(
         a as u8,
         un((pm >> 16) & 0xFF) as u8,
@@ -547,7 +554,10 @@ impl SlintUi {
     /// 创建 UI。`set_platform` 是进程级单次操作，已有平台时返回 None。
     pub fn new(scale: f32, style: &Style) -> Option<SlintUi> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        let platform = SlintPlatform { window: window.clone(), start: Instant::now() };
+        let platform = SlintPlatform {
+            window: window.clone(),
+            start: Instant::now(),
+        };
         slint::platform::set_platform(Box::new(platform)).ok()?;
 
         let ui = CandidateBar::new().ok()?;
@@ -601,16 +611,22 @@ impl SlintUi {
     /// scale 来自合成器（fractional scale / wl_output）或 XIME_SCALE 环境变量。
     pub fn set_scale(&mut self, scale: f32) {
         // 过滤非法值；1.0~4.0 之外的极端缩放在真实显示器上不出现，夹紧防止 OOM。
-        let scale = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 4.0) } else { 1.0 };
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
         if (scale - self.scale).abs() < 0.001 {
             return;
         }
         self.scale = scale;
         // 关键：告诉 Slint 逻辑像素→物理像素的换算。之后 set_size 传物理尺寸时，
         // Slint 会内部换算成逻辑尺寸布局，软件渲染器再按 scale 放大字体/间距。
-        self.window.window().dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: scale,
-        });
+        self.window
+            .window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
         // 画布尺寸由内容决定，缩放变了只需让下一帧重新估算（清空即触发重建）。
         self.canvas_w = 0;
         self.canvas_h = 0;
@@ -622,10 +638,7 @@ impl SlintUi {
     }
 
     /// 更新候选并渲染一帧，返回 `(物理宽, 物理高, ARGB8888 像素, 阴影逻辑留白)`。
-    pub fn render_frame(
-        &mut self,
-        frame: &CandidateFrame,
-    ) -> (i32, i32, Vec<u32>, ShadowInsets) {
+    pub fn render_frame(&mut self, frame: &CandidateFrame) -> (i32, i32, Vec<u32>, ShadowInsets) {
         if frame.mode == Mode::Osd {
             let label = frame.cands.first().map(String::as_str).unwrap_or("");
             return self.render_osd(label);
@@ -643,9 +656,13 @@ impl SlintUi {
         let emoji_px = ((self.font_size + 4.0) * self.scale).round().max(1.0) as i32;
         match self.layout {
             Layout::Horizontal | Layout::Vertical => {
-                let model: Vec<ModelRc<Seg>> =
-                    frame.cands.iter().map(|s| segments_of(s, emoji_px)).collect();
-                self.ui.set_candidates(ModelRc::from(Rc::new(VecModel::from(model))));
+                let model: Vec<ModelRc<Seg>> = frame
+                    .cands
+                    .iter()
+                    .map(|s| segments_of(s, emoji_px))
+                    .collect();
+                self.ui
+                    .set_candidates(ModelRc::from(Rc::new(VecModel::from(model))));
             }
             Layout::Grid => {
                 // 列宽统一按本页最长的候选算，单元格等宽，列才会竖着对齐。
@@ -820,9 +837,7 @@ impl SlintUi {
             };
             let pager_w = if show_pager {
                 let page_text = format!("{} / {}", frame.page_index + 1, frame.page_count);
-                estimate_text_w(&page_text, pager_font, pager_font + 4.0)
-                    + 18.0 * 2.0
-                    + 2.0 * 2.0
+                estimate_text_w(&page_text, pager_font, pager_font + 4.0) + 18.0 * 2.0 + 2.0 * 2.0
             } else {
                 0.0
             };
@@ -850,11 +865,7 @@ impl SlintUi {
             .map(|(i, text)| {
                 let digits = (i + 1).to_string().len() as f32;
                 let num_w = digits * num_font * 0.62 * num_mul;
-                item_pad * 2.0
-                    + num_w
-                    + 4.0
-                    + bar_reserve
-                    + estimate_text_w(text, font, emoji_w)
+                item_pad * 2.0 + num_w + 4.0 + bar_reserve + estimate_text_w(text, font, emoji_w)
             })
             .collect();
 
@@ -879,9 +890,7 @@ impl SlintUi {
                 let chunks: Vec<&[String]> = frame.cands.chunks(cols).collect();
                 let row_w = chunks
                     .iter()
-                    .map(|r| {
-                        cell * r.len() as f32 + item_gap * r.len().saturating_sub(1) as f32
-                    })
+                    .map(|r| cell * r.len() as f32 + item_gap * r.len().saturating_sub(1) as f32)
                     .fold(0.0, f32::max);
                 let rows = chunks.len() as f32;
                 let items = rows + arrows_f;
@@ -910,13 +919,23 @@ impl SlintUi {
             self.canvas_w = cw;
             self.canvas_h = ch;
             self.buf = vec![
-                PremultipliedRgbaColor { red: 0, green: 0, blue: 0, alpha: 0 };
+                PremultipliedRgbaColor {
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                    alpha: 0
+                };
                 (cw * ch) as usize
             ];
         } else {
             // 复用旧缓冲时必须先清空：上一帧的像素会被 alpha 包围盒算进来
             for p in self.buf.iter_mut() {
-                *p = PremultipliedRgbaColor { red: 0, green: 0, blue: 0, alpha: 0 };
+                *p = PremultipliedRgbaColor {
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                    alpha: 0,
+                };
             }
         }
         (cw, ch)
@@ -927,7 +946,9 @@ impl SlintUi {
     fn draw_bbox(&mut self, cw: i32, ch: i32) -> Option<(i32, i32)> {
         // set_size 传物理尺寸，Slint 已知道 scale，会把逻辑布局放大到这块
         // 物理画布上（字体、圆角、间距都按比例）。
-        self.window.window().set_size(PhysicalSize::new(cw as u32, ch as u32));
+        self.window
+            .window()
+            .set_size(PhysicalSize::new(cw as u32, ch as u32));
         self.window.request_redraw();
         let win = self.window.clone();
         let buf = &mut self.buf[..];
@@ -978,7 +999,10 @@ impl SlintUi {
         use std::io::Write;
         let (w, h) = (self.out_w, self.out_h);
         if w <= 0 || h <= 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "空内容"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "空内容",
+            ));
         }
         let row_size = ((w * 3 + 3) & !3) as usize;
         let img_size = row_size * h as usize;
@@ -1026,10 +1050,7 @@ impl SlintUi {
 /// 这里只是重新排布字节序（wl_shm 的 ARGB8888 在小端下即 BGRA 存储）。
 #[inline]
 pub fn to_argb(p: PremultipliedRgbaColor) -> u32 {
-    ((p.alpha as u32) << 24)
-        | ((p.red as u32) << 16)
-        | ((p.green as u32) << 8)
-        | (p.blue as u32)
+    ((p.alpha as u32) << 24) | ((p.red as u32) << 16) | ((p.green as u32) << 8) | (p.blue as u32)
 }
 
 // ---------------------------------------------------------------- 共享渲染线程
@@ -1042,10 +1063,7 @@ pub fn to_argb(p: PremultipliedRgbaColor) -> u32 {
 trait RenderBackend {
     fn set_scale(&mut self, scale: f32);
     fn reload(&mut self, style: &Style);
-    fn render_frame(
-        &mut self,
-        frame: &CandidateFrame,
-    ) -> (i32, i32, Vec<u32>, ShadowInsets);
+    fn render_frame(&mut self, frame: &CandidateFrame) -> (i32, i32, Vec<u32>, ShadowInsets);
     fn render_osd(&mut self, label: &str) -> (i32, i32, Vec<u32>, ShadowInsets);
 }
 
@@ -1058,10 +1076,7 @@ impl RenderBackend for SlintUi {
         SlintUi::reload(self, style);
     }
 
-    fn render_frame(
-        &mut self,
-        frame: &CandidateFrame,
-    ) -> (i32, i32, Vec<u32>, ShadowInsets) {
+    fn render_frame(&mut self, frame: &CandidateFrame) -> (i32, i32, Vec<u32>, ShadowInsets) {
         SlintUi::render_frame(self, frame)
     }
 
@@ -1173,7 +1188,9 @@ impl SharedSlint {
     /// 配置热重载：异步预热主题。真正的渲染请求仍会自带 style，因此丢一帧
     /// Reload 不会影响正确性。
     pub fn reload(&self, style: &Style) {
-        let _ = self.tx.send(RenderReq::Reload { style: style.clone() });
+        let _ = self.tx.send(RenderReq::Reload {
+            style: style.clone(),
+        });
     }
 }
 
@@ -1187,11 +1204,21 @@ fn run_worker<B: RenderBackend>(
     let mut cur_style = init_style;
     while let Ok(req) = rx.recv() {
         match req {
-            RenderReq::RenderFrame { frame, scale, style, reply } => {
+            RenderReq::RenderFrame {
+                frame,
+                scale,
+                style,
+                reply,
+            } => {
                 apply_backend_state(&mut backend, &mut cur_scale, &mut cur_style, scale, &style);
                 let _ = reply.send(backend.render_frame(&frame));
             }
-            RenderReq::RenderOsd { label, scale, style, reply } => {
+            RenderReq::RenderOsd {
+                label,
+                scale,
+                style,
+                reply,
+            } => {
                 apply_backend_state(&mut backend, &mut cur_scale, &mut cur_style, scale, &style);
                 let _ = reply.send(backend.render_osd(&label));
             }
@@ -1251,10 +1278,7 @@ mod shared_tests {
                 .push(format!("reload.dark={}", style.dark));
         }
 
-        fn render_frame(
-            &mut self,
-            frame: &CandidateFrame,
-        ) -> (i32, i32, Vec<u32>, ShadowInsets) {
+        fn render_frame(&mut self, frame: &CandidateFrame) -> (i32, i32, Vec<u32>, ShadowInsets) {
             let flags = match (frame.has_prev, frame.has_next) {
                 (true, true) => "pn",
                 (true, false) => "p",
@@ -1274,17 +1298,30 @@ mod shared_tests {
                 frame.cands.len() as i32 + 1,
                 frame.cands.len() as i32 + 2,
                 vec![0xAB; frame.cands.len().max(1)],
-                ShadowInsets { left: 10, top: 6, right: 10, bottom: 14 },
+                ShadowInsets {
+                    left: 10,
+                    top: 6,
+                    right: 10,
+                    bottom: 14,
+                },
             )
         }
 
         fn render_osd(&mut self, label: &str) -> (i32, i32, Vec<u32>, ShadowInsets) {
-            self.log.lock().unwrap().push(format!("osd@{sc}:{label}", sc = self.scale));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("osd@{sc}:{label}", sc = self.scale));
             (
                 label.chars().count() as i32 + 1,
                 3,
                 vec![0xCD],
-                ShadowInsets { left: 8, top: 6, right: 8, bottom: 10 },
+                ShadowInsets {
+                    left: 8,
+                    top: 6,
+                    right: 8,
+                    bottom: 10,
+                },
             )
         }
     }
@@ -1308,7 +1345,10 @@ mod shared_tests {
     fn mock_handle(init_style: Style) -> (SharedSlint, Arc<Mutex<Vec<String>>>) {
         let (tx, rx) = mpsc::channel();
         let log = Arc::new(Mutex::new(Vec::new()));
-        let backend = MockBackend { log: log.clone(), scale: 1.0 };
+        let backend = MockBackend {
+            log: log.clone(),
+            scale: 1.0,
+        };
         thread::spawn(move || run_worker(backend, 1.0, init_style, rx));
         (SharedSlint { tx }, log)
     }
@@ -1338,11 +1378,14 @@ mod shared_tests {
         third.has_next = true;
         ui.render_frame(&third, 2.0, &dark).unwrap();
         let after = log.lock().unwrap().clone();
-        assert_eq!(&after[2..], &[
-            "scale=2".to_string(),
-            "reload.dark=true".to_string(),
-            "frame@2:1:sel0:p0/1::n".to_string(),
-        ]);
+        assert_eq!(
+            &after[2..],
+            &[
+                "scale=2".to_string(),
+                "reload.dark=true".to_string(),
+                "frame@2:1:sel0:p0/1::n".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -1356,16 +1399,19 @@ mod shared_tests {
         ui.render_frame(&frame(&["c"]), 1.5, &base).unwrap();
 
         let entries = log.lock().unwrap().clone();
-        assert_eq!(entries, vec![
-            "scale=1.5".to_string(),
-            "frame@1.5:1:sel0:p0/1::-".to_string(),
-            "scale=1".to_string(),
-            "reload.dark=true".to_string(),
-            "frame@1:1:sel0:p0/1::-".to_string(),
-            "scale=1.5".to_string(),
-            "reload.dark=false".to_string(),
-            "frame@1.5:1:sel0:p0/1::-".to_string(),
-        ]);
+        assert_eq!(
+            entries,
+            vec![
+                "scale=1.5".to_string(),
+                "frame@1.5:1:sel0:p0/1::-".to_string(),
+                "scale=1".to_string(),
+                "reload.dark=true".to_string(),
+                "frame@1:1:sel0:p0/1::-".to_string(),
+                "scale=1.5".to_string(),
+                "reload.dark=false".to_string(),
+                "frame@1.5:1:sel0:p0/1::-".to_string(),
+            ]
+        );
     }
 
     /// MockBackend 验证 render_frame RPC 透传完整字段与 ShadowInsets。
@@ -1387,7 +1433,15 @@ mod shared_tests {
         let (w, h, px, insets) = ui.render_frame(&f, 1.0, &base).unwrap();
         assert_eq!((w, h), (2, 3));
         assert_eq!(px, vec![0xAB]);
-        assert_eq!(insets, ShadowInsets { left: 10, top: 6, right: 10, bottom: 14 });
+        assert_eq!(
+            insets,
+            ShadowInsets {
+                left: 10,
+                top: 6,
+                right: 10,
+                bottom: 14
+            }
+        );
         assert_eq!(
             log.lock().unwrap().last().unwrap(),
             "frame@1:1:sel1:p1/3:ni:p"
@@ -1396,7 +1450,15 @@ mod shared_tests {
         let (w, h, px, insets) = ui.render_osd("EN", 2.0, &base).unwrap();
         assert_eq!((w, h), (3, 3));
         assert_eq!(px, vec![0xCD]);
-        assert_eq!(insets, ShadowInsets { left: 8, top: 6, right: 8, bottom: 10 });
+        assert_eq!(
+            insets,
+            ShadowInsets {
+                left: 8,
+                top: 6,
+                right: 8,
+                bottom: 10
+            }
+        );
     }
 
     /// opacity 只按百分比缩放预乘通道；100 原样返回。
@@ -1433,10 +1495,17 @@ mod shared_tests {
     fn card_shadow_transitions_outside_and_preserves_interior() {
         let (w, h) = (40, 30);
         let pixels = vec![0xFF80_8080u32; (w * h) as usize];
-        let (ow, oh, out, insets) =
-            apply_card_shadow(&pixels, w, h, 1.0, &CARD_SHADOW, true);
+        let (ow, oh, out, insets) = apply_card_shadow(&pixels, w, h, 1.0, &CARD_SHADOW, true);
         assert_eq!((ow, oh), (60, 50));
-        assert_eq!(insets, ShadowInsets { left: 10, top: 6, right: 10, bottom: 14 });
+        assert_eq!(
+            insets,
+            ShadowInsets {
+                left: 10,
+                top: 6,
+                right: 10,
+                bottom: 14
+            }
+        );
 
         // 卡片内部像素必须原样保留
         let center = out[((6 + 15) * ow + (10 + 20)) as usize];
@@ -1459,8 +1528,7 @@ mod shared_tests {
     fn card_shadow_disabled_returns_zero_insets_and_same_pixels() {
         let (w, h) = (16, 12);
         let pixels = vec![0xFF11_2233u32; (w * h) as usize];
-        let (ow, oh, out, insets) =
-            apply_card_shadow(&pixels, w, h, 1.0, &CARD_SHADOW, false);
+        let (ow, oh, out, insets) = apply_card_shadow(&pixels, w, h, 1.0, &CARD_SHADOW, false);
         assert_eq!((ow, oh), (w, h));
         assert_eq!(out, pixels);
         assert_eq!(insets, ShadowInsets::ZERO);
@@ -1469,7 +1537,12 @@ mod shared_tests {
 
     #[test]
     fn shadow_window_pos_compensates_left_top_insets() {
-        let insets = ShadowInsets { left: 10, top: 6, right: 10, bottom: 14 };
+        let insets = ShadowInsets {
+            left: 10,
+            top: 6,
+            right: 10,
+            bottom: 14,
+        };
         assert_eq!(shadow_window_pos(100, 200, insets), (90, 194));
         assert_eq!(shadow_window_pos_scaled(100, 200, insets, 2.0), (80, 188));
         assert_eq!(shadow_window_pos(100, 200, ShadowInsets::ZERO), (100, 200));

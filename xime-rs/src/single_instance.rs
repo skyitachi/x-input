@@ -84,7 +84,11 @@ fn acquire_at(path: &str) -> Lock {
         Err(_) => return Lock::Unavailable,
     };
     let fd = unsafe {
-        libc::open(cpath.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC, 0o600)
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600,
+        )
     };
     if fd < 0 {
         return Lock::Unavailable;
@@ -126,7 +130,9 @@ mod tests {
             Lock::Acquired(fd) => {
                 unsafe { libc::close(fd) };
                 match acquire_at(&p) {
-                    Lock::Acquired(fd2) => unsafe { libc::close(fd2); },
+                    Lock::Acquired(fd2) => unsafe {
+                        libc::close(fd2);
+                    },
                     _ => panic!("释放后应能重新拿锁"),
                 }
             }
@@ -137,7 +143,10 @@ mod tests {
 
     #[test]
     fn unwritable_dir_degrades_to_available() {
-        assert!(matches!(acquire_at("/nonexistent-dir-xyz/xime.lock"), Lock::Unavailable));
+        assert!(matches!(
+            acquire_at("/nonexistent-dir-xyz/xime.lock"),
+            Lock::Unavailable
+        ));
     }
 
     #[test]

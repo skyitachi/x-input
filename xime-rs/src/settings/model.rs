@@ -141,7 +141,10 @@ impl SettingsDoc {
     /// 顺带也是将来「导入配置 / 另存为」的入口：解析逻辑只有这一处。
     pub fn from_text(path: PathBuf, text: &str) -> SettingsDoc {
         let mut settings = Settings::default();
-        settings.apply(&config::Ini::parse(text), path.parent().unwrap_or(Path::new(".")));
+        settings.apply(
+            &config::Ini::parse(text),
+            path.parent().unwrap_or(Path::new(".")),
+        );
         let theme_spec = theme_spec_from_text(text, &settings);
         SettingsDoc {
             path,
@@ -165,9 +168,13 @@ impl SettingsDoc {
             id::LAYOUT => Some(Value::Choice(self.settings.layout.name().to_string())),
             id::COLS => Some(Value::Int(self.settings.cols as i64)),
             id::THEME => Some(Value::Choice(self.theme_spec())),
-            id::POPUP_BACKEND => Some(Value::Choice(self.settings.popup_backend.label().to_string())),
+            id::POPUP_BACKEND => Some(Value::Choice(
+                self.settings.popup_backend.label().to_string(),
+            )),
             id::SHOW_HEADER => Some(Value::Bool(self.settings.theme.metrics.show_header)),
-            id::SHOW_SELECTED_BAR => Some(Value::Bool(self.settings.theme.metrics.show_selected_bar)),
+            id::SHOW_SELECTED_BAR => {
+                Some(Value::Bool(self.settings.theme.metrics.show_selected_bar))
+            }
             id::SHOW_SHADOW => Some(Value::Bool(self.settings.theme.metrics.show_shadow)),
             id::FONT_SIZE => Some(Value::Int(self.settings.theme.metrics.font_size as i64)),
             id::APPS => Some(Value::Table(
@@ -202,8 +209,9 @@ impl SettingsDoc {
                 if s.is_empty() {
                     return Err("主题名不能为空".into());
                 }
-                self.settings.theme = config::resolve_theme(s)
-                    .ok_or_else(|| format!("找不到主题：{s}（可选 plasma / omarchy、skin:皮肤名 或 fcitx:主题名）"))?;
+                self.settings.theme = config::resolve_theme(s).ok_or_else(|| {
+                    format!("找不到主题：{s}（可选 plasma / omarchy、skin:皮肤名 或 fcitx:主题名）")
+                })?;
                 self.theme_spec = s.to_string();
             }
             id::POPUP_BACKEND => {
@@ -273,9 +281,7 @@ impl SettingsDoc {
         if self.settings.cols != base.cols {
             text = patch_key(&text, "xime", "cols", &self.settings.cols.to_string());
         }
-        if self.settings.theme != base.theme
-            || self.theme_spec != self.baseline_theme_spec
-        {
+        if self.settings.theme != base.theme || self.theme_spec != self.baseline_theme_spec {
             let spec = self.theme_spec();
             text = patch_key(&text, "xime", "theme", &spec);
         }
@@ -307,7 +313,8 @@ impl SettingsDoc {
         }
 
         if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("建目录 {} 失败：{e}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("建目录 {} 失败：{e}", dir.display()))?;
         }
         // 备份原文件。只在原文件非空时备份，避免把空文件盖掉之前那份好的备份。
         if !self.original.is_empty() {
@@ -436,7 +443,12 @@ fn parse_app_table(rows: &[Vec<String>]) -> Result<Vec<AppRule>, String> {
         let chinese = match mode.to_ascii_lowercase().as_str() {
             "zh" | "chinese" | "cn" | "中" | "中文" => true,
             "en" | "english" | "英" | "英文" => false,
-            other => return Err(format!("第 {} 行：中英只能是 zh 或 en，收到 {other}", i + 1)),
+            other => {
+                return Err(format!(
+                    "第 {} 行：中英只能是 zh 或 en，收到 {other}",
+                    i + 1
+                ))
+            }
         };
         out.insert(pattern.to_ascii_lowercase(), chinese);
     }
@@ -627,7 +639,12 @@ mod tests {
         assert!(parse_app_table(&[vec!["konsole".into(), "maybe".into()]]).is_err());
         assert!(parse_app_table(&[vec![String::new(), "en".into()]]).is_err());
         // 空行是「刚点了添加还没填」，跳过而不是报错
-        assert_eq!(parse_app_table(&[vec![String::new(), String::new()]]).unwrap().len(), 0);
+        assert_eq!(
+            parse_app_table(&[vec![String::new(), String::new()]])
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -656,10 +673,8 @@ mod tests {
 
     #[test]
     fn save_writes_back_removed_apps_against_baseline() {
-        let dir = std::env::temp_dir().join(format!(
-            "xime-save-baseline-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("xime-save-baseline-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.ini");
@@ -680,10 +695,7 @@ mod tests {
     }
 
     fn temp_doc(tag: &str, original: &str) -> (PathBuf, std::path::PathBuf, SettingsDoc) {
-        let dir = std::env::temp_dir().join(format!(
-            "xime-model-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("xime-model-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.ini");
@@ -703,7 +715,9 @@ mod tests {
         let mut doc = doc;
         assert!(doc.set(id::FONT_SIZE, Value::Int(9)).is_err());
         assert!(doc.set(id::FONT_SIZE, Value::Int(29)).is_err());
-        assert!(doc.set(id::SHOW_HEADER, Value::Text("maybe".into())).is_err());
+        assert!(doc
+            .set(id::SHOW_HEADER, Value::Text("maybe".into()))
+            .is_err());
         assert!(doc.set(id::SHOW_HEADER, Value::Bool(false)).is_ok());
         assert_eq!(doc.get(id::SHOW_HEADER), Some(Value::Bool(false)));
         assert!(doc.set(id::FONT_SIZE, Value::Int(22)).is_ok());
@@ -712,7 +726,8 @@ mod tests {
 
     #[test]
     fn appearance_options_patch_config_ini_incrementally() {
-        let original = "# 手写注释\n[xime]\nlayout = horizontal\ntheme = dark\n\n[other]\nkeep = me\n";
+        let original =
+            "# 手写注释\n[xime]\nlayout = horizontal\ntheme = dark\n\n[other]\nkeep = me\n";
         let (dir, path, mut doc) = temp_doc("appearance", original);
         doc.set(id::SHOW_HEADER, Value::Bool(false)).unwrap();
         doc.set(id::SHOW_SELECTED_BAR, Value::Bool(true)).unwrap();
@@ -724,7 +739,10 @@ mod tests {
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("# 手写注释"));
         assert!(written.contains("[other]") && written.contains("keep = me"));
-        assert!(written.contains("theme = dark"), "没改主题却被改写了：\n{written}");
+        assert!(
+            written.contains("theme = dark"),
+            "没改主题却被改写了：\n{written}"
+        );
         assert!(written.contains("show_header = false"));
         assert!(written.contains("show_selected_bar = true"));
         assert!(written.contains("show_shadow = false"));
@@ -732,7 +750,12 @@ mod tests {
         // 键必须落在 [xime] 段里（不能跑到 [other] 后面）
         let xime = written.split("[xime]").nth(1).unwrap();
         let xime = xime.split("[other]").next().unwrap();
-        for k in ["show_header", "show_selected_bar", "show_shadow", "font_size"] {
+        for k in [
+            "show_header",
+            "show_selected_bar",
+            "show_shadow",
+            "font_size",
+        ] {
             assert!(xime.contains(k), "{k} 没写进 [xime]：\n{written}");
         }
 
@@ -779,7 +802,9 @@ mod tests {
         assert!(written.contains("theme = omarchy"));
         assert!(!written.contains("theme = plasma"));
         assert!(written.contains("show_shadow = true"));
-        assert!(doc.set(id::THEME, Value::Choice("no-such-theme".into())).is_err());
+        assert!(doc
+            .set(id::THEME, Value::Choice("no-such-theme".into()))
+            .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -790,7 +815,10 @@ mod tests {
         doc.set(id::THEME, Value::Choice("omarchy".into())).unwrap();
         doc.save().unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.contains("theme = omarchy"), "切回内置主题应改写：\n{written}");
+        assert!(
+            written.contains("theme = omarchy"),
+            "切回内置主题应改写：\n{written}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

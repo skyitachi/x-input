@@ -40,12 +40,16 @@ impl Desk {
     /// 从 `XDG_CURRENT_DESKTOP` 这类环境变量推断。值是冒号分隔的列表，
     /// 例如 `KDE`、`ubuntu:GNOME`、`Hyprland`、`Deepin`。
     fn detect() -> Desk {
-        let raw = ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
-            .iter()
-            .filter_map(|k| std::env::var(k).ok())
-            .collect::<Vec<_>>()
-            .join(":")
-            .to_ascii_lowercase();
+        let raw = [
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_DESKTOP",
+            "DESKTOP_SESSION",
+        ]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .collect::<Vec<_>>()
+        .join(":")
+        .to_ascii_lowercase();
         if raw.contains("kde") || raw.contains("plasma") {
             Desk::Kde
         } else if raw.contains("deepin") || raw.contains("dde") {
@@ -149,7 +153,9 @@ impl Tokens {
         let home = std::env::var_os("HOME").map(PathBuf::from);
 
         // 先找系统给的颜色，拿不到再退回该桌面的出厂预设
-        let kde = home.as_ref().and_then(|h| parse_kdeglobals(&h.join(".config/kdeglobals")));
+        let kde = home
+            .as_ref()
+            .and_then(|h| parse_kdeglobals(&h.join(".config/kdeglobals")));
         let mut dark = legacy_dark_guess(&kde).unwrap_or(false);
         let mut accent = None;
         let mut surface = None;
@@ -426,7 +432,10 @@ fn legacy_dark_guess(k: &Option<KdeColors>) -> Option<bool> {
 
 /// 返回 (主题名, prefer_dark, 是否是暗色主题名)
 fn parse_gtk_settings(home: &std::path::Path) -> Option<(String, Option<bool>, Option<bool>)> {
-    for rel in [".config/gtk-4.0/settings.ini", ".config/gtk-3.0/settings.ini"] {
+    for rel in [
+        ".config/gtk-4.0/settings.ini",
+        ".config/gtk-3.0/settings.ini",
+    ] {
         let Ok(text) = std::fs::read_to_string(home.join(rel)) else {
             continue;
         };
@@ -519,8 +528,14 @@ mod tests {
     fn kde_metrics_are_tighter_than_gnome() {
         let kde = Tokens::compose(Desk::Kde, false, None, None, None, String::new());
         let gnome = Tokens::compose(Desk::Gnome, false, None, None, None, String::new());
-        assert!(kde.metrics.row_h < gnome.metrics.row_h, "Breeze 行高应比 Adwaita 紧");
-        assert!(kde.metrics.radius_card < gnome.metrics.radius_card, "Breeze 圆角应更小");
+        assert!(
+            kde.metrics.row_h < gnome.metrics.row_h,
+            "Breeze 行高应比 Adwaita 紧"
+        );
+        assert!(
+            kde.metrics.radius_card < gnome.metrics.radius_card,
+            "Breeze 圆角应更小"
+        );
         assert!(!kde.switch_capsule, "Breeze 的开关不是胶囊");
         assert!(gnome.switch_capsule, "Adwaita 的开关是胶囊");
     }
@@ -548,7 +563,10 @@ mod tests {
             let lo = t.text.luma().min(t.card.luma());
             let hi = t.text.luma().max(t.card.luma());
             let d = t.text_dim.luma();
-            assert!(d > lo && d < hi, "dark={dark}: 次要文字 {d} 不在 {lo}..{hi} 之间");
+            assert!(
+                d > lo && d < hi,
+                "dark={dark}: 次要文字 {d} 不在 {lo}..{hi} 之间"
+            );
         }
     }
 

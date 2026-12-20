@@ -20,9 +20,9 @@
 //! - 推送来自合成器内部，对 Wayland 原生窗口也准确，最可信。
 //! - Hyprland 的 IPC 同样是合成器的回答，但只在该合成器下有效。
 //! - X11 的 `_NET_ACTIVE_WINDOW` 在 **Wayland 会话里不可信**：它只被 XWayland
-//!    窗口更新，焦点落在 Wayland 原生窗口上时它仍指向上一个 XWayland 窗口，
-//!    照读会把 A 应用的规则套到 B 应用头上。所以 Wayland 会话下直接跳过 X11，
-//!    宁可返回 `None` 跟随全局，也不给错答案。
+//!   窗口更新，焦点落在 Wayland 原生窗口上时它仍指向上一个 XWayland 窗口，
+//!   照读会把 A 应用的规则套到 B 应用头上。所以 Wayland 会话下直接跳过 X11，
+//!   宁可返回 `None` 跟随全局，也不给错答案。
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,7 +104,8 @@ struct FocusService;
 /// （通常是 D-Bus 前端）得靠这个文件读到偏移，否则它的候选窗又会偏回窗口顶部。
 /// 放在 `XDG_RUNTIME_DIR`：每用户一份、随会话清理，不需要权限处理。
 fn offset_file() -> Option<std::path::PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("xime-focus-window"))
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| std::path::PathBuf::from(d).join("xime-focus-window"))
 }
 
 /// 把偏移写进共享文件（`None` = 清除）。旧值相同时不重写，避免每两秒一次保活推送
@@ -198,7 +199,9 @@ impl FocusService {
 /// `Err` = 没人占这个名字，即 xime 没在跑或没启用推送服务。
 pub fn remote_pushed() -> Result<Option<String>, String> {
     futures_lite::future::block_on(async {
-        let conn = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| e.to_string())?;
         let reply = conn
             .call_method(Some(BUS_NAME), OBJ_PATH, Some(IFACE), "GetActiveApp", &())
             .await
@@ -298,7 +301,11 @@ pub fn window_offset() -> (i32, i32) {
 }
 
 /// 纯分支逻辑，供单测覆盖「自持时不读陈旧文件」而不碰进程级全局状态。
-fn window_offset_with<F>(mem_pos: Option<(i32, i32)>, service_owned: bool, read_file: F) -> (i32, i32)
+fn window_offset_with<F>(
+    mem_pos: Option<(i32, i32)>,
+    service_owned: bool,
+    read_file: F,
+) -> (i32, i32)
 where
     F: FnOnce() -> Option<(i32, i32)>,
 {
@@ -390,9 +397,9 @@ fn hyprland_active() -> Option<String> {
 /// 回答形如（每行 `键: 值`）：
 /// ```text
 /// Window 55a1... -> kitty:
-/// 	window: 55a1...
-/// 	class: kitty
-/// 	title: ~
+///     window: 55a1...
+///     class: kitty
+///     title: ~
 /// ```
 /// 优先 `class`，兜底 `initialClass`；两者都没有（没有活动窗口时回答是
 /// `Invalid`）就返回 `None`。刻意不解析它的 JSON 变体：那需要引入 JSON 依赖，
@@ -516,10 +523,7 @@ mod tests {
     #[test]
     fn window_offset_ignores_stale_file_when_service_owned() {
         // 本进程持有 org.xime.Focus 时，内存才是权威真相；磁盘上的旧坐标必须忽略。
-        assert_eq!(
-            window_offset_with(None, true, || Some((99, 99))),
-            (0, 0)
-        );
+        assert_eq!(window_offset_with(None, true, || Some((99, 99))), (0, 0));
     }
 
     #[test]

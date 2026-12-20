@@ -196,28 +196,49 @@ impl Win {
         match iface.as_str() {
             proto::IFACE_COMPOSITOR => {
                 self.comp = self.conn.alloc_id();
-                proto::bind(&mut self.conn, self.reg, name, &iface, version.min(4), self.comp)
-                    .map_err(e)?;
+                proto::bind(
+                    &mut self.conn,
+                    self.reg,
+                    name,
+                    &iface,
+                    version.min(4),
+                    self.comp,
+                )
+                .map_err(e)?;
             }
             proto::IFACE_SHM => {
                 self.shm_global = self.conn.alloc_id();
-                proto::bind(&mut self.conn, self.reg, name, &iface, 1, self.shm_global).map_err(e)?;
+                proto::bind(&mut self.conn, self.reg, name, &iface, 1, self.shm_global)
+                    .map_err(e)?;
             }
             proto::IFACE_XDG_WM_BASE => {
                 self.wm = self.conn.alloc_id();
-                proto::bind(&mut self.conn, self.reg, name, &iface, version.min(6), self.wm)
-                    .map_err(e)?;
+                proto::bind(
+                    &mut self.conn,
+                    self.reg,
+                    name,
+                    &iface,
+                    version.min(6),
+                    self.wm,
+                )
+                .map_err(e)?;
             }
             proto::IFACE_SEAT => {
                 self.seat = self.conn.alloc_id();
                 // v5 起才有 repeat_info；取 7 是各家目前的稳定上限
-                proto::bind(&mut self.conn, self.reg, name, &iface, version.min(7), self.seat)
-                    .map_err(e)?;
+                proto::bind(
+                    &mut self.conn,
+                    self.reg,
+                    name,
+                    &iface,
+                    version.min(7),
+                    self.seat,
+                )
+                .map_err(e)?;
             }
             proto::IFACE_DECORATION => {
                 self.deco_mgr = self.conn.alloc_id();
-                proto::bind(&mut self.conn, self.reg, name, &iface, 1, self.deco_mgr)
-                    .map_err(e)?;
+                proto::bind(&mut self.conn, self.reg, name, &iface, 1, self.deco_mgr).map_err(e)?;
             }
             proto::IFACE_CURSOR_SHAPE => {
                 self.cursor_mgr = self.conn.alloc_id();
@@ -266,8 +287,14 @@ impl Win {
             eprintln!(
                 "[diag] ids comp={} shm={} wm={} seat={} deco={} \
                  surf={} xs={} tl={}",
-                self.comp, self.shm_global, self.wm, self.seat, self.deco,
-                self.surf, self.xs, self.tl
+                self.comp,
+                self.shm_global,
+                self.wm,
+                self.seat,
+                self.deco,
+                self.surf,
+                self.xs,
+                self.tl
             );
         }
         Ok(())
@@ -348,7 +375,11 @@ impl Win {
             }
 
             // 有动画时用短超时把帧推起来，否则长等省电
-            let timeout = if window.has_active_animations() { 16 } else { 200 };
+            let timeout = if window.has_active_animations() {
+                16
+            } else {
+                200
+            };
             match self.conn.wait(timeout) {
                 Ok(true) => self.conn.fill().map_err(|e| e.to_string())?,
                 Ok(false) => {}
@@ -371,9 +402,7 @@ impl Win {
             return true;
         }
         self.close_armed = true;
-        ui.set_status_text(
-            "有未保存的改动：Ctrl+S 保存，或再按一次 Esc / ✕ 放弃并关闭".into(),
-        );
+        ui.set_status_text("有未保存的改动：Ctrl+S 保存，或再按一次 Esc / ✕ 放弃并关闭".into());
         ui.set_status_ok(false);
         window.request_redraw();
         false
@@ -414,7 +443,10 @@ impl Win {
             let w = m.args.i32();
             let h = m.args.i32();
             if diag() {
-                eprintln!("[diag] toplevel.configure {w}x{h} (当前 {}x{})", self.size.0, self.size.1);
+                eprintln!(
+                    "[diag] toplevel.configure {w}x{h} (当前 {}x{})",
+                    self.size.0, self.size.1
+                );
             }
             // 0 表示「你自己定」，沿用当前尺寸即可
             if w > 0 && h > 0 && (w, h) != self.size {
@@ -614,7 +646,7 @@ impl Win {
                         return Ok(true);
                     }
                     // Ctrl+1/2/3 切页：纯键盘操作与 ydotool 验收用。
-                    if self.ctrl && matches!(key, 2 | 3 | 4) {
+                    if self.ctrl && matches!(key, 2..=4) {
                         if ui.get_picker_open() {
                             self.cmds.borrow_mut().push(Cmd::PickerClose);
                         }

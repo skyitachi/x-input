@@ -64,7 +64,8 @@ cargo test --workspace --release --locked    # 288 项测试
 ## 提交 PR
 
 - 从 `master` 开分支，小而专注；一个 PR 只做一件事。
-- 本地跑过 `cargo test --workspace --release --locked`；CI 会在 Ubuntu 上跑同一套测试、构建并打 `.deb`。
+- 本地跑过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`
+  与 `cargo test --workspace --release --locked`；CI 会在 Ubuntu 上跑同一套检查与测试、构建并打 `.deb`。
 - 如果改动影响安装、卸载、兼容性或用户可见行为，请同步更新 `README.md` / `README.en.md` 对应段落。
 - 新贡献的代码默认按 MIT 许可提交；数据文件请沿用其上游许可并在 `THIRD_PARTY.md` 登记。
 

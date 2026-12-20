@@ -66,10 +66,7 @@ const LAYOUTS: &[(&str, &str)] = &[
 
 // 2 套内置主题：KDE Plasma 与 Omarchy（system/light/dark 保留为兼容别名，不在设置页单列）。
 // 外部 skin: / fcitx: 写法不在这里列，打开设置页时由 model 原样保留。
-const THEMES: &[(&str, &str)] = &[
-    ("plasma", "KDE Plasma"),
-    ("omarchy", "Omarchy"),
-];
+const THEMES: &[(&str, &str)] = &[("plasma", "KDE Plasma"), ("omarchy", "Omarchy")];
 
 const BACKENDS: &[(&str, &str)] = &[
     ("auto", "自动"),

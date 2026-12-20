@@ -283,7 +283,14 @@ fn print_theme(t: &Tokens) {
     println!("边框      {}", hex(t.border));
     println!("强调色    {}", hex(t.accent));
     println!("强调文字  {}", hex(t.accent_text));
-    println!("开关形态  {}", if t.switch_capsule { "胶囊" } else { "圆角方块" });
+    println!(
+        "开关形态  {}",
+        if t.switch_capsule {
+            "胶囊"
+        } else {
+            "圆角方块"
+        }
+    );
     let m = t.metrics;
     println!(
         "度量      圆角 {} / 控件 {}×{} / 行高 {} / 内边距 {} / 字号 {}",

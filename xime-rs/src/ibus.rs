@@ -42,7 +42,7 @@ use zbus::{Connection, ObjectPath, OwnedObjectPath};
 use crate::en;
 use crate::engine::Engine;
 use crate::session::{
-    CtxInner, Global, IBUS_ORIENTATION_HORIZONTAL, Outcome, PAGE_SIZE, handle_key, snapshot,
+    handle_key, snapshot, CtxInner, Global, Outcome, IBUS_ORIENTATION_HORIZONTAL, PAGE_SIZE,
 };
 use crate::zh::Variant;
 
@@ -694,7 +694,10 @@ mod tests {
         let t: Table = table
             .downcast()
             .expect("IBusLookupTable 的结构应与 ibuslookuptable.c 的序列化签名一致");
-        assert_eq!(t.6, 0, "orientation 必须是 0（水平）；2 会让 gnome-shell 排成一列");
+        assert_eq!(
+            t.6, 0,
+            "orientation 必须是 0（水平）；2 会让 gnome-shell 排成一列"
+        );
         assert_eq!(t.2, PAGE_SIZE as u32, "每页条数得与数字键 1-9 对上");
         assert_eq!(t.7.len(), 2);
     }

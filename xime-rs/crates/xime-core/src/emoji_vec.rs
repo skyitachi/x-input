@@ -91,7 +91,12 @@ fn table() -> &'static Table {
                 },
             );
         }
-        Table { raw, layers_at, cmds_at, index }
+        Table {
+            raw,
+            layers_at,
+            cmds_at,
+            index,
+        }
     })
 }
 
@@ -103,11 +108,18 @@ pub fn has(cp: u32) -> bool {
 /// 允许用环境变量关掉矢量路径，方便和位图图集对照。
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("XIME_EMOJI_VEC").as_deref(), Ok("0") | Ok("off")))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("XIME_EMOJI_VEC").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
 }
 
-fn cache() -> &'static Mutex<HashMap<(u32, i32), Arc<Raster>>> {
-    static C: OnceLock<Mutex<HashMap<(u32, i32), Arc<Raster>>>> = OnceLock::new();
+type RasterCache = Mutex<HashMap<(u32, i32), Arc<Raster>>>;
+
+fn cache() -> &'static RasterCache {
+    static C: OnceLock<RasterCache> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -218,9 +230,11 @@ fn rasterize(t: &Table, rec: &Rec, n: i32) -> Raster {
 
     let data = pm.data();
     let mut argb = Vec::with_capacity((n * n) as usize);
-    for p in data.chunks_exact(4) {
+    for p in data.as_chunks::<4>().0 {
         // tiny-skia 给的是预乘 RGBA，本项目的 Canvas 用预乘 ARGB
-        argb.push(((p[3] as u32) << 24) | ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32);
+        argb.push(
+            ((p[3] as u32) << 24) | ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32,
+        );
     }
     Raster { w: n, argb }
 }
@@ -253,9 +267,13 @@ mod tests {
         // 纯矢量：36px 与 24px 走的是同一条路径，只是采样密度不同
         let a = render('🎉' as u32, 24).expect("24");
         let b = render('🎉' as u32, 48).expect("48");
-        let opaque = |r: &Raster| r.argb.iter().filter(|p| *p >> 24 > 200).count() as f32
-            / (r.w * r.w) as f32;
-        assert!((opaque(&a) - opaque(&b)).abs() < 0.05, "两档尺寸的覆盖率应接近");
+        let opaque = |r: &Raster| {
+            r.argb.iter().filter(|p| *p >> 24 > 200).count() as f32 / (r.w * r.w) as f32
+        };
+        assert!(
+            (opaque(&a) - opaque(&b)).abs() < 0.05,
+            "两档尺寸的覆盖率应接近"
+        );
     }
 
     #[test]

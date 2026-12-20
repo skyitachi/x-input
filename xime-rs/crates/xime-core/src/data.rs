@@ -75,12 +75,9 @@ fn candidate_dirs() -> Vec<PathBuf> {
 fn resolved_dir() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        for d in candidate_dirs() {
-            if d.join("dict.bin").is_file() {
-                return Some(d);
-            }
-        }
-        None
+        candidate_dirs()
+            .into_iter()
+            .find(|d| d.join("dict.bin").is_file())
     })
     .as_deref()
 }

@@ -302,7 +302,12 @@ fn unpremul(c: u32) -> (u8, u8, u8, u8) {
         return (0, 0, 0, 0);
     }
     let un = |v: u32| (((v * 255 + a / 2) / a).min(255)) as u8;
-    (a as u8, un((c >> 16) & 0xFF), un((c >> 8) & 0xFF), un(c & 0xFF))
+    (
+        a as u8,
+        un((c >> 16) & 0xFF),
+        un((c >> 8) & 0xFF),
+        un(c & 0xFF),
+    )
 }
 
 fn opaque_rgb(c: u32) -> u32 {
@@ -488,8 +493,14 @@ pub fn parse(text: &str) -> SkinManifest {
 impl SkinManifest {
     /// `[supports].themes` 只声明单一明暗模式时返回该模式。
     fn supported_mode(&self) -> Option<bool> {
-        let has_light = self.themes.iter().any(|t| t.trim().eq_ignore_ascii_case("light"));
-        let has_dark = self.themes.iter().any(|t| t.trim().eq_ignore_ascii_case("dark"));
+        let has_light = self
+            .themes
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case("light"));
+        let has_dark = self
+            .themes
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case("dark"));
         match (has_light, has_dark) {
             (true, false) => Some(false),
             (false, true) => Some(true),
@@ -546,7 +557,11 @@ impl SkinManifest {
         theme.name = self.theme_name();
         theme.dark = effective_dark;
 
-        let palette = if effective_dark { &self.dark } else { &self.light };
+        let palette = if effective_dark {
+            &self.dark
+        } else {
+            &self.light
+        };
         let mut c: Colors = theme.colors;
 
         if let Some(v) = palette.text {
@@ -652,7 +667,10 @@ impl SkinManifest {
         if let Some(v) = self.geometry.border_width_dip {
             m.border_w = clamp_i(v, 0, 8);
         }
-        if let Some(v) = palette.show_selected_bar.or(self.geometry.show_selected_bar) {
+        if let Some(v) = palette
+            .show_selected_bar
+            .or(self.geometry.show_selected_bar)
+        {
             m.show_selected_bar = v;
         }
 
@@ -736,7 +754,9 @@ pub fn load_skin_file(path: &Path) -> Option<SkinManifest> {
     let mut m = parse(&text);
     if m.id.trim().is_empty() {
         let inferred = if path.file_name().and_then(|s| s.to_str()) == Some(SKIN_FILE_NAME) {
-            path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str())
+            path.parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
         } else {
             path.file_stem().and_then(|s| s.to_str())
         };
@@ -852,7 +872,10 @@ text = "MIT"
         assert_eq!(th.metrics.min_width, 176);
         assert_eq!(th.metrics.radius, 12);
         assert_eq!(th.metrics.hl_radius, 6);
-        assert_eq!((th.metrics.pad_x, th.metrics.pad_y, th.metrics.item_pad_x), (5, 5, 10));
+        assert_eq!(
+            (th.metrics.pad_x, th.metrics.pad_y, th.metrics.item_pad_x),
+            (5, 5, 10)
+        );
         assert_eq!(th.metrics.border_w, 2);
         assert!(th.metrics.show_selected_bar);
     }
@@ -863,10 +886,19 @@ text = "MIT"
         assert_eq!(parse_css_color(" #abc "), Some(argb(255, 0xaa, 0xbb, 0xcc)));
         // #RGBA：alpha 在后
         assert_eq!(parse_css_color("#f08a"), Some(argb(0xaa, 0xff, 0x00, 0x88)));
-        assert_eq!(parse_css_color("#1a1b26"), Some(argb(255, 0x1a, 0x1b, 0x26)));
+        assert_eq!(
+            parse_css_color("#1a1b26"),
+            Some(argb(255, 0x1a, 0x1b, 0x26))
+        );
         // #RRGGBBAA：alpha 在后（不同于 config::parse_color 的 #AARRGGBB）
-        assert_eq!(parse_css_color("#1a1b2680"), Some(argb(0x80, 0x1a, 0x1b, 0x26)));
-        assert_eq!(parse_css_color("rgb(44, 122, 75)"), Some(argb(255, 44, 122, 75)));
+        assert_eq!(
+            parse_css_color("#1a1b2680"),
+            Some(argb(0x80, 0x1a, 0x1b, 0x26))
+        );
+        assert_eq!(
+            parse_css_color("rgb(44, 122, 75)"),
+            Some(argb(255, 44, 122, 75))
+        );
         assert_eq!(
             parse_css_color("rgba( 44 , 122 , 75 , 0.5 )"),
             Some(argb(128, 44, 122, 75))
@@ -890,7 +922,10 @@ text = "MIT"
         let accent = argb(255, 0x7F, 0xE0, 0x8E);
         let th = m.to_theme(false);
         assert_eq!(th.colors.accent, accent);
-        assert_eq!(th.colors.sel_bg, accent, "system 基底仅设 accent 时为实心选中底");
+        assert_eq!(
+            th.colors.sel_bg, accent,
+            "system 基底仅设 accent 时为实心选中底"
+        );
         assert_eq!(th.colors.preedit, accent);
         assert_eq!(th.colors.preedit_caret, accent);
         assert_eq!(th.colors.selected_bar, accent);
@@ -901,9 +936,7 @@ text = "MIT"
         // dark 模式未设 accent -> 沿用 base Omarchy 强调色
         assert_eq!(th.colors.accent, Theme::omarchy_default().colors.accent);
 
-        let m2 = parse(
-            "base = \"omarchy\"\n[candidate.dark]\naccent = \"#7FE08E\"\n",
-        );
+        let m2 = parse("base = \"omarchy\"\n[candidate.dark]\naccent = \"#7FE08E\"\n");
         let th2 = m2.to_theme(false);
         assert_eq!(th2.colors.sel_bg, argb(0x24, 0x7F, 0xE0, 0x8E));
         assert_eq!(th2.colors.preedit, argb(255, 0x7F, 0xE0, 0x8E));
@@ -923,19 +956,15 @@ text = "MIT"
     #[test]
     fn opaque_selected_bg_derives_readable_text() {
         // 浅色不透明选中底 -> 自动取深色文字，并派生 82% alpha 序号
-        let light_sel = parse(
-            "base = \"system\"\n[candidate.light]\nselected = \"#F7F5F0\"\n",
-        )
-        .to_theme(false);
+        let light_sel =
+            parse("base = \"system\"\n[candidate.light]\nselected = \"#F7F5F0\"\n").to_theme(false);
         let ink = argb(255, 0x1A, 0x1A, 0x1A);
         assert_eq!(light_sel.colors.sel_text, ink);
         assert_eq!(light_sel.colors.sel_number, argb(0xD1, 0x1A, 0x1A, 0x1A));
 
         // 深色不透明选中底 -> 自动取白色文字
-        let dark_sel = parse(
-            "base = \"system\"\n[candidate.light]\nselected = \"#1A2B3C\"\n",
-        )
-        .to_theme(false);
+        let dark_sel =
+            parse("base = \"system\"\n[candidate.light]\nselected = \"#1A2B3C\"\n").to_theme(false);
         let white = argb(255, 255, 255, 255);
         assert_eq!(dark_sel.colors.sel_text, white);
         assert_eq!(dark_sel.colors.sel_number, argb(0xD1, 255, 255, 255));
@@ -948,10 +977,8 @@ text = "MIT"
         assert_eq!(explicit.colors.sel_text, argb(255, 0x12, 0x34, 0x56));
         assert_eq!(explicit.colors.sel_number, argb(255, 0x65, 0x43, 0x21));
 
-        let translucent = parse(
-            "base = \"light\"\n[candidate.light]\naccent = \"#2C7A4B\"\n",
-        )
-        .to_theme(false);
+        let translucent =
+            parse("base = \"light\"\n[candidate.light]\naccent = \"#2C7A4B\"\n").to_theme(false);
         // 14% 透明底（alpha 36 < 217）沿用 base 选中前景
         assert_eq!(translucent.colors.sel_bg, argb(0x24, 0x2C, 0x7A, 0x4B));
         assert_eq!((translucent.colors.sel_bg >> 24) & 0xFF, 0x24);
@@ -1006,7 +1033,9 @@ name = "OFL"
         for ok in ["shuishan", "my-skin_1", "水杉", "a.b"] {
             assert!(is_valid_skin_id(ok), "{ok} 应为合法 id");
         }
-        for bad in ["", ".", "..", "../etc", "a/b", "a\\b", "a\0b", ".hidden", "foo..bar"] {
+        for bad in [
+            "", ".", "..", "../etc", "a/b", "a\\b", "a\0b", ".hidden", "foo..bar",
+        ] {
             assert!(!is_valid_skin_id(bad), "{bad:?} 应被拒绝");
         }
         assert!(find_skin("../etc").is_none());
@@ -1014,10 +1043,7 @@ name = "OFL"
     }
 
     fn tmp_root(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "xime-skin-test-{tag}-{}",
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("xime-skin-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1111,7 +1137,11 @@ name = "OFL"
         assert_eq!(manifest.to_theme(false).colors.bg, argb(255, 1, 2, 3));
 
         // 清单缺 id 时由目录名推断
-        let no_id = write_skin(&config_dir, "gamma", "[candidate.light]\nsurface = \"#445566\"\n");
+        let no_id = write_skin(
+            &config_dir,
+            "gamma",
+            "[candidate.light]\nsurface = \"#445566\"\n",
+        );
         let m = load_skin_file(&no_id).unwrap();
         assert_eq!(m.id, "gamma");
         assert_eq!(m.to_theme(false).name, "gamma");

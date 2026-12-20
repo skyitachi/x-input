@@ -92,10 +92,7 @@ pub enum Action {
 
 impl FormModel {
     pub fn build(doc: &SettingsDoc, diag: &Diag) -> FormModel {
-        let groups = GROUPS
-            .iter()
-            .map(|g| build_group(g, doc, diag))
-            .collect();
+        let groups = GROUPS.iter().map(|g| build_group(g, doc, diag)).collect();
         FormModel {
             groups,
             dirty: doc.is_dirty(),
@@ -248,16 +245,20 @@ mod tests {
 
     #[test]
     fn cols_hidden_unless_grid() {
-        let mut s = Settings::default();
-        s.layout = crate::popup::Layout::Horizontal;
+        let s = Settings {
+            layout: crate::popup::Layout::Horizontal,
+            ..Settings::default()
+        };
         let doc = doc_with(s);
         let mut form = FormModel::build(&doc, &Diag::default());
         form.refresh_visibility();
         let cols = form.field(field_id::COLS).expect("没有列数这一项");
         assert!(!cols.visible, "横排时不该显示列数");
 
-        let mut s = Settings::default();
-        s.layout = crate::popup::Layout::Grid;
+        let s = Settings {
+            layout: crate::popup::Layout::Grid,
+            ..Settings::default()
+        };
         let doc = doc_with(s);
         let mut form = FormModel::build(&doc, &Diag::default());
         form.refresh_visibility();
@@ -266,11 +267,13 @@ mod tests {
 
     #[test]
     fn app_table_reflects_settings() {
-        let mut s = Settings::default();
-        s.apps = vec![crate::config::AppRule {
-            pattern: "konsole".into(),
-            chinese: false,
-        }];
+        let s = Settings {
+            apps: vec![crate::config::AppRule {
+                pattern: "konsole".into(),
+                chinese: false,
+            }],
+            ..Settings::default()
+        };
         let doc = doc_with(s);
         let form = FormModel::build(&doc, &Diag::default());
         let f = form.field(field_id::APPS).unwrap();

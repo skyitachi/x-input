@@ -39,7 +39,11 @@ impl Shm {
             unsafe { libc::close(fd) };
             return Err(e);
         }
-        Ok(Shm { fd, ptr: p as *mut u8, len })
+        Ok(Shm {
+            fd,
+            ptr: p as *mut u8,
+            len,
+        })
     }
 
     pub fn upload_bytes(&mut self, bytes: &[u8]) {

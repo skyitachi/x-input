@@ -63,7 +63,13 @@ impl ShmBuffer {
         proto::create_pool(conn, shm_global, pool, fd, size as i32)?;
         let buffer = conn.alloc_id();
         proto::pool_create_buffer(conn, pool, buffer, 0, w, h, stride, SHM_FORMAT_ARGB8888)?;
-        *slot = Some(ShmBuffer { shm, pool, buffer, w, h });
+        *slot = Some(ShmBuffer {
+            shm,
+            pool,
+            buffer,
+            w,
+            h,
+        });
         Ok(slot.as_mut().expect("刚写入缓冲"))
     }
 
@@ -91,9 +97,7 @@ mod tests {
 
     fn socketpair() -> (RawFd, RawFd) {
         let mut fds = [0 as RawFd; 2];
-        let r = unsafe {
-            libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr())
-        };
+        let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
         assert_eq!(r, 0, "socketpair 失败");
         (fds[0], fds[1])
     }
@@ -135,9 +139,21 @@ mod tests {
             (buf.pool, buf.buffer)
         };
         let msgs = collect(&mut peer);
-        assert_eq!(msgs.len(), 2, "首次创建应只发 create_pool + pool_create_buffer");
-        assert_eq!((msgs[0].obj, msgs[0].opcode), (SHM_GLOBAL, 0), "wl_shm.create_pool");
-        assert_eq!((msgs[1].obj, msgs[1].opcode), (first.0, 0), "wl_shm_pool.create_buffer");
+        assert_eq!(
+            msgs.len(),
+            2,
+            "首次创建应只发 create_pool + pool_create_buffer"
+        );
+        assert_eq!(
+            (msgs[0].obj, msgs[0].opcode),
+            (SHM_GLOBAL, 0),
+            "wl_shm.create_pool"
+        );
+        assert_eq!(
+            (msgs[1].obj, msgs[1].opcode),
+            (first.0, 0),
+            "wl_shm_pool.create_buffer"
+        );
         assert!(peer.take_fd() >= 0, "create_pool 应随消息带一个 fd");
 
         let second = {
@@ -168,10 +184,26 @@ mod tests {
         };
         let msgs = collect(&mut peer);
         assert_eq!(msgs.len(), 4, "换尺寸应发 4 条请求");
-        assert_eq!((msgs[0].obj, msgs[0].opcode), (first.1, 0), "先 wl_buffer.destroy");
-        assert_eq!((msgs[1].obj, msgs[1].opcode), (first.0, 1), "再 wl_shm_pool.destroy");
-        assert_eq!((msgs[2].obj, msgs[2].opcode), (SHM_GLOBAL, 0), "重新 create_pool");
-        assert_eq!((msgs[3].obj, msgs[3].opcode), (second.0, 0), "重新 create_buffer");
+        assert_eq!(
+            (msgs[0].obj, msgs[0].opcode),
+            (first.1, 0),
+            "先 wl_buffer.destroy"
+        );
+        assert_eq!(
+            (msgs[1].obj, msgs[1].opcode),
+            (first.0, 1),
+            "再 wl_shm_pool.destroy"
+        );
+        assert_eq!(
+            (msgs[2].obj, msgs[2].opcode),
+            (SHM_GLOBAL, 0),
+            "重新 create_pool"
+        );
+        assert_eq!(
+            (msgs[3].obj, msgs[3].opcode),
+            (second.0, 0),
+            "重新 create_buffer"
+        );
         assert_ne!(first, second, "换尺寸后应使用新的 pool/buffer");
         assert!(peer.take_fd() >= 0, "重建的 create_pool 应带 fd");
     }
@@ -195,8 +227,16 @@ mod tests {
 
         let msgs = collect(&mut peer);
         assert_eq!(msgs.len(), 2);
-        assert_eq!((msgs[0].obj, msgs[0].opcode), (ids.1, 0), "wl_buffer.destroy");
-        assert_eq!((msgs[1].obj, msgs[1].opcode), (ids.0, 1), "wl_shm_pool.destroy");
+        assert_eq!(
+            (msgs[0].obj, msgs[0].opcode),
+            (ids.1, 0),
+            "wl_buffer.destroy"
+        );
+        assert_eq!(
+            (msgs[1].obj, msgs[1].opcode),
+            (ids.0, 1),
+            "wl_shm_pool.destroy"
+        );
     }
 
     #[test]

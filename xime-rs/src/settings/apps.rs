@@ -102,7 +102,11 @@ impl AppCatalog {
         entries.sort_by(|a, b| {
             a.source
                 .cmp(&b.source)
-                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
                 .then_with(|| a.key.cmp(&b.key))
         });
         AppCatalog { entries }
@@ -190,7 +194,9 @@ fn scan_desktop_dir(
     prefer_zh: bool,
     map: &mut HashMap<String, AppEntry>,
 ) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for ent in rd.flatten() {
         let path = ent.path();
         let Ok(ft) = ent.file_type() else { continue };
@@ -202,7 +208,9 @@ fn scan_desktop_dir(
             continue;
         }
         let is_file = if ft.is_symlink() {
-            std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false)
+            std::fs::metadata(&path)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
         } else {
             ft.is_file()
         };
@@ -218,7 +226,9 @@ fn scan_desktop_dir(
         if id.is_empty() || id == ".desktop" {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         let content = String::from_utf8_lossy(&bytes);
         if let Some(entry) = parse_desktop_str(id, &content, prefer_zh) {
             upsert(map, entry);
@@ -545,10 +555,7 @@ mod tests {
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "xime-apps-test-{tag}-{}",
-            std::process::id()
-        ));
+        let d = std::env::temp_dir().join(format!("xime-apps-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -659,9 +666,7 @@ mod tests {
     #[test]
     fn desktop_id_strips_telegram_hash_suffix() {
         assert_eq!(
-            normalize_desktop_id(
-                "org.telegram.desktop._87a060d977c35c495d2bd98c2d47db86.desktop"
-            ),
+            normalize_desktop_id("org.telegram.desktop._87a060d977c35c495d2bd98c2d47db86.desktop"),
             Some("telegram".into())
         );
     }
@@ -683,7 +688,7 @@ mod tests {
         let cat = AppCatalog::from_sources(
             Some("konsole".into()),
             vec![("konsole".into(), false)],
-            &[d.clone()],
+            std::slice::from_ref(&d),
             true,
         );
         assert_eq!(
@@ -700,20 +705,19 @@ mod tests {
 
     #[test]
     fn catalog_filters_out_xime_settings_from_focus() {
-        let cat = AppCatalog::from_sources(
-            Some("xime-settings".into()),
-            Vec::new(),
-            &[],
-            false,
-        );
+        let cat = AppCatalog::from_sources(Some("xime-settings".into()), Vec::new(), &[], false);
         assert!(cat.entries.is_empty());
     }
 
     #[test]
     fn catalog_skips_empty_stem_dot_desktop_file() {
         let d = tmp_dir("empty-stem");
-        write_desktop(&d, ".desktop", "[Desktop Entry]\nType=Application\nName=Bad\nExec=bad\n");
-        let cat = AppCatalog::from_sources(None, Vec::new(), &[d.clone()], false);
+        write_desktop(
+            &d,
+            ".desktop",
+            "[Desktop Entry]\nType=Application\nName=Bad\nExec=bad\n",
+        );
+        let cat = AppCatalog::from_sources(None, Vec::new(), std::slice::from_ref(&d), false);
         assert!(cat.entries.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -730,9 +734,7 @@ mod tests {
 
     #[test]
     fn catalog_search_respects_limit_and_reports_truncation() {
-        let entries = (0..25)
-            .map(|i| entry(&format!("app{i:02}")))
-            .collect();
+        let entries = (0..25).map(|i| entry(&format!("app{i:02}"))).collect();
         let cat = AppCatalog { entries };
         let (hits, truncated) = cat.search("app", 20);
         assert_eq!(hits.len(), 20);

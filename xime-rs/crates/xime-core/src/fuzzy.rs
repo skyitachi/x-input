@@ -28,31 +28,31 @@ static SYLLABLES: &[&str] = &[
     "cong", "cou", "cu", "cuan", "cui", "cun", "cuo", "da", "dai", "dan", "dang", "dao", "de",
     "dei", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan",
     "dui", "dun", "duo", "e", "ei", "en", "er", "fa", "fan", "fang", "fei", "fen", "feng", "fo",
-    "fou", "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu",
-    "gua", "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai", "han", "hang", "hao", "he",
-    "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
-    "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue",
-    "jun", "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku",
-    "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo", "la", "lai", "lan", "lang", "lao", "le",
-    "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "long", "lou",
-    "lu", "luan", "lun", "luo", "lv", "lve", "m", "ma", "mai", "man", "mang", "mao", "me", "mei",
-    "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu", "na",
-    "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie",
-    "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nun", "nuo", "nv", "nve", "o", "ou", "pa",
-    "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping",
-    "po", "pou", "pu", "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu",
-    "qu", "quan", "que", "qun", "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou",
-    "ru", "ruan", "rui", "run", "ruo", "sa", "sai", "san", "sang", "sao", "se", "sen", "seng",
-    "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu",
-    "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan",
-    "sui", "sun", "suo", "ta", "tai", "tan", "tang", "tao", "te", "teng", "ti", "tian", "tiao",
-    "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo", "wa", "wai", "wan", "wang",
-    "wei", "wen", "weng", "wo", "wu", "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing",
-    "xiong", "xiu", "xu", "xuan", "xue", "xun", "ya", "yan", "yang", "yao", "ye", "yi", "yin",
-    "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun", "za", "zai", "zan", "zang", "zao",
-    "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen",
-    "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun",
-    "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
+    "fou", "fu", "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou",
+    "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo", "ha", "hai", "han", "hang", "hao",
+    "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun",
+    "huo", "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju",
+    "juan", "jue", "jun", "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong",
+    "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo", "la", "lai", "lan", "lang",
+    "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu",
+    "long", "lou", "lu", "luan", "lun", "luo", "lv", "lve", "m", "ma", "mai", "man", "mang", "mao",
+    "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou",
+    "mu", "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang",
+    "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nun", "nuo", "nv", "nve",
+    "o", "ou", "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao",
+    "pie", "pin", "ping", "po", "pou", "pu", "qi", "qia", "qian", "qiang", "qiao", "qie", "qin",
+    "qing", "qiong", "qiu", "qu", "quan", "que", "qun", "ran", "rang", "rao", "re", "ren", "reng",
+    "ri", "rong", "rou", "ru", "ruan", "rui", "run", "ruo", "sa", "sai", "san", "sang", "sao",
+    "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng",
+    "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song",
+    "sou", "su", "suan", "sui", "sun", "suo", "ta", "tai", "tan", "tang", "tao", "te", "teng",
+    "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo", "wa",
+    "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu", "xi", "xia", "xian", "xiang", "xiao",
+    "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun", "ya", "yan", "yang", "yao",
+    "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun", "za", "zai", "zan",
+    "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe",
+    "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang",
+    "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo",
 ];
 
 /// 拼音最长音节（zhuang/chuang/shuang）6 字母
@@ -69,9 +69,10 @@ pub const FUZZY_PENALTY: f32 = 2.0;
 pub const REPAIR_PENALTY: f32 = 4.0;
 
 /// 近似匹配合法的类型，供错拼学习日志与调价分类。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TypoKind {
     /// 方言模糊音（`sijian` -> `shijian`）
+    #[default]
     Fuzzy = 0,
     /// 相邻字母颠倒（`sahng` -> `shang`）
     Transpose = 1,
@@ -81,12 +82,6 @@ pub enum TypoKind {
     Substitute = 3,
     /// 漏打/多打一个字母
     InsertDel = 4,
-}
-
-impl Default for TypoKind {
-    fn default() -> Self {
-        TypoKind::Fuzzy
-    }
 }
 
 impl TypoKind {
@@ -659,15 +654,22 @@ mod tests {
         let mut got = Vec::new();
         let mut b = [0usize; 33];
         let sp = split("nihap", &mut b);
-        for_each_tail_repair("nihap", &b, sp.n, &mut tmp, &mut buf, &mut |v| got.push(v.to_string()));
-        assert!(got.iter().any(|v| v == "nihao"), "应能修复成 nihao，实际 {got:?}");
+        for_each_tail_repair("nihap", &b, sp.n, &mut tmp, &mut buf, &mut |v| {
+            got.push(v.to_string())
+        });
+        assert!(
+            got.iter().any(|v| v == "nihao"),
+            "应能修复成 nihao，实际 {got:?}"
+        );
 
         // 真在打字（nih）时不该乱修：merged = "nih" 本身不是前缀，但只剩 h 残余，
         // hao/hai 等由尾补全负责，这里搜出来的只有 len<=3 的音节，无需断言内容，
         // 只确认不会产生「你好」这种跳步结果。
         got.clear();
         let sp2 = split("nih", &mut b);
-        for_each_tail_repair("nih", &b, sp2.n, &mut tmp, &mut buf, &mut |v| got.push(v.to_string()));
+        for_each_tail_repair("nih", &b, sp2.n, &mut tmp, &mut buf, &mut |v| {
+            got.push(v.to_string())
+        });
         assert!(!got.iter().any(|v| v == "你好"));
     }
 
@@ -676,8 +678,13 @@ mod tests {
         let mut tmp = String::new();
         let mut buf = String::new();
         let mut got = Vec::new();
-        for_each_repair("nihap", 2, &mut tmp, &mut buf, &mut |v| got.push(v.to_string()));
-        assert!(got.iter().any(|v| v == "nihao"), "应能修复成 nihao，实际 {got:?}");
+        for_each_repair("nihap", 2, &mut tmp, &mut buf, &mut |v| {
+            got.push(v.to_string())
+        });
+        assert!(
+            got.iter().any(|v| v == "nihao"),
+            "应能修复成 nihao，实际 {got:?}"
+        );
     }
 
     #[test]

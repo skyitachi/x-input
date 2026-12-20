@@ -103,7 +103,13 @@ pub trait PopupSink: Send + Sync {
     fn show_frame(&self, rect: (i32, i32, i32, i32), frame: &crate::popup::CandidateFrame);
 
     /// 旧接口默认转发：把「候选 + 选中项 + 模式」组装成最小 CandidateFrame。
-    fn show(&self, rect: (i32, i32, i32, i32), cands: &[String], sel: usize, mode: crate::popup::Mode) {
+    fn show(
+        &self,
+        rect: (i32, i32, i32, i32),
+        cands: &[String],
+        sel: usize,
+        mode: crate::popup::Mode,
+    ) {
         let frame = crate::popup::CandidateFrame {
             preedit: String::new(),
             cands: cands.to_vec(),
@@ -178,7 +184,12 @@ fn en_completion_enabled() -> bool {
 impl Global {
     pub fn new(variant: Variant, verbose: bool, tag: &'static str) -> Arc<Global> {
         // 多前端共享中英状态（见 im_state 模块）：文件里有就以文件为准
-        Self::with_initial(crate::im_state::read().unwrap_or(true), variant, verbose, tag)
+        Self::with_initial(
+            crate::im_state::read().unwrap_or(true),
+            variant,
+            verbose,
+            tag,
+        )
     }
 
     /// 不读 `im_state` 的构造入口：`--en` 启动与单测用。
@@ -263,14 +274,25 @@ impl Global {
             };
             // 没有光标位置就不弹：layer 后端会把提示按 (0,0) 丢到屏幕左上角，
             // 比不弹更让人困惑。优先用调用方的，其次用全局最近一次的。
-            let Some(rect) = rect.or(g.last_rect) else { return };
+            let Some(rect) = rect.or(g.last_rect) else {
+                return;
+            };
             let Some(sink) = g.popup.clone() else { return };
             g.osd_gen += 1;
-            let label = if g.active_override.unwrap_or(g.chinese) { "中" } else { "EN" };
+            let label = if g.active_override.unwrap_or(g.chinese) {
+                "中"
+            } else {
+                "EN"
+            };
             (sink, label.to_string(), g.osd_gen, rect)
         };
 
-        sink.show(rect, std::slice::from_ref(&label), 0, crate::popup::Mode::Osd);
+        sink.show(
+            rect,
+            std::slice::from_ref(&label),
+            0,
+            crate::popup::Mode::Osd,
+        );
 
         let me = Arc::clone(self);
         std::thread::spawn(move || {
@@ -354,7 +376,10 @@ impl Global {
     }
 
     pub fn variant(&self) -> Variant {
-        self.inner.lock().map(|g| g.variant).unwrap_or(Variant::Hans)
+        self.inner
+            .lock()
+            .map(|g| g.variant)
+            .unwrap_or(Variant::Hans)
     }
 
     /// 简繁切换（Ctrl+Shift+F），返回切换后的形态，调用方据此就地重算
@@ -492,7 +517,10 @@ impl Global {
             (g.verbose, g.tag)
         };
         if verbose {
-            eprintln!("{tag}: 同步为{}（另一前端切换）", if zh { "中文" } else { "英文" });
+            eprintln!(
+                "{tag}: 同步为{}（另一前端切换）",
+                if zh { "中文" } else { "英文" }
+            );
         }
         Some(zh)
     }
@@ -642,12 +670,7 @@ pub fn key_zh(st: &mut CtxInner, keyval: u32) -> Outcome {
 /// 中文模式的可参数化按键处理，供三前端共用：
 /// - `page_size`：每页候选数（DBus/IBus 固定 9；Wayland 按候选窗形态 6 或 9）
 /// - `enter_raw`：回车是否上屏原始拼音（Wayland 沿用回车提交原拼音的习惯；DBus/IBus 回车提交首选）
-pub fn key_zh_with(
-    st: &mut CtxInner,
-    keyval: u32,
-    page_size: usize,
-    enter_raw: bool,
-) -> Outcome {
+pub fn key_zh_with(st: &mut CtxInner, keyval: u32, page_size: usize, enter_raw: bool) -> Outcome {
     let composing = st.engine.active();
 
     if composing {
@@ -756,8 +779,7 @@ pub fn key_zh_with(
     // 这里不会被误判成标点。
     if let Some(p) = punct_of(keyval) {
         let cand = if composing {
-            pick_engine(&st.engine, st.page * page_size)
-                .unwrap_or_else(|| st.engine.input.clone())
+            pick_engine(&st.engine, st.page * page_size).unwrap_or_else(|| st.engine.input.clone())
         } else {
             String::new()
         };
@@ -1016,8 +1038,7 @@ fn commit_upper(st: &mut CtxInner, c: char) -> Outcome {
 
 pub fn commit_upper_with(st: &mut CtxInner, c: char, page_size: usize) -> Outcome {
     let head = if st.engine.active() {
-        pick_engine(&st.engine, st.page * page_size)
-            .unwrap_or_else(|| st.engine.input.clone())
+        pick_engine(&st.engine, st.page * page_size).unwrap_or_else(|| st.engine.input.clone())
     } else {
         String::new()
     };
@@ -1309,7 +1330,11 @@ mod tests {
         let sink = Arc::new(RecSink::default());
         g.set_popup(Some(sink.clone()));
         g.flash_mode_for(Some((10, 20, 2, 20)), 10);
-        assert_eq!(sink.osd_shows.load(Ordering::SeqCst), 1, "应当以 Osd 形态出窗");
+        assert_eq!(
+            sink.osd_shows.load(Ordering::SeqCst),
+            1,
+            "应当以 Osd 形态出窗"
+        );
         std::thread::sleep(std::time::Duration::from_millis(80));
         assert_eq!(sink.hides.load(Ordering::SeqCst), 1, "到期应当收回");
     }
@@ -1382,7 +1407,10 @@ mod tests {
         let mut st = ctx();
         handle_key(&g, &mut st, KS_SHIFT_L, 0, false);
         handle_key(&g, &mut st, 'a' as u32, ST_SHIFT, false);
-        assert!(!shift_click(&mut st, KS_SHIFT_L, true), "敲过别的键就不算单击");
+        assert!(
+            !shift_click(&mut st, KS_SHIFT_L, true),
+            "敲过别的键就不算单击"
+        );
         assert!(g.chinese());
     }
 
@@ -1416,7 +1444,10 @@ mod tests {
 
         let out = handle_key(&g, &mut st, 'B' as u32, ST_SHIFT, false);
         let text = out.commit.expect("组字中按大写要有上屏内容");
-        assert!(text.ends_with('B'), "上屏内容要以大写字母收尾，实际 {text:?}");
+        assert!(
+            text.ends_with('B'),
+            "上屏内容要以大写字母收尾，实际 {text:?}"
+        );
         assert!(!st.engine.active(), "上屏后拼音串要清掉");
     }
 
@@ -1439,7 +1470,7 @@ mod tests {
         g.set_im(IM_ZH);
         let mut st = ctx();
         st.chinese_override = Some(false); // 该应用默认英文
-        // en_completion 默认关，英文态应纯透传
+                                           // en_completion 默认关，英文态应纯透传
         let out = handle_key(&g, &mut st, 'a' as u32, 0, false);
         assert!(!out.consumed, "英文态应把按键交回应用");
         assert!(out.commit.is_none(), "英文直通不该提交任何字符");

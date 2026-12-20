@@ -231,7 +231,16 @@ mod tests {
     fn wps_aliases_share_one_key() {
         // KWin 的 resourceClass、桌面文件的 StartupWMClass、各组件可执行名都不一样，
         // 但必须落到同一个键，否则 [apps] wps = zh 在 WPS 里永远不生效。
-        for raw in ["wps", "WPS", "wpsoffice", "/usr/bin/wps", "wps-office", "wpspdf", "et", "wpp"] {
+        for raw in [
+            "wps",
+            "WPS",
+            "wpsoffice",
+            "/usr/bin/wps",
+            "wps-office",
+            "wpspdf",
+            "et",
+            "wpp",
+        ] {
             assert_eq!(key(raw), "wps", "{raw} 应收敛到 wps");
         }
         assert_eq!(key("/usr/bin/konsole"), "konsole", "非 WPS 应用不受影响");

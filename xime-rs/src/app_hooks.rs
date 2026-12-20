@@ -51,7 +51,11 @@ impl Desktop {
 /// 所以按子串匹配而不是全等。
 pub fn desktop() -> Desktop {
     let mut hay = String::new();
-    for k in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"] {
+    for k in [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ] {
         if let Ok(v) = std::env::var(k) {
             hay.push_str(&v.to_ascii_lowercase());
             hay.push(':');
@@ -140,11 +144,16 @@ pub fn install(verbose: bool) {
         }
         Desktop::Gnome => install_gnome(&data),
         Desktop::Hyprland => {
-            println!("Hyprland 不需要安装组件：xime 直接问合成器的 IPC socket（与 hyprctl 同一个）。");
+            println!(
+                "Hyprland 不需要安装组件：xime 直接问合成器的 IPC socket（与 hyprctl 同一个）。"
+            );
             println!("按应用分中英已可用，只要 [apps] 里有规则。");
         }
         Desktop::Deepin | Desktop::Other | Desktop::Unknown => {
-            println!("{} 上不需要装组件：带 fcitx5 模块的应用由 fcitx5 前端直接给出程序名，", d.label());
+            println!(
+                "{} 上不需要装组件：带 fcitx5 模块的应用由 fcitx5 前端直接给出程序名，",
+                d.label()
+            );
             println!("纯 X11 会话则由 xime 自己读 _NET_ACTIVE_WINDOW。");
             println!();
             println!("如果这里是 KDE / GNOME 却识别错了，请检查 XDG_CURRENT_DESKTOP。");
@@ -265,7 +274,9 @@ pub fn uninstall() {
 /// 这个 crate 没有直接依赖 serde，只有 zbus 内部在用。
 fn kwin_call_str(method: &str, arg: &str) -> Result<(), String> {
     futures_lite::future::block_on(async {
-        let conn = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| e.to_string())?;
         conn.call_method(
             Some("org.kde.KWin"),
             "/Scripting",
@@ -282,7 +293,9 @@ fn kwin_call_str(method: &str, arg: &str) -> Result<(), String> {
 /// 同 [`kwin_call_str`]，用于不带参数的方法（start）。
 fn kwin_call_unit(method: &str) -> Result<(), String> {
     futures_lite::future::block_on(async {
-        let conn = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| e.to_string())?;
         conn.call_method(
             Some("org.kde.KWin"),
             "/Scripting",
@@ -299,7 +312,9 @@ fn kwin_call_unit(method: &str) -> Result<(), String> {
 /// 让 KWin 重读配置（`org.kde.KWin` 的 `reconfigure`），使 kwinrc 的改动生效。
 fn kwin_reconfigure() -> Result<(), String> {
     futures_lite::future::block_on(async {
-        let conn = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| e.to_string())?;
         conn.call_method(
             Some("org.kde.KWin"),
             "/KWin",

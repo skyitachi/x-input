@@ -28,7 +28,10 @@ pub struct Msg {
 
 impl Msg {
     pub fn new() -> Self {
-        Msg { buf: Vec::with_capacity(64), fds: Vec::new() }
+        Msg {
+            buf: Vec::with_capacity(64),
+            fds: Vec::new(),
+        }
     }
 
     pub fn u32(&mut self, v: u32) -> &mut Self {
@@ -61,9 +64,15 @@ impl Msg {
     }
 
     fn pad(&mut self) {
-        while self.buf.len() % 4 != 0 {
+        while !self.buf.len().is_multiple_of(4) {
             self.buf.push(0);
         }
+    }
+}
+
+impl Default for Msg {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -100,7 +109,6 @@ impl Args {
         let s = raw.split(|&c| c == 0).next().unwrap_or(&[]);
         Some(String::from_utf8_lossy(s).into_owned())
     }
-
 }
 
 pub struct Incoming {
@@ -156,7 +164,10 @@ impl Conn {
         let bytes = cpath.as_bytes();
         if bytes.len() >= addr.sun_path.len() {
             unsafe { libc::close(fd) };
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket 路径过长"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket 路径过长",
+            ));
         }
         for (i, b) in bytes.iter().enumerate() {
             addr.sun_path[i] = *b as libc::c_char;
@@ -194,7 +205,12 @@ impl Conn {
                 libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
             }
         }
-        Conn { fd, next_id: 2, rbuf: Vec::with_capacity(4096), rfds: VecDeque::new() }
+        Conn {
+            fd,
+            next_id: 2,
+            rbuf: Vec::with_capacity(4096),
+            rfds: VecDeque::new(),
+        }
     }
 
     /// 分配一个新对象 ID。Wayland 允许客户端单调递增使用 32 位 ID 空间，
@@ -216,7 +232,11 @@ impl Conn {
 
     /// 等待可读。返回是否真的有数据。
     pub fn wait(&mut self, timeout_ms: i32) -> io::Result<bool> {
-        let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if r < 0 {
             let e = io::Error::last_os_error();
@@ -229,7 +249,10 @@ impl Conn {
             return Ok(false);
         }
         if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "合成器关闭了连接"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "合成器关闭了连接",
+            ));
         }
         Ok(true)
     }
@@ -238,8 +261,10 @@ impl Conn {
     pub fn fill(&mut self) -> io::Result<()> {
         loop {
             let mut buf = [0u8; 8192];
-            let mut iov =
-                libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
             let mut cbuf = [0u8; 512];
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
             msg.msg_iov = &mut iov;
@@ -257,7 +282,10 @@ impl Conn {
                 }
             }
             if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::ConnectionReset, "合成器断开连接"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "合成器断开连接",
+                ));
             }
 
             // 收集附属 fd：顺序必须保持，因为消息里的 fd 参数按出现顺序消耗
@@ -295,7 +323,7 @@ impl Conn {
         let size = (sz_op >> 16) as usize;
         let opcode = (sz_op & 0xffff) as u16;
 
-        if size < 8 || size % 4 != 0 {
+        if size < 8 || !size.is_multiple_of(4) {
             // 线格式已经错乱，继续解析只会更糟
             self.rbuf.clear();
             return None;
@@ -307,7 +335,11 @@ impl Conn {
         let body: Vec<u8> = self.rbuf[8..size].to_vec();
         self.rbuf.drain(..size);
 
-        Some(Incoming { obj, opcode, args: Args { data: body, pos: 0 } })
+        Some(Incoming {
+            obj,
+            opcode,
+            args: Args { data: body, pos: 0 },
+        })
     }
 
     /// 取出排队的下一个 fd。
@@ -336,7 +368,9 @@ impl Drop for Conn {
 /// 判断依据只有环境变量（fd 号本身在解析时才用到），供 `--check` 说明当前是
 /// 「合成器拉起」还是「自己连」。
 pub fn inherited_socket_str() -> Option<String> {
-    std::env::var("WAYLAND_SOCKET").ok().filter(|s| !s.trim().is_empty())
+    std::env::var("WAYLAND_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// 取出 WAYLAND_SOCKET 里的 fd。不是合法 fd 就当没设（退回按 WAYLAND_DISPLAY 连），
@@ -420,7 +454,10 @@ fn sendmsg_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
             continue;
         }
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "对合成器的写返回 0"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "对合成器的写返回 0",
+            ));
         }
         let e = io::Error::last_os_error();
         match e.kind() {
@@ -523,9 +560,8 @@ mod tests {
             let mut buf = [0u8; 4096];
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while got.len() < want.len() {
-                let n = unsafe {
-                    libc::recv(b, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-                };
+                let n =
+                    unsafe { libc::recv(b, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
                 if n > 0 {
                     got.extend_from_slice(&buf[..n as usize]);
                 } else if n < 0

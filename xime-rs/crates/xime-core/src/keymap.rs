@@ -254,11 +254,7 @@ impl Keymap {
         // 字母键受 CapsLock 与 Shift 共同影响，其它键只看 Shift
         let is_alpha = (base >= 'a' as u32 && base <= 'z' as u32)
             || (base >= 'A' as u32 && base <= 'Z' as u32);
-        let want_alt = if is_alpha {
-            shift ^ caps
-        } else {
-            shift
-        };
+        let want_alt = if is_alpha { shift ^ caps } else { shift };
         if want_alt && upper != 0 {
             upper
         } else {
