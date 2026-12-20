@@ -1,7 +1,7 @@
 # xime P1 可执行任务计划
 
 > **目标读者**：执行者（Claude Code）
-> **设计依据**：[`docs/p1-architecture-plan.md`](./p1-architecture-plan.md)（架构设计）与 [`.workbuddy/memory/MEMORY.md`](../.workbuddy/memory/MEMORY.md)（长期约定与验证纪律）
+> **设计依据**：[`docs/p1-architecture-plan.md`](./p1-architecture-plan.md)（架构设计）与 [`.workbuddy/memory/MEMORY.md`](../../.workbuddy/memory/MEMORY.md)（长期约定与验证纪律）
 > **状态**：已完成（2026-12-13，`xime` v0.5.0）
 > **总任务数**：21 个原子任务（Phase 1: 4 / Phase 2: 4 / Phase 3: 4 / Phase 4: 5 / Phase 5: 4）
 >
@@ -14,7 +14,7 @@
 
 ## 零、执行前检查清单（Phase 1 之前必须逐项确认）
 
-开始任何代码修改前，先在仓库根目录 `/home/skyitachi/lab/x-input` 与 `xime-rs/` 完成以下基线核对：
+开始任何代码修改前，先在仓库根目录 （仓库根目录） 与 `xime-rs/` 完成以下基线核对：
 
 - [ ] **1. 确认 P0 基线提交与工作区干净，并打回滚标签**
   - 当前 `HEAD` 已处于 P0 提交 `3196472`（`refactor: P0 架构收口（解码器共享 / main 拆分 / 数据外置 mmap）`）。
@@ -38,18 +38,18 @@
 
 | # | 架构文档描述 / 假设 | 实际源码现状 | 修正方案（落点任务） |
 |---|---|---|---|
-| 1 | §2.1 / §2.3 将 `app_mode.rs`、`config.rs` 迁入 `xime-core`，`app_name.rs` 留在主包 | [`xime-rs/src/app_mode.rs`](../xime-rs/src/app_mode.rs) L35 与 [`xime-rs/src/config.rs`](../xime-rs/src/config.rs) L448 均调用 `crate::app_name::normalize(program)`，而 `app_name.rs` 依赖 `zbus` / `futures-lite` / `x11rb` | 将纯字符串函数 `normalize(raw: &str) -> String` 下沉至 `xime_core::app_mode::normalize`，`config.rs` 改调 `crate::app_mode::normalize`，主包 `src/app_name.rs` 改为 `pub use xime_core::app_mode::normalize;`（**T2.1**） |
-| 2 | §2.2 第 3 条称 `settings/window.rs` 要移除 `Win::ensure_buffer` | [`xime-rs/src/settings/window.rs`](../xime-rs/src/settings/window.rs) L633 实际方法名为 **`Win::ensure_buf`**（调用点在 L688）；且 L650-651 留有一段与 L701-705 矛盾的旧注释 | 移除 `Win::ensure_buf` 与本地 `struct Buf`（L78-84），改用 `xime_wl::ShmBuffer::ensure`，保留 `XIME_SETTINGS_DIAG` 下的 `[diag] buffer 重建` 日志并清理过时注释（**T1.4**） |
-| 3 | §3.2 要求 `SharedSlint` 仅在 `scale` 或 `style` 变化时才触发 `set_scale` / `reload` | [`xime-rs/src/popup.rs`](../xime-rs/src/popup.rs) L50 的 `Style` 仅派生了 `#[derive(Clone)]`，**未实现 `PartialEq` / `Eq`**（其内部 `Layout` / `Theme` / `Colors` / `Metrics` 均已实现） | 给 `popup::Style` 补 `#[derive(Clone, Debug, PartialEq, Eq)]`（**T2.1**） |
-| 4 | §3.1 仅指出 `layer_popup.rs` 断线自愈 `Win::new()` 会二次触发 `set_platform` | [`xime-rs/src/layer_popup.rs`](../xime-rs/src/layer_popup.rs) L633-637 在多屏 `scale` 变化时也直接调了 `self.ui = SlintUi::new(scale as f32, &self.style)`，同样必撞 `set_platform` 并静默退回 Canvas | Phase 3 接入 `SharedSlint` 后删除 L633-637 的重建逻辑，改为渲染请求直接传 `scale as f32`，两处隐患一并根治（**T3.3**） |
-| 5 | §3.2 未提及单测中 `set_platform` 冲突风险 | [`xime-rs/src/settings/view_slint.rs`](../xime-rs/src/settings/view_slint.rs) L580、L711 两个单测会在 `xime` 测试进程内调用 `install_platform()` -> `slint::platform::set_platform(...)`；若在 `ui_slint.rs` 内新增调用真实 `SharedSlint::get()` 的 `#[test]`，并行跑测试必与设置页单测冲突 | `SharedSlint` 渲染线程抽为泛型内部 worker（可注入 mock 后端），单元测试只测 mock worker 的 RPC/去重/并发逻辑，**严禁在主包 `#[test]` 中调真实 `SharedSlint::get()`**；真实渲染由 `--ui-probe`/`--osd-probe`/真机验证覆盖（**T3.1**） |
+| 1 | §2.1 / §2.3 将 `app_mode.rs`、`config.rs` 迁入 `xime-core`，`app_name.rs` 留在主包 | [`xime-rs/src/app_mode.rs`](../../xime-rs/src/app_mode.rs) L35 与 [`xime-rs/src/config.rs`](../../xime-rs/src/config.rs) L448 均调用 `crate::app_name::normalize(program)`，而 `app_name.rs` 依赖 `zbus` / `futures-lite` / `x11rb` | 将纯字符串函数 `normalize(raw: &str) -> String` 下沉至 `xime_core::app_mode::normalize`，`config.rs` 改调 `crate::app_mode::normalize`，主包 `src/app_name.rs` 改为 `pub use xime_core::app_mode::normalize;`（**T2.1**） |
+| 2 | §2.2 第 3 条称 `settings/window.rs` 要移除 `Win::ensure_buffer` | [`xime-rs/src/settings/window.rs`](../../xime-rs/src/settings/window.rs) L633 实际方法名为 **`Win::ensure_buf`**（调用点在 L688）；且 L650-651 留有一段与 L701-705 矛盾的旧注释 | 移除 `Win::ensure_buf` 与本地 `struct Buf`（L78-84），改用 `xime_wl::ShmBuffer::ensure`，保留 `XIME_SETTINGS_DIAG` 下的 `[diag] buffer 重建` 日志并清理过时注释（**T1.4**） |
+| 3 | §3.2 要求 `SharedSlint` 仅在 `scale` 或 `style` 变化时才触发 `set_scale` / `reload` | [`xime-rs/src/popup.rs`](../../xime-rs/src/popup.rs) L50 的 `Style` 仅派生了 `#[derive(Clone)]`，**未实现 `PartialEq` / `Eq`**（其内部 `Layout` / `Theme` / `Colors` / `Metrics` 均已实现） | 给 `popup::Style` 补 `#[derive(Clone, Debug, PartialEq, Eq)]`（**T2.1**） |
+| 4 | §3.1 仅指出 `layer_popup.rs` 断线自愈 `Win::new()` 会二次触发 `set_platform` | [`xime-rs/src/layer_popup.rs`](../../xime-rs/src/layer_popup.rs) L633-637 在多屏 `scale` 变化时也直接调了 `self.ui = SlintUi::new(scale as f32, &self.style)`，同样必撞 `set_platform` 并静默退回 Canvas | Phase 3 接入 `SharedSlint` 后删除 L633-637 的重建逻辑，改为渲染请求直接传 `scale as f32`，两处隐患一并根治（**T3.3**） |
+| 5 | §3.2 未提及单测中 `set_platform` 冲突风险 | [`xime-rs/src/settings/view_slint.rs`](../../xime-rs/src/settings/view_slint.rs) L580、L711 两个单测会在 `xime` 测试进程内调用 `install_platform()` -> `slint::platform::set_platform(...)`；若在 `ui_slint.rs` 内新增调用真实 `SharedSlint::get()` 的 `#[test]`，并行跑测试必与设置页单测冲突 | `SharedSlint` 渲染线程抽为泛型内部 worker（可注入 mock 后端），单元测试只测 mock worker 的 RPC/去重/并发逻辑，**严禁在主包 `#[test]` 中调真实 `SharedSlint::get()`**；真实渲染由 `--ui-probe`/`--osd-probe`/真机验证覆盖（**T3.1**） |
 | 6 | §3.2 RPC 列出了独立的 `SetScale` / `Reload` 与 `Render` 消息 | 多前端并发发 `SetScale(1.5)` + `Render` 与 `SetScale(1.0)` + `Render` 会在通道里交错竞态（A 设完 1.5 被 B 改成 1.0 后 A 再渲染） | `Render` / `RenderOsd` 单条消息原子携带本次调用方所需的 `scale: f32` 与 `style: Style`，渲染线程在单次请求处理内按需比对并切换 `scale`/`style` 后立即渲染，彻底消除交错竞态（**T3.1**） |
-| 7 | §4.3 第 4 条要求引入可 `drop` 的 `LockGuard` 释放 `xime.lock` | [`xime-rs/src/single_instance.rs`](../xime-rs/src/single_instance.rs) L12-25 的 `enum Lock` 无 `Drop`，`try_lock()` 写成 `!matches!(acquire(), Lock::Busy)` 靠故意泄漏 fd 保锁；若直接给 `Lock` 加 `Drop`，`try_lock()` 会立即解锁 | 保留 `enum Lock` 不变（不加 `Drop`），新增独立 RAII `pub struct LockGuard(Option<RawFd>)` + `pub fn try_lock_guard() -> Option<LockGuard>`（**T4.1**） |
-| 8 | §4.2 移除 `wayland::Xime` 的 `chinese` / `variant` 改为持有 `Arc<Global>` | [`xime-rs/src/wayland.rs`](../xime-rs/src/wayland.rs) L1665-1746 的 `make_test_xime()` 手动填充所有字段，且 L2022/2058/2093 直接写 `x.chinese = ...`；而 `Global::new()` 会读宿主 `$XDG_RUNTIME_DIR/xime-im-state`，直接复用会污染单测 | 为 `Global` 增加 `Global::with_initial(chinese, variant, verbose, tag)`，单测与 `--en` 启动路径通过它初始化，不读也不写宿主 `xime-im-state`（**T4.1 / T4.2**） |
-| 9 | §5.1 第 4 条保留 KDE 无 `WAYLAND_SOCKET` 时由 KWin 拉起 `xime.desktop` | 现行 [`xime-rs/packaging/xime-both`](../xime-rs/packaging/xime-both) L488 在进入 `kde_im_entry_is_xime`（L497）**之前**就调用了 `start_dbus`；若照旧先抢 `org.fcitx.Fcitx5`，KWin 拉起的 `xime --both` 将拿不到 DBus 名而退化回双进程 | KDE 无 `WAYLAND_SOCKET` 分支必须**先** `ensure_dbus_service` + `ensure_kwin_im` 让 KWin 拉起 `xime --both` 同进程持双前端，`xime.service` 仅驻留席位看门狗（**绝不抢先起 `--dbus`**）；仅当 KWin 未能拉起且服务名仍空时才兜底（**T5.1**） |
-| 10 | §6 仅在回归命令写了 `cargo test --workspace --release`，未提及改 `build.sh` | [`xime-rs/build.sh`](../xime-rs/build.sh) L71 仍是 `cargo test --release`；拆成 Workspace 后不加 `--workspace` 会静默跳过 `xime-wl` 与 `xime-core` 全部单测 | 将 `xime-rs/build.sh` L71 更新为 `cargo test --workspace --release`（**T5.3**；若按 PR 切片，应在 Phase 1/2 合入时提前修改） |
+| 7 | §4.3 第 4 条要求引入可 `drop` 的 `LockGuard` 释放 `xime.lock` | [`xime-rs/src/single_instance.rs`](../../xime-rs/src/single_instance.rs) L12-25 的 `enum Lock` 无 `Drop`，`try_lock()` 写成 `!matches!(acquire(), Lock::Busy)` 靠故意泄漏 fd 保锁；若直接给 `Lock` 加 `Drop`，`try_lock()` 会立即解锁 | 保留 `enum Lock` 不变（不加 `Drop`），新增独立 RAII `pub struct LockGuard(Option<RawFd>)` + `pub fn try_lock_guard() -> Option<LockGuard>`（**T4.1**） |
+| 8 | §4.2 移除 `wayland::Xime` 的 `chinese` / `variant` 改为持有 `Arc<Global>` | [`xime-rs/src/wayland.rs`](../../xime-rs/src/wayland.rs) L1665-1746 的 `make_test_xime()` 手动填充所有字段，且 L2022/2058/2093 直接写 `x.chinese = ...`；而 `Global::new()` 会读宿主 `$XDG_RUNTIME_DIR/xime-im-state`，直接复用会污染单测 | 为 `Global` 增加 `Global::with_initial(chinese, variant, verbose, tag)`，单测与 `--en` 启动路径通过它初始化，不读也不写宿主 `xime-im-state`（**T4.1 / T4.2**） |
+| 9 | §5.1 第 4 条保留 KDE 无 `WAYLAND_SOCKET` 时由 KWin 拉起 `xime.desktop` | 现行 [`xime-rs/packaging/xime-both`](../../xime-rs/packaging/xime-both) L488 在进入 `kde_im_entry_is_xime`（L497）**之前**就调用了 `start_dbus`；若照旧先抢 `org.fcitx.Fcitx5`，KWin 拉起的 `xime --both` 将拿不到 DBus 名而退化回双进程 | KDE 无 `WAYLAND_SOCKET` 分支必须**先** `ensure_dbus_service` + `ensure_kwin_im` 让 KWin 拉起 `xime --both` 同进程持双前端，`xime.service` 仅驻留席位看门狗（**绝不抢先起 `--dbus`**）；仅当 KWin 未能拉起且服务名仍空时才兜底（**T5.1**） |
+| 10 | §6 仅在回归命令写了 `cargo test --workspace --release`，未提及改 `build.sh` | [`xime-rs/build.sh`](../../xime-rs/build.sh) L71 仍是 `cargo test --release`；拆成 Workspace 后不加 `--workspace` 会静默跳过 `xime-wl` 与 `xime-core` 全部单测 | 将 `xime-rs/build.sh` L71 更新为 `cargo test --workspace --release`（**T5.3**；若按 PR 切片，应在 Phase 1/2 合入时提前修改） |
 | 11 | §2.1 添加 `[workspace]` 到 `xime-rs/Cargo.toml`，未提版本脚本解析规则 | `build.sh:46`、`build-deb.sh:27`、`build-arch.sh:33`、`scripts/bump-version.sh:46` 全部用 `sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml \| head -n1` 读主包版本 | `[workspace]` 块中**不得**定义带 `version =` 的 `[workspace.package]`，仅放 `members` 与 `resolver = "2"`，主包 `[package]` 的 `version = "0.4.0"` 保持为文件内第一个 `version =`（**T1.1**） |
-| 12 | §5.2 未列出 `cli.rs::usage()` 过时文案 | [`xime-rs/src/cli.rs`](../xime-rs/src/cli.rs) L53-55 仍称 `--dbus` 与 Wayland 互斥、未列 `--both`；L80 仍称「Wayland/IBus 链路拿不到程序名」 | 在 **T4.4** 一并补充 `--both` 帮助并修正两处过时文案 |
+| 12 | §5.2 未列出 `cli.rs::usage()` 过时文案 | [`xime-rs/src/cli.rs`](../../xime-rs/src/cli.rs) L53-55 仍称 `--dbus` 与 Wayland 互斥、未列 `--both`；L80 仍称「Wayland/IBus 链路拿不到程序名」 | 在 **T4.4** 一并补充 `--both` 帮助并修正两处过时文案 |
 
 ---
 
@@ -630,7 +630,7 @@ cargo build --release
 1. **服务名占用隔离验证（不连坐 Wayland）**：
    - 使用 `XIME_FCITX_NAME` 或在已有 `org.fcitx.Fcitx5` 持有者时启动测试实例，确认日志打印 DBus 跳过，Wayland 前端仍存活。
 2. **真机单进程 `--both` 双端互通 + 截图验收**：
-   - 停掉现有输入法后，用 `~/.local/bin/xime-unit-run xime-p1-both /home/skyitachi/lab/x-input/xime-rs/target/release/xime --both --verbose` 启动；
+   - 停掉现有输入法后，用 `~/.local/bin/xime-unit-run xime-p1-both xime-rs/target/release/xime --both --verbose` 启动；
    - 验证同一 PID 同时持有 `xime.lock` 与 `org.fcitx.Fcitx5`：`busctl --user list | grep org.fcitx.Fcitx5` 与 `pgrep -a -x xime`（应仅有 1 个 `xime --both` 进程）；
    - 用 `xime-unit-run` 起不透明深色终端 `konsole --separate --profile xime-keytest -p tabtitle=KEYTEST`（Wayland 路径或 `QT_IM_MODULE=fcitx` DBus 路径分别测试）；
    - 用 `YDOTOOL_SOCKET=/run/user/1000/.ydotool_socket ydotool type 'nihao'` 触发候选窗，用 `spectacle -b -n -d 1 -o /tmp/p1-phase4-zh.png` 截图并用 `convert ... -crop ... -resize 200%` 放大肉眼确认候选窗显示正常、位置准确（不压字、无偏移）；

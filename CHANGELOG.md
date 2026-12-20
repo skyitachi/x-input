@@ -1,0 +1,79 @@
+# 更新日志
+
+本项目遵循语义化版本（主版本在 1.0 前：次版本号用于功能与行为变更，修订号用于修复）。
+下载见 [Releases](https://github.com/skyitachi/xime/releases)。
+
+## [0.10.1] - 2026-12-20
+
+### 修复
+- 词库补回「本机」等常用词（移除 msime 词源后丢失，`extra-words.txt` 新增 `本机 ben ji 30000`），重建 `dict/ngram/val_map/zh/atlas/emoji` 数据。
+- `cargo test` 固定读取仓库内 `data/`（`XIME_DATA_DIR`），不再在本机已装旧版时误读 `/usr/share/xime` 而出现「本地过、CI 挂」。
+- 恢复 `womenyihui` 上下文消歧的回归断言与 top5 守卫。
+
+### 工程
+- 新增 GitHub Actions CI：Ubuntu 上跑全部测试、构建并打 `.deb` 上传 artifact。
+- 新增 `README.en.md`、Issue 表单（bug / feature）、`CONTRIBUTING.md`、`CHANGELOG.md`。
+- 内部施工计划文档归档到 `docs/internal/`，清理文档中的本机绝对路径。
+- 不再跟踪 `xime-site/.wbapp_*.genie` 本地脚手架文件。
+
+## [0.10.0] - 2026-12-20
+
+首个公开版本。
+
+### 新增
+- **开源合规**：`LICENSE`（MIT）；`THIRD_PARTY.md` 列明词源、维基统计（CC BY-SA 4.0）、Twemoji（CC BY 4.0）、字体点阵（OFL 1.1）等署名与义务；安装包内携带 `LICENSE` 与 `THIRD_PARTY.md`。
+- **分发**：预编译 `.deb` 与 Arch 包、`SHA256SUMS`，进入 GitHub Releases。
+
+### 变更
+- **移除 msime 词源**：`msime-dictionary` 无统一开源许可（混合含 GPL-3.0），构建默认不再并入；`XIME_USE_MSIME=1` 时才会读取本地导出（仅供自用构建）。重建全部数据，词条 352,287；`womenyihui` 恢复判为「我们也会」。
+- 根 README 重写为面向用户的入口：首屏截图、一句话定位、Release 安装、**卸载与恢复**、许可说明；`xime-rs/README.md` 顶部按 Slint 候选窗现状更新（主线为宿主 gnu 动态链接构建）。
+- 仓库更名为 `skyitachi/xime`（旧地址自动重定向），补齐描述与 topics。
+- 候选窗 UI 细节调整（配置项、皮肤、设置页）。
+- 修复错拼学习中重复原样提交时纠错抑制次数累计（#7）。
+
+### 修复
+- 词库重构期间封顶无外语料证据的字频先验，修复部分词频回归。
+- 学习：选词学习提频与用户词优先级（已有内置词的用户词不再被静默丢弃），对应 `learning-ranking-plan`。
+
+## [0.8.0] - 2026-12-18
+
+### 新增
+- **MSIME 风格候选窗**：候选卡片、预编辑/翻页头、阴影与模式徽标；内置 MSIME 调色板与系统深色检测；零依赖 `skin.toml` 解析与加载；外观设置接入 CLI 与设置页。
+- **错拼学习（Typo Learning）**：Y/N/S 反馈、动态调价与抑制；用户学习日志（选词提频 / 个人上下文 / 用户词）与评估器。
+- 输入法协议版本检查（PR #5）。
+
+## [0.7.1] - 2026-12-13
+
+### 修复
+- 程序名归一化：WPS 组件名统一为 `wps`（`[apps]` 规则此前可能不生效）。
+- 接管 `org.freedesktop.portal.Fcitx`，修复 WPS 无法输入中文。
+
+## [0.7.0] - 2026-12-13
+
+### 新增
+- 设置页程序选择器：搜索、键盘选中、保存热生效；零依赖 `.desktop` 扫描与程序目录搜索。
+- 设置页按键映射（方向键 / 编辑键）与 `Ctrl+1/2/3` 切页。
+- 设置保存后异步通知运行中的 xime 重载配置；Wayland、DBus、候选窗三端接入 `ConfigStore` 热重载。
+
+### 修复
+- `[apps]` 去重与保存基准修正；清空应用记忆后已打开窗口立即回退。
+
+## [0.6.0] - 2026-12-13
+
+### 新增
+- `xime-switch fcitx5` 清理时序与看门狗自退；自持 `org.xime.Focus` 时忽略陈旧偏移文件。
+- `xime-im-state` 每键同步改为 500ms 指纹节流。
+
+### 修复
+- 高精度配置指纹与 `ConfigStore` 共享配置底座，修复多前端配置不同步。
+
+## [0.5.0] - 2026-12-13
+
+### 重大变更
+- **P1 架构重构**：拆分为 `xime-core` / `xime-wl` / `xime` 三包 Cargo Workspace，核心引擎零 Wayland/DBus/Slint 依赖。
+- **SharedSlint** 进程级渲染线程，各候选窗统一接入，根治换屏/重连退回 Canvas。
+- **`xime --both` 单进程多前端**（Wayland 原生 + fcitx5-DBus），共享解码器、词库与渲染线程；`xime-both` 瘦身为单进程启动器。
+
+## 0.5.0 之前
+
+早期提交（未打标签）依次完成了：Wayland `zwp_input_method_v2` / KWin `zwp_input_method_v1` 原生前端、IBus 前端（`--ibus`）、fcitx5-DBus 前端（XWayland / X11）、三阶 modified Kneser-Ney 语言模型（`mkngram`）、模糊音与拼写容错、35 万词条词库、彩色 emoji 与英文补全、layer-shell 与 X11 候选窗、Slint 候选窗迁移，以及 C 版（`wayland-ime/`，现已冻结）。

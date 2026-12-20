@@ -106,6 +106,7 @@ cd xime-rs
 | [`xime-rs/`](xime-rs/README.md) | Main Rust workspace: `xime` (frontends, Slint shell, CLI), `xime-core` (engine, dictionary, n-gram, config), `xime-wl` (wire protocol, SHM) |
 | [`wayland-ime/`](wayland-ime/README.md) | First C implementation — **frozen** since Nov 2026, kept as an auditable reference |
 | [`docs/`](docs/) | Protocol walkthrough, compatibility matrix, design notes (Chinese) |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) / [`CHANGELOG.md`](CHANGELOG.md) | Contribution guide and release history (Chinese) |
 | [`fcitx5-preedit-fix/`](fcitx5-preedit-fix/README.md) | Patch for an fcitx5 bug (unrelated to xime itself) |
 | [`THIRD_PARTY.md`](THIRD_PARTY.md) | Third-party data, fonts and emoji: sources, attribution and licenses |
 

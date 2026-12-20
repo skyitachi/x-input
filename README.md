@@ -147,11 +147,10 @@ IBus 候选窗的 `orientation` 必须上报 0（水平）；传 2（交给系�
 | [`docs/slint-ui.md`](docs/slint-ui.md) | `feat/slint-ui` 分支：候选窗从手写软光栅迁移到 Slint 的约束、尺寸/缩放、验证 |
 | [`docs/fcitx5-known-issues.md`](docs/fcitx5-known-issues.md) | fcitx5 自身的问题清单（与 xime 无关），含空预编辑丢更新的根因与补丁 |
 | [`docs/xime-association.md`](docs/xime-association.md) | 上屏后联想：搜狗的四层流水线与熵触发、`ngram.bin` 前向索引的复用、缺的 `val_str`/`assoc` 两张表 |
-| [`docs/msime-comparison.md`](docs/msime-comparison.md) | msime 词库/语言模型/学习系统调研与对比：文件格式、规模、已吸收的 journal+replay 设计与未移植能力 |
-| [`docs/typo-learning-plan.md`](docs/typo-learning-plan.md) | 错拼学习（Typo Learning）设计方案（agy 产出）：事件定义、日志扩展、调价公式与护栏、接入点、测试阈值与分阶段实施 |
 | [`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md) | Ubuntu 26.10 / GNOME 51 三步启用：装包 → `ibus restart` → 加输入源，含 SSH 下 `IBUS_ADDRESS` 与排错表 |
-| [`docs/p1-architecture-plan.md`](docs/p1-architecture-plan.md) | P1 架构重构计划：Cargo Workspace 拆分（`xime-wl`/`xime-core`）、共享 Slint 渲染线程、`xime --both` 单进程多前端与脚本瘦身 |
-| [`docs/p1-execution-plan.md`](docs/p1-execution-plan.md) | P1 可执行任务计划：21 个原子任务、验收命令、提交/回滚点、并行依赖图与 5 个可合并切片 |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | 参与方式：如何报告问题、提交 PR、补词与改数据的约定 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
+| [`docs/internal/`](docs/internal/) | 历史施工计划与内部设计稿（AI 辅助产出，归档备查，非用户文档） |
 | [`xime-rs/README.md`](xime-rs/README.md) | Rust 版完整说明：零依赖的来龙去脉、三种候选窗形态、主题、英文补全、简繁 |
 | [`wayland-ime/README.md`](wayland-ime/README.md) | C 版完整说明（已冻结）：词库来源、代价模型、协议时序、构建验证 |
 

@@ -26,10 +26,10 @@
 以下事实均已对照 `930efde` 源码核实，实施时必须遵守：
 
 1. **`layer_popup.rs` 与 `x11_popup.rs` 目前丢失了 `preedit` 与翻页信息**：
-   - [`xime-rs/src/layer_popup.rs:659`](../xime-rs/src/layer_popup.rs#L659) 和 [`xime-rs/src/x11_popup.rs:328`](../xime-rs/src/x11_popup.rs#L328) 目前写死了 `ui.render(shown, false, false, ...)`，且 [`session.rs:102`](../xime-rs/crates/xime-core/src/session.rs#L102) 的 `PopupSink::show` 只传 `(rect, cands, sel, mode)`。
+   - [`xime-rs/src/layer_popup.rs:659`](../../xime-rs/src/layer_popup.rs#L659) 和 [`xime-rs/src/x11_popup.rs:328`](../../xime-rs/src/x11_popup.rs#L328) 目前写死了 `ui.render(shown, false, false, ...)`，且 [`session.rs:102`](../../xime-rs/crates/xime-core/src/session.rs#L102) 的 `PopupSink::show` 只传 `(rect, cands, sel, mode)`。
    - 必须通过 `CandidateFrame` 贯通 `session::Snapshot` → `fcitx_dbus::push_ui_client` → `PopupSink` → `layer_popup` / `x11_popup` → `SharedSlint`，同时 `wayland.rs::popup_update` 也走同一套 `CandidateFrame`。
 2. **`ui_slint.rs` 把序号色写死成了正文色，且候选选中项写死为 `i == 0`**：
-   - [`xime-rs/src/ui_slint.rs:247`](../xime-rs/src/ui_slint.rs#L247) 目前写的是 `theme.set_hint(to_slint_color(c.text))`；[`candidate.slint:198,236,277`](../xime-rs/ui/candidate.slint#L198) 写死了 `selected: i == 0`。
+   - [`xime-rs/src/ui_slint.rs:247`](../../xime-rs/src/ui_slint.rs#L247) 目前写的是 `theme.set_hint(to_slint_color(c.text))`；[`candidate.slint:198,236,277`](../../xime-rs/ui/candidate.slint#L198) 写死了 `selected: i == 0`。
    - 改造后序号色必须绑定独立的 `Theme.number` / `Theme.sel-number`，选中态绑定 `in property <int> selected: 0;`。
 3. **颜色字节序陷阱（fcitx5 vs MSIME CSS）**：
    - `xime-core/src/config.rs:236` 的 `parse_color` 遵循 Qt/fcitx5 约定：`#AARRGGBB`（**alpha 在前**）。
@@ -42,7 +42,7 @@
    - 给候选窗加外阴影后，输出像素缓冲四周会多出 `ShadowInsets { left, top, right, bottom }` 透明阴影带。
    - 若 `layer_popup` / `x11_popup` 不补偿 `(shadow_left, shadow_top)`，卡片本体会相对光标向右多偏 ~10px、向下多偏 ~6px。因此 `SharedSlint::render` / `SlintUi` 应明确返回或计算 `ShadowInsets`（按 `scale` 缩放的逻辑像素），让 `layer_popup` 和 `x11_popup` 在摆放窗口坐标时减去 `(shadow_left, shadow_top)`（再 clamp 到屏幕范围）。
 6. **`settings.slint` 分段控件宽度陷阱**：
-   - [`xime-rs/ui/settings.slint:182`](../xime-rs/ui/settings.slint#L182) 的 `Segmented` 控件目前是 `width: Math.max(96px, options.length * 72px + 4px);`。如果 `THEMES` 扩展到 6 个选项，`6 * 72 + 4 = 436px` 在默认 720px 窗口会撑破右侧设置行！Phase 4 接入多主题选项时必须调整 `Segmented` 宽度策略（例如 `options.length > 4` 时按每格 `52px` 计算或改为自适应收缩）。
+   - [`xime-rs/ui/settings.slint:182`](../../xime-rs/ui/settings.slint#L182) 的 `Segmented` 控件目前是 `width: Math.max(96px, options.length * 72px + 4px);`。如果 `THEMES` 扩展到 6 个选项，`6 * 72 + 4 = 436px` 在默认 720px 窗口会撑破右侧设置行！Phase 4 接入多主题选项时必须调整 `Segmented` 宽度策略（例如 `options.length > 4` 时按每格 `52px` 计算或改为自适应收缩）。
 7. **冻结目录与编码约定**：
    - `wayland-ime/`（C 版本）**严格冻结，禁止任何修改**。
    - 新增函数名、测试函数名一律使用英文 `snake_case`，注释与报错文案使用中文。

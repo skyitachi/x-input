@@ -217,7 +217,7 @@ msime 的用户学习数据保存在 SQLite（非 iOS 为 WAL）中，约 16 张
   有意暂不纳入高噪声回删手势。
 - [ ] **固定/置顶候选**：msime 的 `fixed_candidate_positions` / `pinned_candidates` 尚未实现。
 - [ ] **连续选词成词/联想**：xime 已在 `learning.tsv` 记录 `Q` 连续选词对，但尚未用于联想候选
-  （联想本身见 [`xime-association.md`](xime-association.md)）。
+  （联想本身见 [`xime-association.md`](../xime-association.md)）。
 - [ ] **快捷短语**：尚未实现。
 - [ ] **词库分组与导入**：msime 的分组、搜狗细胞词库导入尚未实现。
 - [ ] **学习数据同步**：msime 的 `msime-learning-sync` v1 / WebDAV / 云端同步尚未实现；

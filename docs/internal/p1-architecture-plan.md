@@ -12,17 +12,17 @@
 
 在进入 P1 之前，P0 已经把单文件、内存放大和状态机漂移的三个最紧迫问题收口：
 
-1. **解码器缓存共享化**：[`xime-rs/src/engine.rs`](../xime-rs/src/engine.rs) 将 1 MiB `cost_cache`、路径与边工作区抽为进程级 `OnceLock<Mutex<Decoder>>` 单例（同时移除了被旁路的死字段 `ctx_cache`）；每个 `Engine` 实例仅保留输入串、候选列表和 `variant`，`Engine::new()` 初始堆分配降为 0 字节，首次构造成本由 `0.78 ms` 降至 `0.00 ms`。
-2. **Wayland 前端接入统一会话状态机 + `main.rs` 拆解**：[`xime-rs/src/session.rs`](../xime-rs/src/session.rs) 收口 `punct_of`、`page_range` 与 keysym 常量，提供 `key_zh_with`、`key_en_with`、`commit_upper_with`、`commit_current`；Wayland 前端迁入 [`xime-rs/src/wayland.rs`](../xime-rs/src/wayland.rs)，CLI/探针/微基准迁入 [`xime-rs/src/cli.rs`](../xime-rs/src/cli.rs)，[`xime-rs/src/main.rs`](../xime-rs/src/main.rs) 从 3,862 行降至 325 行。
-3. **46 MB 数据外置只读 `mmap`**：新增 [`xime-rs/src/data.rs`](../xime-rs/src/data.rs)，默认通过 `libc::mmap(PROT_READ | MAP_PRIVATE)` 零拷贝映射 `data/*.bin`（支持 `XIME_DATA_DIR`、`<exe>/../share/xime`、`$XDG_DATA_HOME/xime`、`/usr/share/xime` 与开发期源码目录），保留 `--features embed-data` 兼容单文件构建。`target/release/xime` 二进制体积从 **55 MB** 降至 **9.7 MB**。
+1. **解码器缓存共享化**：[`xime-rs/src/engine.rs`](../../xime-rs/src/engine.rs) 将 1 MiB `cost_cache`、路径与边工作区抽为进程级 `OnceLock<Mutex<Decoder>>` 单例（同时移除了被旁路的死字段 `ctx_cache`）；每个 `Engine` 实例仅保留输入串、候选列表和 `variant`，`Engine::new()` 初始堆分配降为 0 字节，首次构造成本由 `0.78 ms` 降至 `0.00 ms`。
+2. **Wayland 前端接入统一会话状态机 + `main.rs` 拆解**：[`xime-rs/src/session.rs`](../../xime-rs/src/session.rs) 收口 `punct_of`、`page_range` 与 keysym 常量，提供 `key_zh_with`、`key_en_with`、`commit_upper_with`、`commit_current`；Wayland 前端迁入 [`xime-rs/src/wayland.rs`](../../xime-rs/src/wayland.rs)，CLI/探针/微基准迁入 [`xime-rs/src/cli.rs`](../../xime-rs/src/cli.rs)，[`xime-rs/src/main.rs`](../../xime-rs/src/main.rs) 从 3,862 行降至 325 行。
+3. **46 MB 数据外置只读 `mmap`**：新增 [`xime-rs/src/data.rs`](../../xime-rs/src/data.rs)，默认通过 `libc::mmap(PROT_READ | MAP_PRIVATE)` 零拷贝映射 `data/*.bin`（支持 `XIME_DATA_DIR`、`<exe>/../share/xime`、`$XDG_DATA_HOME/xime`、`/usr/share/xime` 与开发期源码目录），保留 `--features embed-data` 兼容单文件构建。`target/release/xime` 二进制体积从 **55 MB** 降至 **9.7 MB**。
 4. **基线验证通过**：`cargo test --release` 166 项全过，0 warning；`cargo check --features embed-data --tests` 通过；`build-deb.sh`、`build-arch.sh`、`xime-install` 与文档已对齐 P0 布局。
 
 ### 1.2 P1 要解决的两大结构性问题
 
 1. **单 crate 编译边界与 Wayland 基础设施重复**：所有代码（词库/解码核心、Wayland wire/SHM、DBus/IBus、Slint UI、CLI 探针）仍在同一个 crate 内编译；同时 `wayland.rs`、`layer_popup.rs`、`settings/window.rs` 各自维护了一套 `Buffer` / `Buf` 与 `wl_shm_pool` 重建逻辑。
 2. **双进程模型导致状态文件侧信道化与 Shell Supervisor 脆性**：`packaging/xime-both`（545 行 POSIX sh）同时拉起 `xime` 与 `xime --dbus` 两个进程，导致：
-   - 中英切换靠 `xime-im-state` 文件同步（[`xime-rs/src/im_state.rs`](../xime-rs/src/im_state.rs)）；
-   - 焦点窗口偏移因 `org.xime.Focus` 互斥而靠 `xime-focus-window` 文件传递（[`xime-rs/src/app_name.rs`](../xime-rs/src/app_name.rs)）；
+   - 中英切换靠 `xime-im-state` 文件同步（[`xime-rs/src/im_state.rs`](../../xime-rs/src/im_state.rs)）；
+   - 焦点窗口偏移因 `org.xime.Focus` 互斥而靠 `xime-focus-window` 文件传递（[`xime-rs/src/app_name.rs`](../../xime-rs/src/app_name.rs)）；
    - 上屏历史 `history.tsv` 靠 `O_APPEND` 追加，但两进程各自持有内存 `HashMap`，Wayland 侧刚打出的新词在 DBus 侧重启前无法享受提频；
    - `Decoder` 热缓存在两个进程间无法互通。
 
@@ -85,17 +85,17 @@ xime-rs/
    - `ShmBuffer::ensure(slot: &mut Option<ShmBuffer>, conn: &mut Conn, shm_global: u32, name: &str, w: i32, h: i32) -> io::Result<&mut ShmBuffer>`：尺寸一致时原地复用，变化时先按顺序 `buffer_destroy` + `pool_destroy`，再创建新 `Shm`、`wl_shm_pool` 和 `ARGB8888`（`SHM_FORMAT_ARGB8888 = 0`）`wl_buffer`。
    - `ShmBuffer::destroy(slot: &mut Option<ShmBuffer>, conn: &mut Conn) -> io::Result<()>`。
 3. 将以下三处改用 `xime_wl::ShmBuffer`：
-   - [`xime-rs/src/wayland.rs`](../xime-rs/src/wayland.rs)：移除本地 `struct Buffer` 与 `Xime::ensure_buffer`。
-   - [`xime-rs/src/layer_popup.rs`](../xime-rs/src/layer_popup.rs)：移除本地 `struct Buf` 与 `Win::ensure_buffer`。
-   - [`xime-rs/src/settings/window.rs`](../xime-rs/src/settings/window.rs)：移除本地 `struct Buf` 与 `Win::ensure_buffer`。
+   - [`xime-rs/src/wayland.rs`](../../xime-rs/src/wayland.rs)：移除本地 `struct Buffer` 与 `Xime::ensure_buffer`。
+   - [`xime-rs/src/layer_popup.rs`](../../xime-rs/src/layer_popup.rs)：移除本地 `struct Buf` 与 `Win::ensure_buffer`。
+   - [`xime-rs/src/settings/window.rs`](../../xime-rs/src/settings/window.rs)：移除本地 `struct Buf` 与 `Win::ensure_buffer`。
 
 ### 2.3 `xime-core` 迁移要点（可见性与路径）
 
 1. **极简依赖面**：`xime-core` 只依赖 `libc`（`mmap` / `flock` 等）和 `tiny-skia`（矢量 emoji 光栅化），彻底不碰 `zbus`、`x11rb`、`slint`、`fontconfig`、`futures-lite`。`cargo test -p xime-core` 可在不触发 Slint 编译的情况下秒级运行。
 2. **Feature 透传**：主包 `xime-rs/Cargo.toml` 保留 `embed-data = ["xime-core/embed-data"]`。
 3. **可见性升级**：
-   - [`xime-rs/src/session.rs`](../xime-rs/src/session.rs) 中供 `wayland.rs`、`fcitx_dbus.rs`、`ibus.rs`、`cli.rs` 调用的 `pub(crate)` 类型、字段、常量与函数（如 `Global`、`CtxInner`、`Outcome`、`Snapshot`、`PopupSink`、`handle_key`、`key_zh_with`、`key_en_with`、`commit_upper_with`、`commit_current`、`snapshot`、`snapshot_with`、`toggle_mode`、`eff_chinese`、`ascii_letter`、`punct_of`、`page_range`、`pick`、`IM_EN`、`IM_ZH`、`ST_*`、`KS_*`、`PAGE_SIZE`、`MODE_OSD_MS`、`LAYOUT_HORIZONTAL`）全部升为 `pub`。
-   - [`xime-rs/src/config.rs`](../xime-rs/src/config.rs) 中的 `AppRule::matches`、`Settings::apply` 等由 `pub(crate)` 升为 `pub`。
+   - [`xime-rs/src/session.rs`](../../xime-rs/src/session.rs) 中供 `wayland.rs`、`fcitx_dbus.rs`、`ibus.rs`、`cli.rs` 调用的 `pub(crate)` 类型、字段、常量与函数（如 `Global`、`CtxInner`、`Outcome`、`Snapshot`、`PopupSink`、`handle_key`、`key_zh_with`、`key_en_with`、`commit_upper_with`、`commit_current`、`snapshot`、`snapshot_with`、`toggle_mode`、`eff_chinese`、`ascii_letter`、`punct_of`、`page_range`、`pick`、`IM_EN`、`IM_ZH`、`ST_*`、`KS_*`、`PAGE_SIZE`、`MODE_OSD_MS`、`LAYOUT_HORIZONTAL`）全部升为 `pub`。
+   - [`xime-rs/src/config.rs`](../../xime-rs/src/config.rs) 中的 `AppRule::matches`、`Settings::apply` 等由 `pub(crate)` 升为 `pub`。
 4. **`data.rs` 路径适配**：
    - `xime-core` 位于 `xime-rs/crates/xime-core/`，因此 `include_bytes!` 在 `embed-data` 模式下需改为 `concat!("../../../data/", $file)`；
    - 非 `embed-data` 模式下开发期回退目录需同时尝试 `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data")`（指向 `xime-rs/data`）与 `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data")`。
@@ -112,7 +112,7 @@ xime-rs/
 
 ### 3.1 问题根因
 
-当前 [`xime-rs/src/ui_slint.rs`](../xime-rs/src/ui_slint.rs) 的 `SlintUi::new()` 直接调用全局 `slint::platform::set_platform(...)`：
+当前 [`xime-rs/src/ui_slint.rs`](../../xime-rs/src/ui_slint.rs) 的 `SlintUi::new()` 直接调用全局 `slint::platform::set_platform(...)`：
 
 - `slint::platform::set_platform` 在同一个进程内**只允许成功一次**；
 - `MinimalSoftwareWindow` 与 Slint 生成的 `CandidateBar` 内部持有 `Rc`，均为 `!Send`；
@@ -170,7 +170,7 @@ xime --both（单进程）
    - `wayland::Xime` 持有 `Arc<Global>`，不再独自维护孤立的 `self.chinese` / `self.variant` 副本；
    - `Global::toggle()` / `Global::set_im()` / `Global::toggle_variant()` 内存即时生效（仍顺带调用 `im_state::write`，以便用户手动并行运行独立 `--dbus` 或 `--ibus` 时仍能同步）。
 2. **`history` 即时互通**：由于同一进程共用 `OnceLock<RwLock<Store>>`，在 Wayland 应用（如 Chrome/foot）里刚选过的词，切到 XWayland 应用（如微信/WPS）时下一秒即可享受历史提频。
-3. **`app_name` 偏移与焦点名内存共享**：[`xime-rs/src/app_name.rs`](../xime-rs/src/app_name.rs) 的 `FocusService` 与 `wayland` / `fcitx_dbus` 同进程运行，内存 `Cache.win_pos` 与 `Cache.pushed` 直接共享，不再依赖 `xime-focus-window` 临时文件中转（`publish_offset` 仍可保留作为兼容兜底，或仅在单前端进程时读取）。
+3. **`app_name` 偏移与焦点名内存共享**：[`xime-rs/src/app_name.rs`](../../xime-rs/src/app_name.rs) 的 `FocusService` 与 `wayland` / `fcitx_dbus` 同进程运行，内存 `Cache.win_pos` 与 `Cache.pushed` 直接共享，不再依赖 `xime-focus-window` 临时文件中转（`publish_offset` 仍可保留作为兼容兜底，或仅在单前端进程时读取）。
 4. **`Decoder` 跨前端共用**：Wayland 与 DBus 共用同一份 1 MiB `cost_cache`，避免跨窗口冷启动。
 
 ### 4.3 失败隔离与降级边界（严禁互相连坐）
@@ -178,7 +178,7 @@ xime --both（单进程）
 单进程的最大风险是「一条前端出错把整进程拖死」，因此必须在线程边界明确隔离规则：
 
 1. **DBus 服务名被占用时**：`fcitx_dbus::spawn_in_process` 启动时若发现 `org.fcitx.Fcitx5` 已被真 `fcitx5` 占用，仅打印日志并结束 DBus 线程，**Wayland 前端继续正常工作**。
-2. **DBus 运行中丢失服务名时**：[`xime-rs/src/fcitx_dbus.rs`](../xime-rs/src/fcitx_dbus.rs) 原第 882-885 行在 `args.name() == svc` 且失去 owner 时会直接调用 `std::process::exit(3)`。在 `--both` 同进程模式下**禁止直接 `std::process::exit(3)`**——改为打印日志并退出 DBus 线程（或退避后重连，取决于是否由外部系统激活），防止误杀正常工作的 Wayland 前端。仅独立 `--dbus` 模式保留 `exit(3)`。
+2. **DBus 运行中丢失服务名时**：[`xime-rs/src/fcitx_dbus.rs`](../../xime-rs/src/fcitx_dbus.rs) 原第 882-885 行在 `args.name() == svc` 且失去 owner 时会直接调用 `std::process::exit(3)`。在 `--both` 同进程模式下**禁止直接 `std::process::exit(3)`**——改为打印日志并退出 DBus 线程（或退避后重连，取决于是否由外部系统激活），防止误杀正常工作的 Wayland 前端。仅独立 `--dbus` 模式保留 `exit(3)`。
 3. **无 Wayland 席位或纯 X11 / GNOME 会话下运行 `xime --both`**：
    - 若环境变量无 `WAYLAND_DISPLAY` / `WAYLAND_SOCKET`，或 `XDG_CURRENT_DESKTOP` 为 GNOME，则跳过 Wayland 前端初始化，主线程直接运行（或阻塞等待）DBus 前端退出；
    - 若 Wayland 连接失败或 `no_seat == true`（席位被占用 / 合成器无协议），但同进程 DBus 线程已成功接管 `org.fcitx.Fcitx5`，则主线程释放单实例锁或转入等待 DBus 线程，**不终止 DBus 对 X11/XWayland 应用的服务**。
@@ -190,7 +190,7 @@ xime --both（单进程）
 
 ### 5.1 `packaging/xime-both` 瘦身方向
 
-当前 [`xime-rs/packaging/xime-both`](../xime-rs/packaging/xime-both) 共 545 行，核心负担集中在：`start_dbus`、`supervise_dbus`、`find_dbus_pid`、`find_wayland_pid`、`cleanup` 信号回收与父子 PID 文件协调。
+当前 [`xime-rs/packaging/xime-both`](../../xime-rs/packaging/xime-both) 共 545 行，核心负担集中在：`start_dbus`、`supervise_dbus`、`find_dbus_pid`、`find_wayland_pid`、`cleanup` 信号回收与父子 PID 文件协调。
 
 单进程化后，改写为以下清晰流程（预计压到 ~150 行以内）：
 
@@ -206,10 +206,10 @@ xime --both（单进程）
 
 ### 5.2 关联脚本与配置排查清单
 
-1. [`xime-rs/packaging/xime-reconnect-shell`](../xime-rs/packaging/xime-reconnect-shell)：第 39 行找 DBus 前端 PID 时从 `grep -q -- '--dbus'` 改为匹配 `--dbus` 或 `--both`，确保 `xime.service` 重启后 Quickshell 重连判定继续准确。
-2. [`xime-rs/packaging/xime-switch`](../xime-rs/packaging/xime-switch)：核对 `stop_xime()` 中对 `xime`、`xime-both`、`$XDG_RUNTIME_DIR/xime-both.pid` 与用户级 `org.fcitx.Fcitx5.service` 的清理逻辑是否覆盖单进程 `--both`（目前 `pkill -x xime` 已能命中，需确认不残留锁或孤儿）。
-3. [`xime-rs/packaging/xime.service`](../xime-rs/packaging/xime.service) 与 [`xime-rs/packaging/xime.desktop`](../xime-rs/packaging/xime.desktop)：`Exec=/usr/bin/xime-both` 无需变更路径，只需更新注释。
-4. [`xime-rs/packaging/xime-compat`](../xime-rs/packaging/xime-compat)：核对其中对 `xime-both` 与 `--dbus-only` 的探测逻辑。
+1. [`xime-rs/packaging/xime-reconnect-shell`](../../xime-rs/packaging/xime-reconnect-shell)：第 39 行找 DBus 前端 PID 时从 `grep -q -- '--dbus'` 改为匹配 `--dbus` 或 `--both`，确保 `xime.service` 重启后 Quickshell 重连判定继续准确。
+2. [`xime-rs/packaging/xime-switch`](../../xime-rs/packaging/xime-switch)：核对 `stop_xime()` 中对 `xime`、`xime-both`、`$XDG_RUNTIME_DIR/xime-both.pid` 与用户级 `org.fcitx.Fcitx5.service` 的清理逻辑是否覆盖单进程 `--both`（目前 `pkill -x xime` 已能命中，需确认不残留锁或孤儿）。
+3. [`xime-rs/packaging/xime.service`](../../xime-rs/packaging/xime.service) 与 [`xime-rs/packaging/xime.desktop`](../../xime-rs/packaging/xime.desktop)：`Exec=/usr/bin/xime-both` 无需变更路径，只需更新注释。
+4. [`xime-rs/packaging/xime-compat`](../../xime-rs/packaging/xime-compat)：核对其中对 `xime-both` 与 `--dbus-only` 的探测逻辑。
 
 ---
 

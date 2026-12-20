@@ -19,7 +19,7 @@
 
 P2 **不是**又一次大结构或 Workspace 拆分。P1 已经用三包 Workspace（`xime` / `xime-core` / `xime-wl`）、`SharedSlint` 共享渲染线程和单进程 `xime --both` 把进程与模块边界拉直；P2 聚焦**「运行期配置全前端热更新 + 侧信道状态收口 + KDE 切换清理时序修补」**，把 P1 落地后用户能直接感知到的最后一公里断层彻底补齐：
 
-1. **配置全前端热更新**：在 `xime --settings`（或手工编辑 `~/.config/xime/config.ini`）修改 `[apps]` 规则或候选窗外观（布局、列数、主题、颜色、度量）后，**Wayland 与 DBus（`layer_popup` / `x11_popup`）双端、以及已打开的旧窗口均无需重启输入法即可生效**——兑现 [`settings/schema.rs:77`](../xime-rs/src/settings/schema.rs)「改完立刻生效，不用重启输入法」的界面承诺。
+1. **配置全前端热更新**：在 `xime --settings`（或手工编辑 `~/.config/xime/config.ini`）修改 `[apps]` 规则或候选窗外观（布局、列数、主题、颜色、度量）后，**Wayland 与 DBus（`layer_popup` / `x11_popup`）双端、以及已打开的旧窗口均无需重启输入法即可生效**——兑现 [`settings/schema.rs:77`](../../xime-rs/src/settings/schema.rs)「改完立刻生效，不用重启输入法」的界面承诺。
 2. **文件侧信道降级收口**：在单进程 `xime --both` 下消除陈旧 `xime-focus-window` 误读与每键热路径反复打开 `xime-im-state` 的无谓 I/O，同时保持对独立 `--dbus` / `--ibus` 及 `xime-both --status` 的 100% 兼容。
 3. **KDE 切换清理闭环**：修复 KDE 下 `xime-switch fcitx5` 残留用户级 `org.fcitx.Fcitx5.service` 与 `xime-both` 看门狗反噬 KWin VirtualKeyboard 的时序缺陷。
 
@@ -32,7 +32,7 @@ P2 **不是**又一次大结构或 Workspace 拆分。P1 已经用三包 Workspa
 | **纳入 P2** | `layer_popup` + `x11_popup` 样式热重载 + `Controller1::ReloadConfig` | 复用 P1 `SharedSlint` 原子携带 `style` 能力，改动极小、收益直接 |
 | **纳入 P2** | `xime-focus-window` / `xime-im-state` 侧信道卫生与节流 | 消除 `--both` 下的陈旧偏移污染与每键读盘开销 |
 | **纳入 P2** | KDE `xime-switch fcitx5` 清理时序 + `xime-both` 看门狗自退 | 消除切回 `fcitx5` 时被 D-Bus 激活抢回服务名及 30 秒反复翻 VirtualKeyboard 的真实缺陷 |
-| **不做 / 推迟** | `popup_backend` 运行期热切换（`auto`/`layer`/`x11`/`client` 互切） | 需动态销毁/重建 Wayland/X11 popup 线程，复杂度与风险不成比例；[`settings/schema.rs:103`](../xime-rs/src/settings/schema.rs) 已明确提示「改了要重启输入法才对 DBus 前端生效」，P2 仅在重载检测到变化时打印日志提示 |
+| **不做 / 推迟** | `popup_backend` 运行期热切换（`auto`/`layer`/`x11`/`client` 互切） | 需动态销毁/重建 Wayland/X11 popup 线程，复杂度与风险不成比例；[`settings/schema.rs:103`](../../xime-rs/src/settings/schema.rs) 已明确提示「改了要重启输入法才对 DBus 前端生效」，P2 仅在重载检测到变化时打印日志提示 |
 | **不做 / 推迟** | 引入 `notify` / `inotify` 第三方 crate | 违背极简依赖与静态体积目标；增强版 `stamp()` + 400ms 节流 + `Controller1::ReloadConfig` 主动通知已实现保存即生效 |
 | **不做 / 推迟** | `settings/window.rs` 的 X11 窗口后端 | 独立 UI 专题，与 P2 运行期热更新无关，推迟到 P3+ |
 | **不做 / 推迟** | 根包拆 `src/lib.rs` 或主包 `crate::*` 批量改 `xime_core::*` | 纯风格整理，非 P2 核心目标，可后续独立小 PR 处理 |
@@ -45,43 +45,43 @@ P2 **不是**又一次大结构或 Workspace 拆分。P1 已经用三包 Workspa
 ### 2.1 `[apps]` 规则在 Wayland 与 DBus 双端都是启动快照
 
 1. **DBus 前端**：
-   - [`xime-rs/src/fcitx_dbus.rs:562-569`](../xime-rs/src/fcitx_dbus.rs) 的 `InputMethod.apps: Vec<AppRule>` 在 `run_with_global`（L861, L872）启动时读取一次，注释直言「改 `[apps]` 后要重启 xime-dbus 才生效」。
-   - 更隐蔽的是 [`xime-rs/src/fcitx_dbus.rs:598-609`](../xime-rs/src/fcitx_dbus.rs)：每个 `InputContext` 在 `CreateInputContext` 时计算一次 `chinese_override` 并冻结在 `CtxInner` 内；即便 `InputMethod` 重载了 `[apps]`，**已经打开的 Konsole / 微信 / WPS 窗口**仍不会生效，除非在 `focus_in`（L143-157）或按键入口感知规则版本变化。
+   - [`xime-rs/src/fcitx_dbus.rs:562-569`](../../xime-rs/src/fcitx_dbus.rs) 的 `InputMethod.apps: Vec<AppRule>` 在 `run_with_global`（L861, L872）启动时读取一次，注释直言「改 `[apps]` 后要重启 xime-dbus 才生效」。
+   - 更隐蔽的是 [`xime-rs/src/fcitx_dbus.rs:598-609`](../../xime-rs/src/fcitx_dbus.rs)：每个 `InputContext` 在 `CreateInputContext` 时计算一次 `chinese_override` 并冻结在 `CtxInner` 内；即便 `InputMethod` 重载了 `[apps]`，**已经打开的 Konsole / 微信 / WPS 窗口**仍不会生效，除非在 `focus_in`（L143-157）或按键入口感知规则版本变化。
 2. **Wayland 前端（抽查源码额外发现）**：
-   - [`xime-rs/src/wayland.rs:132-133, 251`](../xime-rs/src/wayland.rs) 的 `Xime.apps` 同样只在 `Xime::new()` 时加载一次。
-   - [`xime-rs/src/wayland.rs:1145-1167`](../xime-rs/src/wayland.rs) 的 `maybe_reload_config()` 只重新调用 `parse_style(&self.args)`，**从未更新 `self.apps`**；且仅在 `refresh()`（L1173，打字刷候选时）调用，未在 `apply_app_mode()`（L975，切窗口激活时）调用。
+   - [`xime-rs/src/wayland.rs:132-133, 251`](../../xime-rs/src/wayland.rs) 的 `Xime.apps` 同样只在 `Xime::new()` 时加载一次。
+   - [`xime-rs/src/wayland.rs:1145-1167`](../../xime-rs/src/wayland.rs) 的 `maybe_reload_config()` 只重新调用 `parse_style(&self.args)`，**从未更新 `self.apps`**；且仅在 `refresh()`（L1173，打字刷候选时）调用，未在 `apply_app_mode()`（L975，切窗口激活时）调用。
 
 ### 2.2 `layer_popup` / `x11_popup` 候选窗样式是启动快照
 
-1. [`xime-rs/src/layer_popup.rs:71, 84, 181, 636, 649, 657`](../xime-rs/src/layer_popup.rs)：`Popup::spawn(style: Style)` 把启动时的 `style` 捕获进线程闭包，传给 `Win::new(style.clone())`。即便 `Win` 以后支持改样式，断线自愈 `loop` 重建 `Win::new` 时也会被旧闭包变量打回原形。
-2. [`xime-rs/src/x11_popup.rs:68, 73, 122, 300, 309, 345`](../xime-rs/src/x11_popup.rs)：`Win.style` 同样是启动快照，永不更新。
-3. [`xime-rs/src/fcitx_dbus.rs:861-867`](../xime-rs/src/fcitx_dbus.rs)：启动时直接 `Settings::load()`，未叠加 `main.rs` 的 CLI 覆盖（`--popup` / `--popup-cols` / `--theme`），在 `--both` 下可能出现 Wayland 与 DBus 样式不一致。
-4. [`xime-rs/src/fcitx_dbus.rs:755`](../xime-rs/src/fcitx_dbus.rs)：`Controller::reload_config(&self)` 当前为空实现 `{}`，外部（`fcitx5-remote -r` 或 `xime --settings`）无法主动触发重载。
+1. [`xime-rs/src/layer_popup.rs:71, 84, 181, 636, 649, 657`](../../xime-rs/src/layer_popup.rs)：`Popup::spawn(style: Style)` 把启动时的 `style` 捕获进线程闭包，传给 `Win::new(style.clone())`。即便 `Win` 以后支持改样式，断线自愈 `loop` 重建 `Win::new` 时也会被旧闭包变量打回原形。
+2. [`xime-rs/src/x11_popup.rs:68, 73, 122, 300, 309, 345`](../../xime-rs/src/x11_popup.rs)：`Win.style` 同样是启动快照，永不更新。
+3. [`xime-rs/src/fcitx_dbus.rs:861-867`](../../xime-rs/src/fcitx_dbus.rs)：启动时直接 `Settings::load()`，未叠加 `main.rs` 的 CLI 覆盖（`--popup` / `--popup-cols` / `--theme`），在 `--both` 下可能出现 Wayland 与 DBus 样式不一致。
+4. [`xime-rs/src/fcitx_dbus.rs:755`](../../xime-rs/src/fcitx_dbus.rs)：`Controller::reload_config(&self)` 当前为空实现 `{}`，外部（`fcitx5-remote -r` 或 `xime --settings`）无法主动触发重载。
 
 ### 2.3 `config::stamp()` 存在 1 秒粒度 + 等长改写盲区（源码实测发现）
 
-- [`xime-rs/crates/xime-core/src/config.rs:618-632`](../xime-rs/crates/xime-core/src/config.rs) 的 `stamp()` 仅组合了 `modified().as_secs()`（整秒）与 `md.len()`（字节数）。
+- [`xime-rs/crates/xime-core/src/config.rs:618-632`](../../xime-rs/crates/xime-core/src/config.rs) 的 `stamp()` 仅组合了 `modified().as_secs()`（整秒）与 `md.len()`（字节数）。
 - 当用户在同 1 秒内做**等长修改**（例如 `[apps]` 里 `konsole = zh` → `konsole = en`、`cols = 3` → `cols = 4`），或脚本连发 `--settings --set` 时，`stamp()` 返回完全相同的值导致静默漏检。
-- 实际上 [`xime-rs/src/settings/model.rs:239-241`](../xime-rs/src/settings/model.rs) 是通过写 `.ini.tmp` 再 `rename` 原子替换 `config.ini` 的，每次保存都会变更 **inode (`st_ino`)** 与 **纳秒时间戳 (`subsec_nanos`)**，把这两项纳入 `stamp()` 即可彻底消灭盲区。
+- 实际上 [`xime-rs/src/settings/model.rs:239-241`](../../xime-rs/src/settings/model.rs) 是通过写 `.ini.tmp` 再 `rename` 原子替换 `config.ini` 的，每次保存都会变更 **inode (`st_ino`)** 与 **纳秒时间戳 (`subsec_nanos`)**，把这两项纳入 `stamp()` 即可彻底消灭盲区。
 
 ### 2.4 文件侧信道在 `--both` 下已降级，但仍存在陈旧误读与热路径读盘
 
 1. **`xime-focus-window`**：
-   - [`xime-rs/src/app_name.rs:96-123, 160-161, 264-269`](../xime-rs/src/app_name.rs)：`--both` 模式下 `FocusService` 与 DBus 前端同进程运行，内存 `Cache.win_pos` 已经是最权威真相。
+   - [`xime-rs/src/app_name.rs:96-123, 160-161, 264-269`](../../xime-rs/src/app_name.rs)：`--both` 模式下 `FocusService` 与 DBus 前端同进程运行，内存 `Cache.win_pos` 已经是最权威真相。
    - 但当 `lock().win_pos` 为 `None`（刚启动尚未收到 KWin 推送，或桌面无焦点窗口时），`window_offset()`（L267）仍会回读 `$XDG_RUNTIME_DIR/xime-focus-window`，可能读到**上一次已死进程留下的陈旧窗口坐标**导致候选窗偏移。
    - 此外 `publish_offset`（L107）每次收到 KWin 保活推送都要做一次 `fs::read_to_string` 读盘比对。
 2. **`xime-im-state`**：
-   - [`xime-rs/crates/xime-core/src/session.rs:358, 383, 410-420`](../xime-rs/crates/xime-core/src/session.rs) 与 [`xime-rs/src/wayland.rs:848`](../xime-rs/src/wayland.rs)、[`xime-rs/src/fcitx_dbus.rs:270`](../xime-rs/src/fcitx_dbus.rs)：单进程 `--both` 下两前端已经直接共享 `Arc<Global>`，但**每一次按键**仍会调用 `im_state::read()` 打开并读取 `$XDG_RUNTIME_DIR/xime-im-state`。
+   - [`xime-rs/crates/xime-core/src/session.rs:358, 383, 410-420`](../../xime-rs/crates/xime-core/src/session.rs) 与 [`xime-rs/src/wayland.rs:848`](../../xime-rs/src/wayland.rs)、[`xime-rs/src/fcitx_dbus.rs:270`](../../xime-rs/src/fcitx_dbus.rs)：单进程 `--both` 下两前端已经直接共享 `Arc<Global>`，但**每一次按键**仍会调用 `im_state::read()` 打开并读取 `$XDG_RUNTIME_DIR/xime-im-state`。
    - 注意：`packaging/xime-both --status`（L244-253）以及独立 `--dbus` / `--ibus` 进程仍读取 `xime-im-state`，因此**不能删除写盘逻辑**，只能降级热路径读盘与清理陈旧状态。
 
 ### 2.5 KDE `xime-switch fcitx5` 清理时序缺陷与 `xime-both` 看门狗反噬
 
-1. [`xime-rs/packaging/xime-switch:346-398, 432-436`](../xime-rs/packaging/xime-switch)：
+1. [`xime-rs/packaging/xime-switch:346-398, 432-436`](../../xime-rs/packaging/xime-switch)：
    - KDE 路径直接调 `kde_switch "$target"` 后退出，**从未执行 `stop_xime()` 中的关键清理**：
      - 未停掉 `xime.service` 与驻留的 `xime-both` 看门狗（`xime_both_pids`）；
      - 未删除用户级 `$DBUS_SERVICE`（`~/.local/share/dbus-1/services/org.fcitx.Fcitx5.service`）。
    - 更致命的是两段式切换（L372-379）：当 `target = fcitx5` 时，第一段 `other=$(kde_xime_desktop)` 会把 `kwinrc` 设为 `xime.desktop` 并 `sleep 2`——KWin 趁机拉起 `xime-both`，**把刚刚删掉的 `$DBUS_SERVICE` 又重新写回去**；第二段切 `fcitx5.desktop` 时，在 `xime` 退出释放 `org.fcitx.Fcitx5` 到 `fcitx5` 接管之间的空窗期，任意应用按键都会通过残留的 `$DBUS_SERVICE` 激活 `xime-both --dbus-only`，导致 `fcitx5` 抢不到服务名！
-2. [`xime-rs/packaging/xime-both:198-211`](../xime-rs/packaging/xime-both)：
+2. [`xime-rs/packaging/xime-both:198-211`](../../xime-rs/packaging/xime-both)：
    - `kwin_seat_watchdog` 循环中只检查 `wayland_front_alive`，**从未复核 `kde_im_entry_is_xime`**。用户用 `xime-switch fcitx5` 切走后，`xime.lock` 一释放，未停止的看门狗就会每 30 秒通过 `busctl` 把 KWin 的 `/VirtualKeyboard enabled` 翻一次 `false -> true`，干扰正在运行的 `fcitx5`。
 
 ---
@@ -152,7 +152,7 @@ P2 **不是**又一次大结构或 Workspace 拆分。P1 已经用三包 Workspa
 
 #### 高精度 `config::stamp()`
 
-在 [`xime-rs/crates/xime-core/src/config.rs`](../xime-rs/crates/xime-core/src/config.rs) 抽出 `pub fn stamp_paths(paths: &[PathBuf]) -> u64`（`stamp()` 调用 `stamp_paths(&watched_paths())`）：
+在 [`xime-rs/crates/xime-core/src/config.rs`](../../xime-rs/crates/xime-core/src/config.rs) 抽出 `pub fn stamp_paths(paths: &[PathBuf]) -> u64`（`stamp()` 调用 `stamp_paths(&watched_paths())`）：
 - 对每个路径：
   - 若 `std::fs::metadata(p)` 成功：混入 `mtime.as_secs()`、`mtime.subsec_nanos() as u64`、`md.len()`，以及 `#[cfg(unix)] md.ino()`（经 FNV-1a / 素数乘法混合，避免加法抵消）；
   - 若文件不存在：混入固定缺失哨兵常量（例如 `0x9e37_79b9_7f4a_7c15`），保证「删掉 `config.ini`」与「存在空文件」指纹不同。
@@ -180,7 +180,7 @@ P2 **不是**又一次大结构或 Workspace 拆分。P1 已经用三包 Workspa
 
 ### 3.3 Popup 样式热重载（零改造复用 `SharedSlint`）
 
-1. P1 落地的 [`xime-rs/src/ui_slint.rs:859-898`](../xime-rs/src/ui_slint.rs) 已经实现了每次 `Render` / `RenderOsd` 原子携带 `style: Style`，渲染线程自动比对 `style != &*cur_style` 并按需调用 `backend.reload(style)`。
+1. P1 落地的 [`xime-rs/src/ui_slint.rs:859-898`](../../xime-rs/src/ui_slint.rs) 已经实现了每次 `Render` / `RenderOsd` 原子携带 `style: Style`，渲染线程自动比对 `style != &*cur_style` 并按需调用 `backend.reload(style)`。
 2. 因此 `layer_popup` 与 `x11_popup` 只需极小改造：
    - `Popup::spawn(config: Arc<ConfigStore>) -> Option<Popup>`（并保留 `Popup::spawn_with_style(style: Style)` 给 `cli.rs` 的离线弹窗测试命令 `--popup-layer-test` / `--popup-x11-test`）；
    - `Win` 持有 `config: Arc<ConfigStore>`，不再持固定 `style: Style`；
@@ -668,7 +668,7 @@ flowchart TD
 
 ## 七、版本与发布建议
 
-按 [`.workbuddy/memory/MEMORY.md`](../.workbuddy/memory/MEMORY.md) 版本号约定（「有功能层面的更新就抬 minor，不是一律 +1 patch」）：
+按 [`.workbuddy/memory/MEMORY.md`](../../.workbuddy/memory/MEMORY.md) 版本号约定（「有功能层面的更新就抬 minor，不是一律 +1 patch」）：
 
 - **建议版本号**：`0.5.0` → **`0.6.0`**（P2 带来用户直接可感知的全前端 `[apps]` 与候选窗样式无重启热重载 + 设置页保存即生效）。
 - **抬位方式**：**不要手改 `Cargo.toml`**，在 P2 全部验收通过后于 `xime-rs/` 执行：
@@ -709,9 +709,9 @@ flowchart TD
 |---|---|---|---|---|
 | 1 | [`p1-architecture-plan.md` §1.1/§1.2/§2.3](./p1-architecture-plan.md) | 链接指向 `../xime-rs/src/{engine,session,data,im_state,config}.rs` | P1 已将这 18 个核心模块迁至 `xime-rs/crates/xime-core/src/*.rs`，原 `src/` 路径链接已失效 | 查阅时以 `crates/xime-core/src/` 为准（P2 若顺手整理文档可统一更新相对链接） |
 | 2 | [`p1-architecture-plan.md` §2.2 第 3 条](./p1-architecture-plan.md) | 称 `settings/window.rs` 移除 `Win::ensure_buffer` | P1 前实际方法名为 `Win::ensure_buf`（现已迁移为 `xime_wl::ShmBuffer::ensure`） | 历史文档注记，无需改代码 |
-| 3 | [`p1-architecture-plan.md` §3.2](./p1-architecture-plan.md) | 称 `SharedSlint` RPC 含 `style: Option<Style>`、`SetScale { scale, reply }` 与 `Reload { style, reply }` | 实际落地 [`xime-rs/src/ui_slint.rs:741-758`](../xime-rs/src/ui_slint.rs) 采用了更优无竞态方案：`Render` / `RenderOsd` 必带 `style: Style`，无独立 `SetScale` RPC，`Reload { style }` 为单向无 `reply` 预热 | P2 的 popup 样式热重载直接复用实际 `SharedSlint::render(..., &style)` 签名 |
-| 4 | [`p1-architecture-plan.md` §5.1](./p1-architecture-plan.md) | 预计 `packaging/xime-both` 压到「~150 行以内」 | 实际落地 [`xime-rs/packaging/xime-both`](../xime-rs/packaging/xime-both) 为 **291 行**（保留了完整 KDE 看门狗、跨 namespace `dbus_name_owned` 与详尽注释） | 以 291 行现状为基线修改（T4.1） |
-| 5 | [`p1-architecture-plan.md` §4.3 第 2 条](./p1-architecture-plan.md) | 称 `fcitx_dbus.rs` 丢名退出在第 882-885 行 | P1 改动后实际位置在 [`xime-rs/src/fcitx_dbus.rs:937-947`](../xime-rs/src/fcitx_dbus.rs)（`run_with_global` 内） | P2 改动以最新行号为准 |
-| 6 | [`p1-execution-plan.md` T4.3](./p1-execution-plan.md) | 建议 DBus 后台线程命名为 `xime-fcitx-dbus` | 实际代码 [`xime-rs/src/fcitx_dbus.rs:842`](../xime-rs/src/fcitx_dbus.rs) 线程名为 **`xime-dbus`** | 日志/排障时认 `xime-dbus` |
-| 7 | [`p1-execution-plan.md` T2.3](./p1-execution-plan.md) | 建议 `main.rs` 桥接全部 18 个 `xime_core` 模块 | 实际 [`xime-rs/src/main.rs:14-17`](../xime-rs/src/main.rs) 桥接了 15 个主包用到的模块（未桥接仅 `xime-core` 内部用的 `fuzzy`、`im_state`、`ngram`，`xime-core/src/lib.rs` 仍导出全部 18 个） | P2 若主包需调 `im_state::clear()`，通过 `xime_core::im_state` 或在 `main.rs` 补桥接即可 |
-| 8 | [`p1-execution-plan.md` 附录第 1 条](./p1-execution-plan.md) | 仅提到 `fcitx_dbus.rs:565` 的 `[apps]` 规则需重启 | 实际源码中 [`xime-rs/src/wayland.rs:133, 251, 1145-1167`](../xime-rs/src/wayland.rs) 的 `Xime.apps` **同样是启动快照**，`maybe_reload_config` 从未重载 `[apps]` | 已在 P2 **T2.1** 与 **T2.2** 双端同步根治 |
+| 3 | [`p1-architecture-plan.md` §3.2](./p1-architecture-plan.md) | 称 `SharedSlint` RPC 含 `style: Option<Style>`、`SetScale { scale, reply }` 与 `Reload { style, reply }` | 实际落地 [`xime-rs/src/ui_slint.rs:741-758`](../../xime-rs/src/ui_slint.rs) 采用了更优无竞态方案：`Render` / `RenderOsd` 必带 `style: Style`，无独立 `SetScale` RPC，`Reload { style }` 为单向无 `reply` 预热 | P2 的 popup 样式热重载直接复用实际 `SharedSlint::render(..., &style)` 签名 |
+| 4 | [`p1-architecture-plan.md` §5.1](./p1-architecture-plan.md) | 预计 `packaging/xime-both` 压到「~150 行以内」 | 实际落地 [`xime-rs/packaging/xime-both`](../../xime-rs/packaging/xime-both) 为 **291 行**（保留了完整 KDE 看门狗、跨 namespace `dbus_name_owned` 与详尽注释） | 以 291 行现状为基线修改（T4.1） |
+| 5 | [`p1-architecture-plan.md` §4.3 第 2 条](./p1-architecture-plan.md) | 称 `fcitx_dbus.rs` 丢名退出在第 882-885 行 | P1 改动后实际位置在 [`xime-rs/src/fcitx_dbus.rs:937-947`](../../xime-rs/src/fcitx_dbus.rs)（`run_with_global` 内） | P2 改动以最新行号为准 |
+| 6 | [`p1-execution-plan.md` T4.3](./p1-execution-plan.md) | 建议 DBus 后台线程命名为 `xime-fcitx-dbus` | 实际代码 [`xime-rs/src/fcitx_dbus.rs:842`](../../xime-rs/src/fcitx_dbus.rs) 线程名为 **`xime-dbus`** | 日志/排障时认 `xime-dbus` |
+| 7 | [`p1-execution-plan.md` T2.3](./p1-execution-plan.md) | 建议 `main.rs` 桥接全部 18 个 `xime_core` 模块 | 实际 [`xime-rs/src/main.rs:14-17`](../../xime-rs/src/main.rs) 桥接了 15 个主包用到的模块（未桥接仅 `xime-core` 内部用的 `fuzzy`、`im_state`、`ngram`，`xime-core/src/lib.rs` 仍导出全部 18 个） | P2 若主包需调 `im_state::clear()`，通过 `xime_core::im_state` 或在 `main.rs` 补桥接即可 |
+| 8 | [`p1-execution-plan.md` 附录第 1 条](./p1-execution-plan.md) | 仅提到 `fcitx_dbus.rs:565` 的 `[apps]` 规则需重启 | 实际源码中 [`xime-rs/src/wayland.rs:133, 251, 1145-1167`](../../xime-rs/src/wayland.rs) 的 `Xime.apps` **同样是启动快照**，`maybe_reload_config` 从未重载 `[apps]` | 已在 P2 **T2.1** 与 **T2.2** 双端同步根治 |

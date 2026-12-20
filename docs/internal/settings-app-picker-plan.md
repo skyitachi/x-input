@@ -19,7 +19,7 @@
 
 ### 1.1 目标
 
-当前 `xime --settings` 的「按应用分默认输入法」页（[`xime-rs/ui/settings.slint:414-474`](../xime-rs/ui/settings.slint)）只能靠用户自己猜并手输 `WM_CLASS` / `program` 名称（例如 `konsole`、`code*`）。本计划新增**内联式程序选择器**，达成：
+当前 `xime --settings` 的「按应用分默认输入法」页（[`xime-rs/ui/settings.slint:414-474`](../../xime-rs/ui/settings.slint)）只能靠用户自己猜并手输 `WM_CLASS` / `program` 名称（例如 `konsole`、`code*`）。本计划新增**内联式程序选择器**，达成：
 
 1. 自动拉取本机已安装的桌面应用列表，并融合「当前焦点应用」与「已记住的应用」；
 2. 支持中/英文显示名与匹配键的实时模糊/子串搜索；
@@ -48,7 +48,7 @@
 
 1. **当前焦点应用（最高展示优先级）**：
    - 调用 `app_name::remote_pushed().ok().flatten().or_else(app_name::current)`（**严禁使用 `app_name::last()`**，`xime --settings` 是独立进程，本进程 `Cache.last` 恒为空）；
-   - 过滤掉空串与 `"xime-settings"`（设置页自身 `APP_ID`，[`settings/window.rs:46`](../xime-rs/src/settings/window.rs)）。
+   - 过滤掉空串与 `"xime-settings"`（设置页自身 `APP_ID`，[`settings/window.rs:46`](../../xime-rs/src/settings/window.rs)）。
 2. **已记住的应用（次高展示优先级）**：
    - 调用 `xime_core::app_mode::entries()` 读取 `$XDG_STATE_HOME/xime/app-modes.tsv`，附带当前记住的状态提示（如「已记住：英文」）。
 3. **`.desktop` 应用目录（按以下顺序去重扫描）**：
@@ -105,7 +105,7 @@
 
 ## 三、匹配键（`key`）选择与常见坑（核心难点）
 
-`[apps]` 规则在运行期经 [`xime_core::config::match_app`](../xime-rs/crates/xime-core/src/config.rs) 与 [`xime_core::app_mode::normalize`](../xime-rs/crates/xime-core/src/app_mode.rs) 匹配的是 **归一化后的 `WM_CLASS` / Wayland `app_id` / fcitx `program`**，而不是给用户看的显示名（如「终端」「微信」）。
+`[apps]` 规则在运行期经 [`xime_core::config::match_app`](../../xime-rs/crates/xime-core/src/config.rs) 与 [`xime_core::app_mode::normalize`](../../xime-rs/crates/xime-core/src/app_mode.rs) 匹配的是 **归一化后的 `WM_CLASS` / Wayland `app_id` / fcitx `program`**，而不是给用户看的显示名（如「终端」「微信」）。
 
 ### 3.1 推导优先级
 
@@ -141,10 +141,10 @@
 
 ### 4.1 选型：内联展开选择器（严禁 `PopupWindow` 与 `std-widgets`）
 
-- **不用 `PopupWindow`**：`MinimalSoftwareWindow` 下弹层定位/裁切不确定，[`ui/settings.slint:8-9`](../xime-rs/ui/settings.slint) 已明确规避弹层；
-- **不用 `std-widgets`**：[`ui/settings.slint:585-587`](../xime-rs/ui/settings.slint) 明确禁止 `ScrollView` / `ComboBox` / `LineEdit`，仅用内置 `Flickable`、`TextInput`、`FocusScope`、`Rectangle`、`TouchArea`。
+- **不用 `PopupWindow`**：`MinimalSoftwareWindow` 下弹层定位/裁切不确定，[`ui/settings.slint:8-9`](../../xime-rs/ui/settings.slint) 已明确规避弹层；
+- **不用 `std-widgets`**：[`ui/settings.slint:585-587`](../../xime-rs/ui/settings.slint) 明确禁止 `ScrollView` / `ComboBox` / `LineEdit`，仅用内置 `Flickable`、`TextInput`、`FocusScope`、`Rectangle`、`TouchArea`。
 - **防焦点丢失的顶层状态解耦（关键架构约束）**：
-  - 当前 [`view_slint.rs:197-205`](../xime-rs/src/settings/view_slint.rs) 的 `push_model()` 每次都会重建整个 `groups` Model，从而重建 `FieldRow` 并清空其局部属性与输入框焦点！
+  - 当前 [`view_slint.rs:197-205`](../../xime-rs/src/settings/view_slint.rs) 的 `push_model()` 每次都会重建整个 `groups` Model，从而重建 `FieldRow` 并清空其局部属性与输入框焦点！
   - 因此选择器状态**绝不放进 `FieldData` 或 `FieldRow` 局部变量**，而是挂在顶层 `SettingsWindow` 属性上：
     - `in-out property <bool> picker-open: false;`
     - `in-out property <string> picker-query: "";`
@@ -157,7 +157,7 @@
 ### 4.2 Slint 语法与软件渲染硬约束核对（源自 `MEMORY.md`）
 
 1. **组件先定义后使用**：新增 `export struct AppCandidate` 放文件顶部数据契约区；新增 `component PickerItem inherits Rectangle` 定义在 `FieldRow` **之前**；
-2. **`all.slint` 同步导出**：[`xime-rs/ui/all.slint`](../xime-rs/ui/all.slint) 必须同步 `import` 并 `export` `AppCandidate`，否则 `slint::include_modules!()` 编译报错；
+2. **`all.slint` 同步导出**：[`xime-rs/ui/all.slint`](../../xime-rs/ui/all.slint) 必须同步 `import` 并 `export` `AppCandidate`，否则 `slint::include_modules!()` 编译报错；
 3. **`for` 不能直接包条件元素**：`for item[idx] in root.picker-items: PickerItem { ... }` 直接生成单个 `PickerItem` 组件，任何条件显示（如「已配置」角标）封装在 `PickerItem` 内部；
 4. **收起不占位**：候选面板外层使用 `if root.picker-open : Rectangle { ... }`（不可用 `visible: root.picker-open` 否则收起仍占 200px 高度！）；
 5. **`TextInput` 与占位 `Text` 垂直居中**：两者都必须显式设 `height: parent.height; vertical-alignment: center;`（遵循 `MEMORY.md` L43-46 教训）；
@@ -218,7 +218,7 @@ xime-rs/
 
 ### 5.2 数据流细节（严守「回调不重入」与「不破坏 `Value::Table`」）
 
-1. **Slint → Rust 命令队列**：沿用 [`view_slint.rs:341`](../xime-rs/src/settings/view_slint.rs) 的 `Rc<RefCell<Vec<Cmd>>>` 队列，新增 6 个命令：
+1. **Slint → Rust 命令队列**：沿用 [`view_slint.rs:341`](../../xime-rs/src/settings/view_slint.rs) 的 `Rc<RefCell<Vec<Cmd>>>` 队列，新增 6 个命令：
    ```rust
    PickerToggle,
    PickerQuery(String),
@@ -527,7 +527,7 @@ flowchart TD
 
 ## 九、版本与发布建议
 
-按 [`.workbuddy/memory/MEMORY.md`](../.workbuddy/memory/MEMORY.md) 版本号约定（「有功能层面的更新就抬 minor，不是一律 +1 patch」）：
+按 [`.workbuddy/memory/MEMORY.md`](../../.workbuddy/memory/MEMORY.md) 版本号约定（「有功能层面的更新就抬 minor，不是一律 +1 patch」）：
 
 - **建议版本号**：`0.6.0` → **`0.7.0`**（「设置页程序选择器」是用户直接可感知的新功能）。
 - **操作方式**：不要手改 `Cargo.toml`，全部验收通过后在 `xime-rs/` 执行：
@@ -565,9 +565,9 @@ flowchart TD
 
 | # | 位置 | 现状 / 不一致描述 | 影响与处理建议 |
 |---|---|---|---|
-| 1 | [`xime-rs/src/settings/mod.rs:194-197`](../xime-rs/src/settings/mod.rs) vs [`schema.rs:154-156`](../xime-rs/src/settings/schema.rs) | `collect_diag` 调用 `app_name::last()` 读本进程内存缓存；但 `xime --settings` 是独立子进程，从未跑过 `org.xime.Focus`，因此「诊断 → 当前焦点应用」永远显示「还没收到」 | 本计划的 `apps.rs` 获取当前焦点应用**必须**改调 `app_name::remote_pushed().ok().flatten().or_else(app_name::current)`（并过滤 `xime-settings`）；建议另修或顺手修 `collect_diag`（执行时确认） |
-| 2 | [`xime-rs/src/settings/model.rs:209-228`](../xime-rs/src/settings/model.rs) | `SettingsDoc::save()` 把当前值与 `Settings::default()`（而非 `self.baseline`）比较决定是否 patch；导致用户**删除最后一条 `[apps]` 规则**（变为默认空列表）或把 `layout` 从 `vertical` 改回 `horizontal` 时，**不会写回 `config.ini`**！ | 高危隐蔽 bug！尤其影响设置页删空 `[apps]` 规则；列为待确认是否顺手将比较基准改为 `self.baseline` |
-| 3 | [`xime-rs/src/settings/view_slint.rs:413-423`](../xime-rs/src/settings/view_slint.rs) & [`model.rs:309-317`](../xime-rs/src/settings/model.rs) | `Cmd::TableAdd` 与 `parse_app_table` 均未对重复 `pattern` 去重，添加同名应用会写出两行冲突规则 | 已纳入本计划 **T2.1** 与 **T3.2**（改为 upsert 去重） |
-| 4 | [`xime-rs/src/settings/window.rs:722-783`](../xime-rs/src/settings/window.rs) | 协议层 `key_to_text` 未映射任何方向键与 Delete/Home/End，且 `on_keyboard` L601 直接用 `Esc` 触发 `try_close()` 不经 Slint | 已纳入本计划 **T2.2** 与 **T3.3** 修正 |
-| 5 | [`xime-rs/ui/settings.slint:91-94`](../xime-rs/ui/settings.slint) vs [`window.rs:254-260, 509`](../xime-rs/src/settings/window.rs) | `settings.slint` 头部注释写着「为什么不靠合成器画（标题栏）」，但实际代码已接入 `zxdg-decoration` 并在 `custom-titlebar` 为 `false` 时隐藏自绘标题栏 | 仅注释过时，开发时勿被误导 |
-| 6 | [`xime-rs/src/settings/schema.rs:96`](../xime-rs/src/settings/schema.rs) | `THEME` 字段 `help` 写着「也可以填 fcitx5 主题名，按 Finder 里能找到的那个名字」，但控件实际是 2 项分段按钮（浅色/深色）不可输入，且使用了 macOS 术语「Finder」 | 与程序选择器无关，仅作备忘，后续文案整理时可修正 |
+| 1 | [`xime-rs/src/settings/mod.rs:194-197`](../../xime-rs/src/settings/mod.rs) vs [`schema.rs:154-156`](../../xime-rs/src/settings/schema.rs) | `collect_diag` 调用 `app_name::last()` 读本进程内存缓存；但 `xime --settings` 是独立子进程，从未跑过 `org.xime.Focus`，因此「诊断 → 当前焦点应用」永远显示「还没收到」 | 本计划的 `apps.rs` 获取当前焦点应用**必须**改调 `app_name::remote_pushed().ok().flatten().or_else(app_name::current)`（并过滤 `xime-settings`）；建议另修或顺手修 `collect_diag`（执行时确认） |
+| 2 | [`xime-rs/src/settings/model.rs:209-228`](../../xime-rs/src/settings/model.rs) | `SettingsDoc::save()` 把当前值与 `Settings::default()`（而非 `self.baseline`）比较决定是否 patch；导致用户**删除最后一条 `[apps]` 规则**（变为默认空列表）或把 `layout` 从 `vertical` 改回 `horizontal` 时，**不会写回 `config.ini`**！ | 高危隐蔽 bug！尤其影响设置页删空 `[apps]` 规则；列为待确认是否顺手将比较基准改为 `self.baseline` |
+| 3 | [`xime-rs/src/settings/view_slint.rs:413-423`](../../xime-rs/src/settings/view_slint.rs) & [`model.rs:309-317`](../../xime-rs/src/settings/model.rs) | `Cmd::TableAdd` 与 `parse_app_table` 均未对重复 `pattern` 去重，添加同名应用会写出两行冲突规则 | 已纳入本计划 **T2.1** 与 **T3.2**（改为 upsert 去重） |
+| 4 | [`xime-rs/src/settings/window.rs:722-783`](../../xime-rs/src/settings/window.rs) | 协议层 `key_to_text` 未映射任何方向键与 Delete/Home/End，且 `on_keyboard` L601 直接用 `Esc` 触发 `try_close()` 不经 Slint | 已纳入本计划 **T2.2** 与 **T3.3** 修正 |
+| 5 | [`xime-rs/ui/settings.slint:91-94`](../../xime-rs/ui/settings.slint) vs [`window.rs:254-260, 509`](../../xime-rs/src/settings/window.rs) | `settings.slint` 头部注释写着「为什么不靠合成器画（标题栏）」，但实际代码已接入 `zxdg-decoration` 并在 `custom-titlebar` 为 `false` 时隐藏自绘标题栏 | 仅注释过时，开发时勿被误导 |
+| 6 | [`xime-rs/src/settings/schema.rs:96`](../../xime-rs/src/settings/schema.rs) | `THEME` 字段 `help` 写着「也可以填 fcitx5 主题名，按 Finder 里能找到的那个名字」，但控件实际是 2 项分段按钮（浅色/深色）不可输入，且使用了 macOS 术语「Finder」 | 与程序选择器无关，仅作备忘，后续文案整理时可修正 |

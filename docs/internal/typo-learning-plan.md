@@ -3,7 +3,7 @@
 > 设计产出：agy（2026-12-15），已由 Claude 对照仓库代码核对。
 > 状态：Phase 0–2 已实现（`fuzzy.rs` / `engine.rs` / `learning.rs` / `session.rs` / `fcitx_dbus.rs` / CLI / 测试 / 评估器），Phase 3 增强项待定。
 
-以下为 **xime 错拼学习 / 纠错反馈（Typo Learning）** 的完整可执行设计方案。本方案基于当前仓库实读结果（[fuzzy.rs](../xime-rs/crates/xime-core/src/fuzzy.rs)、[engine.rs](../xime-rs/crates/xime-core/src/engine.rs)、[learning.rs](../xime-rs/crates/xime-core/src/learning.rs)、[session.rs](../xime-rs/crates/xime-core/src/session.rs)、[dict.rs](../xime-rs/crates/xime-core/src/dict.rs)、[msime-comparison.md](../docs/msime-comparison.md)），并对照参考了 msime 的实现（`/tmp/msime-inspect/repo` 中的 `typo_profile.rs`、`typos.rs`、`quanpin/typo_edges.rs`、`session/learning.rs`、`ordering.rs`）。
+以下为 **xime 错拼学习 / 纠错反馈（Typo Learning）** 的完整可执行设计方案。本方案基于当前仓库实读结果（[fuzzy.rs](../../xime-rs/crates/xime-core/src/fuzzy.rs)、[engine.rs](../../xime-rs/crates/xime-core/src/engine.rs)、[learning.rs](../../xime-rs/crates/xime-core/src/learning.rs)、[session.rs](../../xime-rs/crates/xime-core/src/session.rs)、[dict.rs](../../xime-rs/crates/xime-core/src/dict.rs)、[msime-comparison.md](../../docs/msime-comparison.md)），并对照参考了 msime 的实现（`/tmp/msime-inspect/repo` 中的 `typo_profile.rs`、`typos.rs`、`quanpin/typo_edges.rs`、`session/learning.rs`、`ordering.rs`）。
 
 设计约束：**零新增依赖、保持现有 229 项测试与默认行为零退化、严格隔离历史提频与错拼学习**。
 
@@ -13,9 +13,9 @@
 
 对比 msime 与 xime 当前实现，有三个必须先对齐的工程事实，直接决定后续数据结构与接入边界：
 
-1. **xime 近似匹配的网格形态非常克制**：在 [engine.rs:260-302](../xime-rs/crates/xime-core/src/engine.rs#L260-L302) 中，`for_each_variant`（方言模糊音，`FUZZY_PENALTY = 2.0`）与 `for_each_repair` / `for_each_tail_repair`（编辑距离 1 修复，`REPAIR_PENALTY = 4.0`）产出的边**恒消费整个剩余串（`to: len`）**。这意味着任意解码路径上**至多包含 1 条**近似匹配边，无需像 msime 那样为整句追踪多段对齐数组，只需在路径与候选上携带一个 `Option<TypoTag>`（8 字节、`Copy`、零堆分配）。
-2. **`Engine` 的内存尺寸有硬测试约束**：[engine.rs:862-869](../xime-rs/crates/xime-core/src/engine.rs#L862-L869) 断言 `size_of::<Engine>() <= 128` 且 `Engine::new()` 零容量分配。当前 `Engine` 占 104 字节（`4 × 24B + 1B + 7B padding`），剩余空间仅 24 字节，新增来源元数据必须精打细算。
-3. **两套计分尺度不同**：msime 的错拼基价在 `20~24`（乘 `0.25` 折扣后 `5~6`），而 xime 全程采用 **`-log10` 概率代价**（[engine.rs:55](../xime-rs/crates/xime-core/src/engine.rs#L55) `LOG_TOTAL = 10.0`，词频差 10 倍 = 代价差 `1.0`；[fuzzy.rs:67-69](../xime-rs/crates/xime-core/src/fuzzy.rs#L67-L69) 明确记录 `REPAIR_PENALTY < 3.5` 时 `nh` 会被「你」劫持而压过简拼「你好」）。因此不能照搬 msime 数值，必须按 `log10` 尺度标定下限与护栏。
+1. **xime 近似匹配的网格形态非常克制**：在 [engine.rs:260-302](../../xime-rs/crates/xime-core/src/engine.rs#L260-L302) 中，`for_each_variant`（方言模糊音，`FUZZY_PENALTY = 2.0`）与 `for_each_repair` / `for_each_tail_repair`（编辑距离 1 修复，`REPAIR_PENALTY = 4.0`）产出的边**恒消费整个剩余串（`to: len`）**。这意味着任意解码路径上**至多包含 1 条**近似匹配边，无需像 msime 那样为整句追踪多段对齐数组，只需在路径与候选上携带一个 `Option<TypoTag>`（8 字节、`Copy`、零堆分配）。
+2. **`Engine` 的内存尺寸有硬测试约束**：[engine.rs:862-869](../../xime-rs/crates/xime-core/src/engine.rs#L862-L869) 断言 `size_of::<Engine>() <= 128` 且 `Engine::new()` 零容量分配。当前 `Engine` 占 104 字节（`4 × 24B + 1B + 7B padding`），剩余空间仅 24 字节，新增来源元数据必须精打细算。
+3. **两套计分尺度不同**：msime 的错拼基价在 `20~24`（乘 `0.25` 折扣后 `5~6`），而 xime 全程采用 **`-log10` 概率代价**（[engine.rs:55](../../xime-rs/crates/xime-core/src/engine.rs#L55) `LOG_TOTAL = 10.0`，词频差 10 倍 = 代价差 `1.0`；[fuzzy.rs:67-69](../../xime-rs/crates/xime-core/src/fuzzy.rs#L67-L69) 明确记录 `REPAIR_PENALTY < 3.5` 时 `nh` 会被「你」劫持而压过简拼「你好」）。因此不能照搬 msime 数值，必须按 `log10` 尺度标定下限与护栏。
 
 ---
 
@@ -29,7 +29,7 @@
 - `None`（字面候选）：来自 `dict::exact_into`、`dict::initials_into`、`dict::prefix_into`、码位直输 `u4f60`、或 emoji。
 - `Some(TypoTag)`（近似候选）：路径末端经过了 `fuzzy.rs` 的某次单音节替换，携带：
   - `typed`：原输入中被替换的片段（`&input[typed_start..typed_end]`）
-  - `intended`：替换成的合法目标音节（来自 [fuzzy.rs:23](../xime-rs/crates/xime-core/src/fuzzy.rs#L23) `SYLLABLES` 静态表）
+  - `intended`：替换成的合法目标音节（来自 [fuzzy.rs:23](../../xime-rs/crates/xime-core/src/fuzzy.rs#L23) `SYLLABLES` 静态表）
   - `kind: TypoKind`：`Fuzzy`（方言模糊音）、`Transpose`（相邻颠倒）、`Neighbor`（QWERTY 邻键替换）、`Substitute`（非邻键单字母替换）、`InsertDel`（漏打/多打一字母）
 
 ### 1.2 三类学习事件定义
@@ -43,14 +43,14 @@
 ### 1.3 明确不记录的场景（防噪声污染）
 
 - **`Esc` 放弃、`FocusOut`/`Reset` 清空**：用户未表态，不计 Accept、Reject 或 Suppress。
-- **Shift 单击切换中英带出残串**（[session.rs:957](../xime-rs/crates/xime-core/src/session.rs#L957) `toggle_keep_leftover`）：多数是忘记切英文的误打，**不触发 `S` 抑制**，避免把正常拼音串永久抑制。
+- **Shift 单击切换中英带出残串**（[session.rs:957](../../xime-rs/crates/xime-core/src/session.rs#L957) `toggle_keep_leftover`）：多数是忘记切英文的误打，**不触发 `S` 抑制**，避免把正常拼音串永久抑制。
 - **密码框（`st.sensitive == true`）、英文模式（`EnEngine`）、码位直输、emoji 候选**：完全跳过。
 - **单音节 `Fuzzy` 与双字母 `Repair`**：单音节（如 `si`）不学习/不打折；双字母 `Repair`（如 `nh`/`zg`）不学习/不打折，彻底守住单字首选与简拼。
 - **「回删改写（Backspace-Retype）」隐式纠错**：例如 `nihap → BS → o → nihao`。因难以区分「打错回删」与「中途改意（`nihao → BS → i → nihai`）」，**Phase 1/2 不纳入**；仅作为 Phase 3 可选实验项（且届时必须要求删前尾部非合法音节、单次编辑距离 = 1、同一组字周期内无 Esc/失焦）。
 
 ### 1.4 防止与现有历史提频互相污染的硬约定
 
-1. **规范化 `P` 的拼音键**：当用户选中 `nihap → 你好`（修复为 `nihao`）时，写入 `P` 事件的 `key` 为修复后的规范拼音 `nihao` 而非错拼串 `nihap`。这样 `Q`（连续选词对，[learning.rs:231](../xime-rs/crates/xime-core/src/learning.rs#L231)）未来用于自动成词/联想时，绝不会生成带错拼键的垃圾词条。
+1. **规范化 `P` 的拼音键**：当用户选中 `nihap → 你好`（修复为 `nihao`）时，写入 `P` 事件的 `key` 为修复后的规范拼音 `nihao` 而非错拼串 `nihap`。这样 `Q`（连续选词对，[learning.rs:231](../../xime-rs/crates/xime-core/src/learning.rs#L231)）未来用于自动成词/联想时，绝不会生成带错拼键的垃圾词条。
 2. **绝不把错拼写入 `user_words`（`U`）**：用户词权重 `USER_FREQ = 1_000_000` 会直接覆盖词库排序并绕过衰减与抑制，错拼学习只在 `Decoder` 近似边惩罚上生效。
 3. **两层信号不互写**：`picks`/`bigrams`/`trigrams` 永远只描述「选哪个词」，错拼表永远只描述「键入错音节的概率与纠错信任度」。
 
@@ -60,7 +60,7 @@
 
 ### 2.1 向后与向前兼容策略
 
-查看 [learning.rs:30](../xime-rs/crates/xime-core/src/learning.rs#L30) 与 [learning.rs:382](../xime-rs/crates/xime-core/src/learning.rs#L382)：现有日志头为 `# xime-learning v1`，且 `apply_line` 对未知首列已有 `_ => {}` 静默跳过分支。
+查看 [learning.rs:30](../../xime-rs/crates/xime-core/src/learning.rs#L30) 与 [learning.rs:382](../../xime-rs/crates/xime-core/src/learning.rs#L382)：现有日志头为 `# xime-learning v1`，且 `apply_line` 对未知首列已有 `_ => {}` 静默跳过分支。
 
 因此**保持文件头 `# xime-learning v1` 不变**，沿用单字母标签风格扩展 6 种行类型，无需新建第二个状态文件，也无需版本迁移脚本：
 
@@ -86,7 +86,7 @@ N	1700000150	f	si	shi
 S	1700000200	shabg
 ```
 
-压缩后快照顺序（在 [learning.rs:430](../xime-rs/crates/xime-core/src/learning.rs#L430) `snapshot_lines` 中追加）：
+压缩后快照顺序（在 [learning.rs:430](../../xime-rs/crates/xime-core/src/learning.rs#L430) `snapshot_lines` 中追加）：
 `# xime-learning v1` → `A` → `B` → `T` → `Q` → `U` → **`W`（按 `(typed, intended)` 字典序）** → **`Z`（按 `input` 字典序）**。保证重放与快照严格幂等。
 
 ### 2.3 压缩、旧数据迁移与降级行为
@@ -144,7 +144,7 @@ struct TypoState {
 
 ### 3.2 评分 / 惩罚公式与衰减
 
-保持未学习时的基础惩罚与现有 [fuzzy.rs:64-69](../xime-rs/crates/xime-core/src/fuzzy.rs#L64-L69) **完全一致**（`FUZZY_PENALTY = 2.0`、`REPAIR_PENALTY = 4.0`），确保零历史时 100% 行为不变。
+保持未学习时的基础惩罚与现有 [fuzzy.rs:64-69](../../xime-rs/crates/xime-core/src/fuzzy.rs#L64-L69) **完全一致**（`FUZZY_PENALTY = 2.0`、`REPAIR_PENALTY = 4.0`），确保零历史时 100% 行为不变。
 
 #### (1) 时间衰减
 错拼习惯比临时选词热词稳定，采用 **30 天半衰期**（`TYPO_HALF_LIFE_SECS = 30.0 * 86400.0`）：
@@ -177,7 +177,7 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 
 1. **单音节免折护栏**：当 `engine.rs:135` 判定 `single == true`（如 `si`/`ni`/`yi`）时，`allow_discount = false`，**严禁对 `FUZZY_PENALTY` 打折**（拒绝加罚与抑制仍可生效）。杜绝用户多次接受 `sijian → 时间` 后，单打 `si` 被高频字「是」劫持「四」。
 2. **双字母简拼硬保护**：`Repair` 仅在 `typed.len() >= 3` 时允许学习与打折；双字母 `Repair` 恒保持 `REPAIR_PENALTY = 4.0`，绝对保护 `nh → 你好`、`zg → 这个`。
-3. **`rerank` 字面首选保护护栏**：在 [learning.rs:747](../xime-rs/crates/xime-core/src/learning.rs#L747) 重排阶段，若重排前 `cands[0]` 是字面候选（`origins[0].is_none()`），则任何 `origins[i].is_some()` 的纠错/模糊音候选即使在 `picks` 中获得最大 `+0.35` 提频，也**不得排到该字面首选之前**（在排序键上把纠错候选的最小重排代价钳位到 `>= literal_top0_after_rerank + 1e-4`）。防止「历史提频 + 错拼折扣」叠加把正常输入翻车。
+3. **`rerank` 字面首选保护护栏**：在 [learning.rs:747](../../xime-rs/crates/xime-core/src/learning.rs#L747) 重排阶段，若重排前 `cands[0]` 是字面候选（`origins[0].is_none()`），则任何 `origins[i].is_some()` 的纠错/模糊音候选即使在 `picks` 中获得最大 `+0.35` 提频，也**不得排到该字面首选之前**（在排序键上把纠错候选的最小重排代价钳位到 `>= literal_top0_after_rerank + 1e-4`）。防止「历史提频 + 错拼折扣」叠加把正常输入翻车。
 4. **状态写入白名单校验**：借鉴 msime `typo_profile.rs:630`，所有 `Y`/`N`/`W` 在写入和回放时必须通过 `fuzzy::is_valid_typo_pair(kind, typed, intended)` 校验（`intended` 必在 `SYLLABLES` 中、`typed != intended`、确属对应方言替换或编辑距离 1），拒绝脏日志注入任意映射。
 5. **容量封顶与新项保护**：`MAX_TYPO_ENTRIES = 1024`、`MAX_SUPPRESS_ENTRIES = 1024`，单计数器封顶 `1000`。满表淘汰时按「`(accepted + rejected)` 最小 → `last` 最旧」删除，且排除当次刚写入的键（避免新条目刚入表就被立刻删掉）。
 6. **不写 `user_words`**：再次强调，错拼对永远不进入 `dict.rs` / `user_words`，确保权重可控、可衰减、可一键关闭。
@@ -188,12 +188,12 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 
 | 模块 | 改动程度 | 职责与最小改动摘要 |
 |---|---|---|
-| [fuzzy.rs](../xime-rs/crates/xime-core/src/fuzzy.rs) | 小（+70 行） | 音节下标查找、QWERTY 邻键判定、合法性校验、带元数据的变体枚举接口 |
-| [engine.rs](../xime-rs/crates/xime-core/src/engine.rs) | 中（+90 行） | `TypoTag` 随边/路径传播、解码期查抑制与动态罚分、`Engine` 暴露 `origins` 且严守 `<= 128B` |
-| [learning.rs](../xime-rs/crates/xime-core/src/learning.rs) | 中（+260 行） | `TypoState`、`Y/N/S/X/W/Z` 解析/快照/淘汰、双向惩罚公式、合并落盘、`rerank_with_origins` |
-| [session.rs](../xime-rs/crates/xime-core/src/session.rs) | 小（+45 行） | 新增 `pick_engine` 与 `raw_commit_engine`，统一收口中文上屏与原样提交 |
-| [fcitx_dbus.rs](../xime-rs/src/fcitx_dbus.rs) | 极小（~5 行） | `select_candidate` 中文分支从 `pick_for` 切到 `pick_engine` |
-| [dict.rs](../xime-rs/crates/xime-core/src/dict.rs) | **零改动** | 静态词库与用户词表保持纯粹，不受错拼学习侵入 |
+| [fuzzy.rs](../../xime-rs/crates/xime-core/src/fuzzy.rs) | 小（+70 行） | 音节下标查找、QWERTY 邻键判定、合法性校验、带元数据的变体枚举接口 |
+| [engine.rs](../../xime-rs/crates/xime-core/src/engine.rs) | 中（+90 行） | `TypoTag` 随边/路径传播、解码期查抑制与动态罚分、`Engine` 暴露 `origins` 且严守 `<= 128B` |
+| [learning.rs](../../xime-rs/crates/xime-core/src/learning.rs) | 中（+260 行） | `TypoState`、`Y/N/S/X/W/Z` 解析/快照/淘汰、双向惩罚公式、合并落盘、`rerank_with_origins` |
+| [session.rs](../../xime-rs/crates/xime-core/src/session.rs) | 小（+45 行） | 新增 `pick_engine` 与 `raw_commit_engine`，统一收口中文上屏与原样提交 |
+| [fcitx_dbus.rs](../../xime-rs/src/fcitx_dbus.rs) | 极小（~5 行） | `select_candidate` 中文分支从 `pick_for` 切到 `pick_engine` |
+| [dict.rs](../../xime-rs/crates/xime-core/src/dict.rs) | **零改动** | 静态词库与用户词表保持纯粹，不受错拼学习侵入 |
 
 ### 4.1 `fuzzy.rs` 接入细节
 1. 基于已有有序 `SYLLABLES`（409 条 `< u16::MAX`）暴露：
@@ -216,7 +216,7 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 
 ### 4.2 `engine.rs` 接入细节
 1. **`Engine` 结构体大小控制**：
-   - `Engine` 新增私有字段 `origins: Option<Box<Vec<Option<TypoTag>>>>`（仅 **8 字节**！`size_of::<Engine>()` 从 `104B` 变为 `112B`，远低于 [engine.rs:869](../xime-rs/crates/xime-core/src/engine.rs#L869) 的 `<= 128B` 红线，且 `Engine::new()` 保持 `None` 零分配！）。
+   - `Engine` 新增私有字段 `origins: Option<Box<Vec<Option<TypoTag>>>>`（仅 **8 字节**！`size_of::<Engine>()` 从 `104B` 变为 `112B`，远低于 [engine.rs:869](../../xime-rs/crates/xime-core/src/engine.rs#L869) 的 `<= 128B` 红线，且 `Engine::new()` 保持 `None` 零分配！）。
    - 提供只读方法：
      - `pub fn origin(&self, idx: usize) -> Option<TypoTag>`
      - `pub fn has_typo_candidate(&self) -> bool`
@@ -224,13 +224,13 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 2. **网格边与路径透传**：
    - `Edge` 新增 `typo: Option<TypoTag>`。
    - `Decoder::paths` 元素扩展为 `(f32, String, u32, u32, Option<TypoTag>)`（或命名 `struct PathEntry`）；路径拼接时保留 `ptypo.or(e.typo)`；因近似边 `to == len`，路径上最多出现一次，不破坏 `(text, val_id, second)` 去重（若同一文本同时存在字面路径与近似路径，字面路径代价更低天然胜出）。
-   - `Decoder::decode` 头部检查一次 `let suppressed = learning::is_typo_suppressed(input);`；在 `collect_edges` 的近似匹配分支（[engine.rs:260](../xime-rs/crates/xime-core/src/engine.rs#L260)）：
+   - `Decoder::decode` 头部检查一次 `let suppressed = learning::is_typo_suppressed(input);`；在 `collect_edges` 的近似匹配分支（[engine.rs:260](../../xime-rs/crates/xime-core/src/engine.rs#L260)）：
      - 若 `suppressed` 为真，直接跳过整个近似匹配块；
      - 否则调用 `learning::with_typo_reader(|reader| { ... })`（整次近似枚举只持一次 `RwLock` 读锁；若 `HAS_TYPO_STATE == false` 则零锁返回默认常量）：
        - 对每个变体调用 `reader.penalty(kind, typed, intended, !single)`，返回 `None` 则跳过，返回 `Some(pen)` 则以 `cost: word_cost(h.freq) + pen` 与 `typo: Some(TypoTag { typed_start: (i + local_start) as u8, typed_end: (i + local_end) as u8, intended_idx, kind })` 入边。
 3. **重排与 emoji 对齐**：
-   - [engine.rs:412](../xime-rs/crates/xime-core/src/engine.rs#L412) 改为调用 `learning::rerank_with_origins(&self.input, &mut self.cands, &mut self.cost, &mut origins)`；
-   - [engine.rs:424-427](../xime-rs/crates/xime-core/src/engine.rs#L424-L427) 插入 emoji 时同步在 `origins` 对应位置 `insert(slot, None)`。
+   - [engine.rs:412](../../xime-rs/crates/xime-core/src/engine.rs#L412) 改为调用 `learning::rerank_with_origins(&self.input, &mut self.cands, &mut self.cost, &mut origins)`；
+   - [engine.rs:424-427](../../xime-rs/crates/xime-core/src/engine.rs#L424-L427) 插入 emoji 时同步在 `origins` 对应位置 `insert(slot, None)`。
 
 ### 4.3 `session.rs` 与前端接入细节
 1. 保留 `pub fn pick_for(key: &str, idx: usize, cands: &[String]) -> Option<String>` 签名与语义不变（供英文引擎与已有单测/评估脚本向后兼容）。
@@ -242,7 +242,7 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
    /// 原样提交输入串（Wayland enter_raw 回车）：存在纠错候选时写 S 抑制
    pub fn raw_commit_engine(engine: &Engine) -> String
    ```
-3. 将 [session.rs](../xime-rs/crates/xime-core/src/session.rs) 中全部 6 处中文 `pick_for(&st.engine.input, ..., &st.engine.cands)`（`KS_SPACE`、`KS_RETURN(!enter_raw)`、`0x31..=0x39`、标点顶字、`commit_current`、`commit_upper_with`）以及 [fcitx_dbus.rs:443](../xime-rs/src/fcitx_dbus.rs#L443) 替换为 `pick_engine(&st.engine, ...)`；将 [session.rs:647](../xime-rs/crates/xime-core/src/session.rs#L647) `enter_raw` 分支改为 `raw_commit_engine(&st.engine)`。
+3. 将 [session.rs](../../xime-rs/crates/xime-core/src/session.rs) 中全部 6 处中文 `pick_for(&st.engine.input, ..., &st.engine.cands)`（`KS_SPACE`、`KS_RETURN(!enter_raw)`、`0x31..=0x39`、标点顶字、`commit_current`、`commit_upper_with`）以及 [fcitx_dbus.rs:443](../../xime-rs/src/fcitx_dbus.rs#L443) 替换为 `pick_engine(&st.engine, ...)`；将 [session.rs:647](../../xime-rs/crates/xime-core/src/session.rs#L647) `enter_raw` 分支改为 `raw_commit_engine(&st.engine)`。
 
 ### 4.4 `dict.rs` 为何零改动
 `dict.rs` 只负责只读静态词表与用户词表查找；所有近似变体在 `engine.rs` 中拼好目标串后直接调用现有 `dict::exact_into`，且错拼学习绝不注入 `user_words`，因此 `dict.rs` 无需任何修改。
@@ -252,7 +252,7 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 ## 5. 隐私、长度 / 频率限制、性能与并发
 
 ### 5.1 隐私保护
-- **密码框零采集**：[session.rs:1033](../xime-rs/crates/xime-core/src/session.rs#L1033) 在 `st.sensitive == true` 时已全键透传，绝不进入 `Engine` 与 `pick_engine`/`raw_commit_engine`。
+- **密码框零采集**：[session.rs:1033](../../xime-rs/crates/xime-core/src/session.rs#L1033) 在 `st.sensitive == true` 时已全键透传，绝不进入 `Engine` 与 `pick_engine`/`raw_commit_engine`。
 - **数据最小化**：`Y`/`N`/`W` 仅记录单音节级 2–6 字节小写 ASCII 映射，不含整句上下文、不含汉字、不含应用名；`S`/`Z` 仅记录触发过纠错且被用户显式原样提交的纯字母串。
 - **用户可控与可清除**：支持 `XIME_LEARNING=off` / `XIME_TYPO_LEARNING=off` 关闭；`--clear-history` 全清，Phase 2 新增 `--clear-typos`（仅清错拼与抑制，保留选词与用户词）和 `--unsuppress-typo <INPUT>`。新建 `learning.tsv` 时显式收紧权限至 `0o600`。
 
@@ -272,8 +272,8 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 
 ### 5.4 多进程并发
 - Wayland / fcitx5 DBus / IBus 三前端共用 `learning.lock` 的 `flock(LOCK_EX)` + `O_APPEND` 写盘，单次合并写保证 `P` 与 `Y/N` 原子落盘不交错。
-- 压缩时沿用 [learning.rs:602](../xime-rs/crates/xime-core/src/learning.rs#L602) 先重放磁盘再原子 `rename` 替换，天然吸收其他前端写入的 `Y/N/S/X`。
-- Phase 2 可选增加与 [session.rs:436](../xime-rs/crates/xime-core/src/session.rs#L436) 同款的 500ms 节流 `(mtime, len)` 增量刷新，使多前端进程在不重启的情况下也能互相看到最新的错拼/抑制记录。
+- 压缩时沿用 [learning.rs:602](../../xime-rs/crates/xime-core/src/learning.rs#L602) 先重放磁盘再原子 `rename` 替换，天然吸收其他前端写入的 `Y/N/S/X`。
+- Phase 2 可选增加与 [session.rs:436](../../xime-rs/crates/xime-core/src/session.rs#L436) 同款的 500ms 节流 `(mtime, len)` 增量刷新，使多前端进程在不重启的情况下也能互相看到最新的错拼/抑制记录。
 
 ---
 
@@ -302,7 +302,7 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
   - `enter_raw = true` 回车原样上屏：有纠错候选写 `S`，无纠错候选不写 `S`；
   - `Esc` / `toggle_keep_leftover` 不写 `Y/N/S`。
 
-### 6.2 端到端集成测试（扩展 [learning_e2e.rs](../xime-rs/crates/xime-core/tests/learning_e2e.rs)）
+### 6.2 端到端集成测试（扩展 [learning_e2e.rs](../../xime-rs/crates/xime-core/tests/learning_e2e.rs)）
 复用独立子进程 + 临时 `XDG_STATE_HOME` 夹具，新增 5 个子进程场景：
 1. **错拼学习重启持久化**：选纠错词 → 子进程重启重放 → 验证折扣生效且 `P` 键为规范拼音；
 2. **拒绝与抑制闭环**：`enter_raw` 原样上屏 `shabg` → 重启后同串不再出纠错候选；
@@ -317,7 +317,7 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 
 ### 6.3 `eval_learning` 评估扩展与通过阈值
 
-基于现有 [eval_learning.rs](../xime-rs/crates/xime-core/examples/eval_learning.rs) 的隔离临时目录 + `eval_set_now` 确定性时钟机制，以**完全向后兼容现有 `static` / `online` 参数与 TSV 语料格式**为前提做最小扩展：
+基于现有 [eval_learning.rs](../../xime-rs/crates/xime-core/examples/eval_learning.rs) 的隔离临时目录 + `eval_set_now` 确定性时钟机制，以**完全向后兼容现有 `static` / `online` 参数与 TSV 语料格式**为前提做最小扩展：
 
 #### (1) `eval_learning` 最小改造点
 - **选词接入**：`online` 模式中由 `session::pick_for(pinyin, idx, &cands)` 改为在 `Engine` 上执行 `session::pick_engine(&engine, idx)`（同步触发 `P` + 可选 `Y`/`N`）。
@@ -330,7 +330,7 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
   - `online` 模式将事件自动按「是否命中错拼/模糊音」拆分为 `clean`（正常输入）、`typo_first`（首次错拼）、`typo_repeat`（重复错拼）与 `suppressed_probe`（抑制后复查）四行输出。
 
 #### (2) 建议的四类评测数据集（存放于本地评估脚本/fixture，不增大核心二进制）
-1. **干净回归集（Clean Guard，>= 200 条）**：覆盖 [engine.rs](../xime-rs/crates/xime-core/src/engine.rs) 全部常用词、长句、三元消歧、现代/领域词、单音节（`si`/`shi`/`yi`/`ni`）、双字母简拼（`nh`/`zg`/`zm`），在**灌入高强度错拼日志（满载 1024 条）**后执行 `static` 对比；
+1. **干净回归集（Clean Guard，>= 200 条）**：覆盖 [engine.rs](../../xime-rs/crates/xime-core/src/engine.rs) 全部常用词、长句、三元消歧、现代/领域词、单音节（`si`/`shi`/`yi`/`ni`）、双字母简拼（`nh`/`zg`/`zm`），在**灌入高强度错拼日志（满载 1024 条）**后执行 `static` 对比；
 2. **个人错拼重复流（Typo Online Stream，>= 120 事件）**：混合方言模糊音（`sijian`、`zongguo`、`lanfang`、`cengjing`）与编辑距离 1 尾错（`nihap`、`shabg`、`sahng`），每条重复 3–5 次，间隔 5s–7d；
 3. **拒绝与抑制流（Reject & Suppress Stream，>= 40 事件）**：包含「误纠占首位时手选第 2 位字面词」序列及「`raw` 原样提交 `wifi`/`shabg`/`sudo` 后复查 + 90 天衰减复查」序列；
 4. **满载性能压测日志**：构造 1024 条 `W` + 1024 条 `Z` + 5000 条 `A` 的满载快照，测 `eval_reload` 重放耗时与解码延迟。
@@ -357,14 +357,14 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 ### 7.1 分阶段实施路线
 
 #### Phase 0：元数据穿透（零行为变化）
-- **改动文件**：[fuzzy.rs](../xime-rs/crates/xime-core/src/fuzzy.rs)、[engine.rs](../xime-rs/crates/xime-core/src/engine.rs)
+- **改动文件**：[fuzzy.rs](../../xime-rs/crates/xime-core/src/fuzzy.rs)、[engine.rs](../../xime-rs/crates/xime-core/src/engine.rs)
 - **内容**：
   - `fuzzy.rs` 增加 `syllable_index`/`syllable_str`、`TypoKind`/`TypoTag`、QWERTY 邻键表、`is_valid_typo_pair`、`for_each_*_with_meta`；
   - `engine.rs` 在 `Edge`/`PathEntry`/`Engine` 中传播 `Option<TypoTag>`，对外暴露 `origin()`、`has_typo_candidate()`、`repaired_key()`；不改动任何罚分数值与重排逻辑。
 - **退出门槛**：229 项旧测试 + `fuzzy.rs`/`engine.rs` 新增元数据单测全通过；`size_of::<Engine>() <= 128`；解码输出与基线逐字节一致。
 
 #### Phase 1：日志扩展与影子采集（Shadow Mode）
-- **改动文件**：[learning.rs](../xime-rs/crates/xime-core/src/learning.rs)、[session.rs](../xime-rs/crates/xime-core/src/session.rs)、[fcitx_dbus.rs](../xime-rs/src/fcitx_dbus.rs)
+- **改动文件**：[learning.rs](../../xime-rs/crates/xime-core/src/learning.rs)、[session.rs](../../xime-rs/crates/xime-core/src/session.rs)、[fcitx_dbus.rs](../../xime-rs/src/fcitx_dbus.rs)
 - **内容**：
   - `learning.rs` 实现 `TypoState`、`Y/N/S/X/W/Z` 解析/回放/快照压缩/1024 上限淘汰、`record_pick_with_typo` 与 `record_typo_suppress`；
   - `session.rs` 与 `fcitx_dbus.rs` 接入 `pick_engine` / `raw_commit_engine`，落盘规范化 `P` 键与 `Y/N/S`；
@@ -372,7 +372,7 @@ $$a_{\text{eff}} = \text{accepted} \cdot \text{decay}, \qquad r_{\text{eff}} = \
 - **退出门槛**：`learning.rs`/`session.rs` 单测 + `learning_e2e.rs` 新增 5 场景全通过；日志往返压缩幂等；`dict.rs` 零改动。
 
 #### Phase 2：解码期动态调价、抑制生效与防劫持护栏
-- **改动文件**：[learning.rs](../xime-rs/crates/xime-core/src/learning.rs)、[engine.rs](../xime-rs/crates/xime-core/src/engine.rs)、[eval_learning.rs](../xime-rs/crates/xime-core/examples/eval_learning.rs)、[main.rs](../xime-rs/src/main.rs)、[cli.rs](../xime-rs/src/cli.rs)
+- **改动文件**：[learning.rs](../../xime-rs/crates/xime-core/src/learning.rs)、[engine.rs](../../xime-rs/crates/xime-core/src/engine.rs)、[eval_learning.rs](../../xime-rs/crates/xime-core/examples/eval_learning.rs)、[main.rs](../../xime-rs/src/main.rs)、[cli.rs](../../xime-rs/src/cli.rs)
 - **内容**：
   - `learning.rs` 实现 `is_typo_suppressed`、`with_typo_reader`（含 30 天衰减、双向调价、硬下限与局部屏蔽）、`rerank_with_origins` 字面首选保护护栏；
   - `engine.rs` 接入抑制跳过、动态罚分与单音节免折护栏；

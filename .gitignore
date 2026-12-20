@@ -66,6 +66,10 @@ xime-rs/tools/mkngram
 #   wayland-ime/docs/candidate-bar.bmp  README 里引用的候选条截图
 # 若想改成"一律不入库、构建前先 make dict"，去掉上面注释并把这几条加为忽略。
 
+# ---------- 演示站 / 本地应用脚手架 ----------
+xime-site/.wbapp_*.genie
+.wbapp_*/
+
 # ---------- 候选窗调参过程图 ----------
 # README 引用的是 dist/popup-<形态>.png 与 dist/themes/*.png 这些成品样本；
 # 下面这些是试字号、试 hinting 方案时顺手截的对比图，随手上传只会让仓库变脏。

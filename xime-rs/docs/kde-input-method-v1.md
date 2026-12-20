@@ -42,7 +42,7 @@ xime 原本只有 `zwp_input_method_v2` 前端。KWin 6.6 **只实现 v1**，所
 
    # 写成裸二进制：静默什么都不发生，日志里连报错都没有
    kwriteconfig6 --file kwinrc --group Wayland --key InputMethod \
-       /home/skyitachi/lab/x-input/xime-rs/target/release/xime --notify
+       xime-rs/target/release/xime --notify
    # → 没有任何新进程
    ```
 
@@ -296,7 +296,7 @@ KWin **不读**子进程的 stdout。`--verbose` 的 `println!` 把 64KB 管道�
 
 ```sh
 #!/bin/sh
-exec /home/skyitachi/.local/bin/xime --verbose >/tmp/xime-kde.log 2>&1
+exec $HOME/.local/bin/xime --verbose >/tmp/xime-kde.log 2>&1
 ```
 
 （`eprintln!` 那几行走 stderr，会被 `kwin_wayland_wrapper` 转进 journal，所以 journal 里
