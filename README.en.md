@@ -6,7 +6,7 @@
 
 [中文](README.md) · English
 
-![Candidate window](xime-rs/docs/screenshots/overview.png)
+![xime candidate window in action](xime-rs/docs/screenshots/overview.png)
 
 xime speaks the Wayland input-method protocols directly (`zwp_input_method_v2`,
 KWin's `zwp_input_method_v1`, and IBus for GNOME). It does **not** depend on the

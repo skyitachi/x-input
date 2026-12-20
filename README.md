@@ -7,7 +7,7 @@
 
 中文 · [English](README.en.md)
 
-![候选窗样例](xime-rs/docs/screenshots/overview.png)
+![xime 候选窗实际运行截图](xime-rs/docs/screenshots/overview.png)
 
 一个直接讲 Wayland 输入法协议（`zwp_input_method_v2` / KWin `zwp_input_method_v1` / IBus）的
 中文拼音输入法：**不依赖 fcitx/ibus 框架**，不注入 `GTK_IM_MODULE` / `QT_IM_MODULE`，
