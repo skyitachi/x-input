@@ -311,9 +311,9 @@ impl Ctx {
         let n = hi - lo;
         if n <= INLINE {
             c.bg_n = n as u8;
-            for i in 0..n {
+            for (i, slot) in c.bg_inline.iter_mut().take(n).enumerate() {
                 let off = m.bg + (lo + i) * BG_ENTRY;
-                c.bg_inline[i] = (rd32(m.raw, off), val(m.raw, off + 4));
+                *slot = (rd32(m.raw, off), val(m.raw, off + 4));
             }
         } else {
             c.bg_n = u8::MAX;
@@ -334,9 +334,9 @@ impl Ctx {
         let n = hi - lo;
         if n <= INLINE {
             c.tg_n = n as u8;
-            for i in 0..n {
+            for (i, slot) in c.tg_inline.iter_mut().take(n).enumerate() {
                 let off = m.tg + (lo + i) * TG_ENTRY;
-                c.tg_inline[i] = (rd32(m.raw, off), val(m.raw, off + 4));
+                *slot = (rd32(m.raw, off), val(m.raw, off + 4));
             }
         } else {
             c.tg_n = u8::MAX;
@@ -366,8 +366,7 @@ impl Ctx {
         match self.tg_n {
             0 => None,
             n if n <= INLINE as u8 => {
-                for i in 0..n as usize {
-                    let (id, p) = self.tg_inline[i];
+                for &(id, p) in self.tg_inline.iter().take(n as usize) {
                     if id == w {
                         return Some(p);
                     }
@@ -403,8 +402,7 @@ impl Ctx {
         match self.bg_n {
             0 => self.bg_bow + uni_log10(w),
             n if n <= INLINE as u8 => {
-                for i in 0..n as usize {
-                    let (id, p) = self.bg_inline[i];
+                for &(id, p) in self.bg_inline.iter().take(n as usize) {
                     if id == w {
                         return p;
                     }
