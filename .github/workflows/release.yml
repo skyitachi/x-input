@@ -12,11 +12,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build · package · publish (Ubuntu)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  build:
+    name: Build · package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: amd64
+          - runner: ubuntu-24.04-arm   # GitHub 托管 ARM64 运行器（公开仓库免费）
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: xime-rs
@@ -28,12 +34,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: xime-rs -> target
+          key: ${{ matrix.arch }}
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libfreetype-dev
+            pkg-config libfontconfig1-dev libfreetype-dev libarchive-tools
 
       - name: Check tag matches Cargo version
         run: |
@@ -51,10 +58,42 @@ jobs:
       - name: Package .deb
         run: sh packaging/build-deb.sh
 
+      - name: Package Arch (.pkg.tar.zst)
+        run: sh packaging/build-arch.sh
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: xime-${{ matrix.arch }}
+          path: |
+            xime-rs/dist/*.deb
+            xime-rs/dist/*.pkg.tar.*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: xime-rs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: xime-*
+          path: xime-rs/dist
+          merge-multiple: true
+
       - name: Generate checksums
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          (cd dist && sha256sum *.deb > "SHA256SUMS-${version}.txt")
+          (cd dist && sha256sum *.deb *.pkg.tar.* > "SHA256SUMS-${version}.txt")
+          cat "dist/SHA256SUMS-${version}.txt"
 
       - name: Publish GitHub Release
         env:
@@ -62,7 +101,10 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           gh release create "$GITHUB_REF_NAME" \
-            "dist/xime_${version}_amd64.deb" \
+            dist/xime_*_amd64.deb \
+            dist/xime_*_arm64.deb \
+            dist/xime-*-x86_64.pkg.tar.zst \
+            dist/xime-*-aarch64.pkg.tar.zst \
             "dist/SHA256SUMS-${version}.txt" \
             --title "xime $GITHUB_REF_NAME" \
             --verify-tag \
