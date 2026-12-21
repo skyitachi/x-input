@@ -25,7 +25,16 @@ OUTDIR=dist
 echo "  打包二进制: $BIN"
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-ARCH=amd64
+# Debian 架构名：arm64 机器上是 aarch64/arm64，x86 上是 x86_64/amd64。
+# 交叉编译可用 XIME_ARCH=amd64|arm64 覆盖。
+ARCH="${XIME_ARCH:-}"
+if [ -z "$ARCH" ]; then
+    case "$(uname -m)" in
+        x86_64|amd64) ARCH=amd64 ;;
+        aarch64|arm64) ARCH=arm64 ;;
+        *) echo "未知架构 $(uname -m)，请设置 XIME_ARCH（amd64 / arm64）" >&2; exit 1 ;;
+    esac
+fi
 OUT="$OUTDIR/xime_${VERSION}_${ARCH}.deb"
 
 mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/xime" \

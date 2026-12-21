@@ -263,10 +263,17 @@ EOF
 }
 
 frontend_modules_installed() {
-    [ -e /usr/lib/x86_64-linux-gnu/qt6/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so ] \
-        || [ -e /usr/lib/x86_64-linux-gnu/qt5/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so ] \
-        || [ -e /usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/im-fcitx5.so ] \
-        || [ -e /usr/lib/x86_64-linux-gnu/gtk-4.0/4.0.0/immodules/im-fcitx5.so ] \
+    # multiarch 目录随架构变：x86_64-linux-gnu / aarch64-linux-gnu；
+    # 有 dpkg-architecture 时以它为准（兼容 Debian 系自定义 triplet）。
+    _triplet="$(uname -m)-linux-gnu"
+    if command -v dpkg-architecture >/dev/null 2>&1; then
+        _t=$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)
+        [ -n "$_t" ] && _triplet=$_t
+    fi
+    [ -e "/usr/lib/$_triplet/qt6/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so" ] \
+        || [ -e "/usr/lib/$_triplet/qt5/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so" ] \
+        || [ -e "/usr/lib/$_triplet/gtk-3.0/3.0.0/immodules/im-fcitx5.so" ] \
+        || [ -e "/usr/lib/$_triplet/gtk-4.0/4.0.0/immodules/im-fcitx5.so" ] \
         || find /usr/lib -maxdepth 7 \( -name 'libfcitx5platforminputcontextplugin.so' \
                -o -name 'im-fcitx5.so' \) -print -quit 2>/dev/null | grep -q .
 }

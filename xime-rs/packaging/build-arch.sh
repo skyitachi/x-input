@@ -31,7 +31,15 @@ echo "  打包二进制: $BIN"
 command -v bsdtar >/dev/null 2>&1 || { echo "缺少 bsdtar（libarchive）" >&2; exit 1; }
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-ARCH=x86_64
+# Arch 架构名：arm64 机器上是 aarch64；交叉编译可用 XIME_ARCH=x86_64|aarch64 覆盖。
+ARCH="${XIME_ARCH:-}"
+if [ -z "$ARCH" ]; then
+    case "$(uname -m)" in
+        x86_64|amd64) ARCH=x86_64 ;;
+        aarch64|arm64) ARCH=aarch64 ;;
+        *) echo "未知架构 $(uname -m)，请设置 XIME_ARCH（x86_64 / aarch64）" >&2; exit 1 ;;
+    esac
+fi
 if command -v zstd >/dev/null 2>&1; then
     EXT=zst
 else

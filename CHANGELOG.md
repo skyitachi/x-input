@@ -3,6 +3,14 @@
 本项目遵循语义化版本（主版本在 1.0 前：次版本号用于功能与行为变更，修订号用于修复）。
 下载见 [Releases](https://github.com/skyitachi/xime/releases)。
 
+## [0.10.2] - 2026-12-21
+
+### 新增
+- **ARM64（aarch64）支持**：GitHub Actions 增加 `ubuntu-24.04-arm` 原生构建矩阵，产出
+  `xime_<ver>_arm64.deb` 与 `xime-<ver>-1-aarch64.pkg.tar.zst`（CI artifact 名 `xime-arm64`）。
+- `packaging/build-deb.sh` / `build-arch.sh` 按 `uname -m` 自动选择包架构（支持 `XIME_ARCH` 覆盖）；
+  `xime-compat` 的 fcitx5 客户端模块探测改用当前架构的 multiarch 路径（aarch64-linux-gnu 等）。
+
 ## [0.10.1] - 2026-12-20
 
 ### 修复

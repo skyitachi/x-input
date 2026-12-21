@@ -21,14 +21,17 @@
 
 ## 安装（推荐：直接下载 Release）
 
-到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.10.1）：
+到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.10.2）：
 
 ```sh
-# Debian / Ubuntu
-sudo apt install ./xime_0.10.1_amd64.deb
+# Debian / Ubuntu（x86_64 用 amd64 包；ARM64 机器下载 arm64 包）
+sudo apt install ./xime_0.10.2_amd64.deb
+# ARM64（树莓派 / ARM 笔记本 / 服务器）
+# sudo apt install ./xime_0.10.2_arm64.deb
 
-# Arch / Omarchy 等
-sudo pacman -U ./xime-0.10.1-1-x86_64.pkg.tar.zst
+# Arch / Omarchy 等（x86_64 / aarch64 各一份）
+sudo pacman -U ./xime-0.10.2-1-x86_64.pkg.tar.zst
+# ARM64: sudo pacman -U ./xime-0.10.2-1-aarch64.pkg.tar.zst
 
 xime-setup --status     # 查看接线结果与协议自检
 ```
@@ -37,7 +40,7 @@ xime-setup --status     # 查看接线结果与协议自检
 `xime.service`；都没有则写会话启动项）。GNOME 请按
 [`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md) 三步启用。
 
-**运行要求**：x86_64 Linux + Wayland 会话；deb 依赖 `libc6`、`libfontconfig1`、`libgcc-s1`，
+**运行要求**：x86_64 或 ARM64（aarch64）Linux + Wayland 会话；deb 依赖 `libc6`、`libfontconfig1`、`libgcc-s1`，
 XWayland/X11 应用需要系统里有 `fcitx5-qt` / `fcitx5-gtk` 客户端模块（`xime-setup --auto` 会补装）。
 自 0.10.0 起候选窗使用 Slint 软件渲染，主线是宿主 gnu 动态链接构建；早期 musl
 纯静态单文件构建已不再维护（仅保留在 git 历史中）。
@@ -112,7 +115,7 @@ Wayland 与 XWayland/DBus 两侧共享同一份运行时配置，已打开的窗
 cd xime-rs
 ./build.sh                                  # 生成数据 → 编译 → 单测 → 打包到 dist/
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
-sudo apt install "./dist/xime_${VER}_amd64.deb"   # 或 sudo pacman -U dist/xime-${VER}-1-x86_64.pkg.tar.zst
+sudo apt install "./dist/xime_${VER}_$(dpkg --print-architecture).deb"   # 或 sudo pacman -U dist/xime-${VER}-1-$(uname -m).pkg.tar.zst
 xime-setup --status
 ```
 

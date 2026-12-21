@@ -27,14 +27,16 @@ and starts typing Chinese right after installing a single package.
 
 ## Install (prebuilt packages)
 
-Download the latest [Release](https://github.com/skyitachi/xime/releases) (currently v0.10.1):
+Download the latest [Release](https://github.com/skyitachi/xime/releases) (currently v0.10.2):
 
 ```sh
-# Debian / Ubuntu
-sudo apt install ./xime_0.10.1_amd64.deb
+# Debian / Ubuntu — amd64 for x86_64, arm64 for ARM64
+sudo apt install ./xime_0.10.2_amd64.deb
+# ARM64: sudo apt install ./xime_0.10.2_arm64.deb
 
-# Arch / Omarchy and friends
-sudo pacman -U ./xime-0.10.1-1-x86_64.pkg.tar.zst
+# Arch / Omarchy and friends — x86_64 or aarch64
+sudo pacman -U ./xime-0.10.2-1-x86_64.pkg.tar.zst
+# ARM64: sudo pacman -U ./xime-0.10.2-1-aarch64.pkg.tar.zst
 
 xime-setup --status     # check wiring and protocol self-test
 ```
@@ -43,7 +45,7 @@ The package hook runs `xime-setup --auto`: on KDE it writes `kwinrc`, on systems
 a systemd user session it enables `xime.service`, otherwise it adds a session startup
 entry. On GNOME follow [docs/ubuntu-xime-guide.md](docs/ubuntu-xime-guide.md).
 
-**Requirements**: x86_64 Linux with a Wayland session. The deb depends on `libc6`,
+**Requirements**: x86_64 or ARM64 (aarch64) Linux with a Wayland session. The deb depends on `libc6`,
 `libfontconfig1`, `libgcc-s1`. XWayland/X11 apps additionally need the `fcitx5-qt` /
 `fcitx5-gtk` client modules (installed by `xime-setup --auto`). Since 0.10.0 the
 candidate window is rendered by Slint and the main build links dynamic system
