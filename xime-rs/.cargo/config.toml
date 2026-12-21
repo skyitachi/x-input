@@ -1,8 +1,5 @@
-[source.crates-io]
-replace-with = "rsproxy-sparse"
-
-[source.rsproxy-sparse]
-registry = "sparse+https://rsproxy.cn/index/"
+# 不在这里固定 crates 镜像源：CI 与外部贡献者都该走官方 crates.io。
+# 需要镜像的开发者可在自己的 ~/.cargo/config.toml 里配置 replace-with。
 
 [env]
 # 开发/测试固定读仓库内 data/：避免本机装过旧版 xime 时 cargo test 误读
