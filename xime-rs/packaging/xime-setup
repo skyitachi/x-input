@@ -32,6 +32,21 @@ run() { if [ "$DRY" -eq 1 ]; then printf '[dry-run] %s\n' "$*"; else "$@"; fi; }
 
 detect_desktop() {
     d=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
+    # postinst 经 sudo/su 调用（或 SSH 会话）时会剥掉 XDG_CURRENT_DESKTOP；
+    # 依次回退到 systemd 用户环境与当前用户的合成器进程，避免 GNOME/KDE 被误判为
+    # unknown 而静默 enable xime.service（顶掉原 fcitx5）。
+    if [ -z "$d" ] && systemd_ready; then
+        _senv=$(systemctl --user show-environment 2>/dev/null || true)
+        d=$(printf '%s\n' "$_senv" | sed -n 's/^XDG_CURRENT_DESKTOP=//p' | head -n1)
+        [ -n "$d" ] || d=$(printf '%s\n' "$_senv" | sed -n 's/^XDG_SESSION_DESKTOP=//p' | head -n1)
+    fi
+    if [ -z "$d" ] && command -v pgrep >/dev/null 2>&1; then
+        if pgrep -u "$(id -u)" -x gnome-shell >/dev/null 2>&1; then
+            d=gnome
+        elif pgrep -u "$(id -u)" -x kwin_wayland >/dev/null 2>&1; then
+            d=kde
+        fi
+    fi
     d=$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]' | tr ',' ' ')
     case "$d" in
         *kde*|*plasma*) echo kde ;;

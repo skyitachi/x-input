@@ -794,10 +794,24 @@ EOF
 
 # 会话类型在推导 target 之前就要确定：KDE 的「当前是哪个输入法」判据不同
 # （见 current 的注释），无参数取反必须用同一套判据，否则会和 kde_switch 打架。
-_desk_raw=$(printf '%s' "${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}" | tr '[:upper:]' '[:lower:]')
+# SSH 或精简环境下 XDG_CURRENT_DESKTOP 可能为空，依次回退到 systemd 用户环境与合成器进程。
+_desk_env=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
+if [ -z "$_desk_env" ] && systemd_ready; then
+    _senv=$(systemctl --user show-environment 2>/dev/null || true)
+    _desk_env=$(printf '%s\n' "$_senv" | sed -n 's/^XDG_CURRENT_DESKTOP=//p' | head -n1)
+    [ -n "$_desk_env" ] || _desk_env=$(printf '%s\n' "$_senv" | sed -n 's/^XDG_SESSION_DESKTOP=//p' | head -n1)
+fi
+if [ -z "$_desk_env" ] && have pgrep; then
+    if pgrep -u "$(id -u)" -x gnome-shell >/dev/null 2>&1; then
+        _desk_env=gnome
+    elif pgrep -u "$(id -u)" -x kwin_wayland >/dev/null 2>&1; then
+        _desk_env=kde
+    fi
+fi
+_desk_raw=$(printf '%s' "$_desk_env" | tr '[:upper:]' '[:lower:]')
 case "$_desk_raw" in
     *kde*|*plasma*) _desk=kde ;;
-    *gnome*) _desk=gnome ;;
+    *gnome*|*unity*) _desk=gnome ;;
     *) _desk=other ;;
 esac
 
