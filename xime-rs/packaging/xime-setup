@@ -32,6 +32,21 @@ run() { if [ "$DRY" -eq 1 ]; then printf '[dry-run] %s\n' "$*"; else "$@"; fi; }
 
 detect_desktop() {
     d=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
+    # postinst 经 sudo/su 调用（或 SSH 会话）时会剥掉 XDG_CURRENT_DESKTOP；
+    # 依次回退到 systemd 用户环境与当前用户的合成器进程，避免 GNOME/KDE 被误判为
+    # unknown 而静默 enable xime.service（顶掉原 fcitx5）。
+    if [ -z "$d" ] && systemd_ready; then
+        _senv=$(systemctl --user show-environment 2>/dev/null || true)
+        d=$(printf '%s\n' "$_senv" | sed -n 's/^XDG_CURRENT_DESKTOP=//p' | head -n1)
+        [ -n "$d" ] || d=$(printf '%s\n' "$_senv" | sed -n 's/^XDG_SESSION_DESKTOP=//p' | head -n1)
+    fi
+    if [ -z "$d" ] && command -v pgrep >/dev/null 2>&1; then
+        if pgrep -u "$(id -u)" -x gnome-shell >/dev/null 2>&1; then
+            d=gnome
+        elif pgrep -u "$(id -u)" -x kwin_wayland >/dev/null 2>&1; then
+            d=kde
+        fi
+    fi
     d=$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]' | tr ',' ' ')
     case "$d" in
         *kde*|*plasma*) echo kde ;;
@@ -108,9 +123,381 @@ systemd_ready() {
     [ -d "$dir/systemd" ]
 }
 
+# im-config 兼容：Ubuntu 26.10 的 im-config 1.1 改用 -r（查询）/ -w（写入），
+# 旧版用 -m / -n；直接对 1.1 调 -m 会报 unknown option。
+im_config_uses_rw() {
+    command -v im-config >/dev/null 2>&1 || return 1
+    im-config -h 2>&1 | grep -q -- '-r '
+}
+
+im_config_query() {
+    if im_config_uses_rw; then
+        im-config -r 2>/dev/null || true
+    else
+        im-config -m 2>/dev/null || true
+    fi
+}
+
+im_config_set() {
+    if im_config_uses_rw; then
+        im-config -w "$1" >/dev/null 2>&1 || true
+    else
+        im-config -n "$1" >/dev/null 2>&1 || true
+    fi
+}
+
 unit_installed() {
     u=$1
     [ -f "/usr/lib/systemd/user/$u" ] || [ -f "${HOME}/.config/systemd/user/$u" ]
+}
+
+# ---------------------------------------------------------------------------
+# 原输入法快照与还原（首次安装记录，卸载时还原）
+# ---------------------------------------------------------------------------
+
+prev_im_file() {
+    printf '%s/xime/prev-im.env' "${XDG_STATE_HOME:-$HOME/.local/state}"
+}
+
+# 干净卸载标记：apt remove 留下 conffile 处于 rc 状态时，再次 apt install 的
+# postinst 仍会带旧版本号作为 $2（--upgrade），靠这个标记识别并改回首次安装接管。
+removed_marker_file() {
+    printf '%s/xime/removed-cleanly' "${XDG_STATE_HOME:-$HOME/.local/state}"
+}
+
+# POSIX shell 单引号安全转义
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+fcitx5_bin_installed() {
+    [ -x /usr/bin/fcitx5 ] || [ -x /usr/local/bin/fcitx5 ] || command -v fcitx5 >/dev/null 2>&1
+}
+
+fcitx5_unit_enabled() {
+    systemd_ready || return 1
+    for u in $(fcitx_units); do
+        _fen=$(systemctl --user is-enabled "$u" 2>/dev/null || true)
+        [ "$_fen" = enabled ] && return 0
+    done
+    return 1
+}
+
+fcitx5_running_or_enabled() {
+    pgrep -x fcitx5 >/dev/null 2>&1 && return 0
+    fcitx5_unit_enabled && return 0
+    return 1
+}
+
+xime_switch_bin() {
+    for _s in "${BIN%/*}/xime-switch" /usr/bin/xime-switch /usr/local/bin/xime-switch; do
+        [ -x "$_s" ] && { printf '%s' "$_s"; return 0; }
+    done
+    command -v xime-switch 2>/dev/null || return 1
+}
+
+# 是否可连通当前用户的图形会话；无头 SSH/容器/沙箱下返回 1（调用方静默跳过）
+gui_session_reachable() {
+    systemd_ready || return 1
+    command -v busctl >/dev/null 2>&1 || return 1
+    _rd=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    XDG_RUNTIME_DIR=$_rd busctl --user list >/dev/null 2>&1 || return 1
+    if [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; then
+        return 0
+    fi
+    for _p in gnome-shell kwin_wayland Hyprland sway labwc river; do
+        pgrep -u "$(id -u)" -x "$_p" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+call_xime_switch() {
+    _target=$1
+    _sw=$(xime_switch_bin || true)
+    [ -n "$_sw" ] || return 1
+    _desk=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-}}
+    if [ -z "$_desk" ]; then
+        case "$(detect_desktop)" in
+            gnome) _desk=GNOME ;;
+            kde) _desk=KDE ;;
+            sway) _desk=sway ;;
+            hyprland) _desk=Hyprland ;;
+            labwc) _desk=labwc ;;
+            *) _desk=GNOME ;;
+        esac
+    fi
+    if [ "$DRY" -eq 1 ]; then
+        say "  [dry-run] XDG_CURRENT_DESKTOP=$_desk $_sw $_target"
+        return 0
+    fi
+    XDG_CURRENT_DESKTOP=$_desk "$_sw" "$_target"
+}
+
+im_config_effective() {
+    command -v im-config >/dev/null 2>&1 || return 0
+    _raw=$(im_config_query || true)
+    _setv=$(printf '%s\n' "$_raw" | sed -n 's/^IM framework (set):[[:space:]]*//p' | head -n1)
+    _autov=$(printf '%s\n' "$_raw" | sed -n 's/^IM framework (auto):[[:space:]]*//p' | head -n1)
+    _v=""
+    case "$_setv" in fcitx|fcitx5|ibus) _v=$_setv ;; esac
+    if [ -z "$_v" ]; then
+        case "$_autov" in fcitx|fcitx5|ibus) _v=$_autov ;; esac
+    fi
+    if [ -z "$_v" ]; then
+        _v=$(printf '%s' "$_raw" | tr -d ' \n\r')
+        case "$_v" in fcitx|fcitx5|ibus) ;; *) _v="" ;; esac
+    fi
+    printf '%s' "$_v"
+}
+
+save_prev_im_snapshot() {
+    _pf=$(prev_im_file)
+    if [ -f "$_pf" ]; then
+        say "  已存在原输入法快照（保留不覆盖）: $_pf"
+        return 0
+    fi
+    if [ "$DRY" -eq 1 ]; then
+        say "  [dry-run] 保存原输入法快照到 $_pf"
+        return 0
+    fi
+    _kind=$(detect_desktop)
+    _prev_im=none
+    _prev_kwin=""
+    _prev_sources=""
+    _prev_mru=""
+    _prev_imconf=$(im_config_effective || true)
+    case "$_kind" in
+        gnome)
+            _go=$(gnome_ibus_owner || true)
+            _imc=$(im_config_query || true)
+            _im_has_fcitx=0
+            case "$_imc" in *fcitx*) _im_has_fcitx=1 ;; esac
+            _autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/org.fcitx.Fcitx5.desktop"
+            if [ "$_go" = fcitx5 ] || pgrep -x fcitx5 >/dev/null 2>&1 || \
+               [ "$_im_has_fcitx" -eq 1 ] || [ -f "$_autostart" ]; then
+                _prev_im=fcitx5
+            elif [ "$_go" = ibus-daemon ] || pgrep -x ibus-daemon >/dev/null 2>&1; then
+                _prev_im=ibus
+            else
+                _prev_im=none
+            fi
+            if command -v gsettings >/dev/null 2>&1; then
+                _s=$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null || true)
+                _m=$(gsettings get org.gnome.desktop.input-sources mru-sources 2>/dev/null || true)
+                [ -n "$_s" ] && _prev_sources=$_s
+                [ -n "$_m" ] && _prev_mru=$_m
+            fi ;;
+        kde)
+            _k=${KWINRC:-${HOME}/.config/kwinrc}
+            if [ -f "$_k" ]; then
+                _prev_kwin=$(grep -hE '^InputMethod(\[\$e\])?=' "$_k" 2>/dev/null | tail -n1 | sed 's/^InputMethod\(\[\$e\]\)\?=//')
+            fi
+            case "$_prev_kwin" in
+                *fcitx*) _prev_im=fcitx5 ;;
+                *xime*) _prev_im=xime ;;
+                *) _prev_im=none ;;
+            esac ;;
+        *)
+            if fcitx5_running_or_enabled; then _prev_im=fcitx5; else _prev_im=none; fi ;;
+    esac
+    _dir=${_pf%/*}
+    mkdir -p "$_dir" 2>/dev/null || true
+    _tmp="$_pf.tmp.$$"
+    {
+        printf '# xime previous input method snapshot\n'
+        printf 'PREV_DESKTOP=%s\n' "$(sh_quote "$_kind")"
+        printf 'PREV_IM=%s\n' "$(sh_quote "$_prev_im")"
+        printf 'PREV_KWIN_IM=%s\n' "$(sh_quote "$_prev_kwin")"
+        printf 'PREV_GNOME_SOURCES=%s\n' "$(sh_quote "$_prev_sources")"
+        printf 'PREV_GNOME_MRU=%s\n' "$(sh_quote "$_prev_mru")"
+        printf 'PREV_IM_CONFIG=%s\n' "$(sh_quote "$_prev_imconf")"
+    } > "$_tmp" 2>/dev/null || { rm -f "$_tmp" 2>/dev/null || true; return 0; }
+    mv "$_tmp" "$_pf" 2>/dev/null || rm -f "$_tmp" 2>/dev/null || true
+    say "  已保存原输入法快照: $_pf（桌面=$_kind 输入法=$_prev_im）"
+}
+
+load_prev_im_snapshot() {
+    PREV_DESKTOP=unknown
+    PREV_IM=none
+    PREV_KWIN_IM=
+    PREV_GNOME_SOURCES=
+    PREV_GNOME_MRU=
+    PREV_IM_CONFIG=
+    _pf=$(prev_im_file)
+    [ -f "$_pf" ] || return 1
+    . "$_pf" || return 1
+    return 0
+}
+
+restore_kde_kwin_im_prev() {
+    _k=${KWINRC:-${HOME}/.config/kwinrc}
+    [ -f "$_k" ] || return 0
+    _cur=$(grep -hE '^InputMethod(\[\$e\])?=' "$_k" 2>/dev/null | tail -n1 | sed 's/^InputMethod\(\[\$e\]\)\?=//')
+    case "$_cur" in
+        *xime*) ;;
+        *) return 0 ;;
+    esac
+    _want=${PREV_KWIN_IM:-}
+    if command -v kwriteconfig6 >/dev/null 2>&1; then
+        kwriteconfig6 --file "$_k" --group Wayland --key InputMethod "$_want" --notify 2>/dev/null || true
+    else
+        _tmp=$(mktemp)
+        awk -v im="$_want" '
+            BEGIN { inw = 0; set = 0 }
+            /^\[/ {
+                if (inw && !set) { print "InputMethod=" im; set = 1 }
+                inw = ($0 == "[Wayland]"); print; next
+            }
+            inw && /^InputMethod(\[\$e\])?=/ { print "InputMethod=" im; set = 1; next }
+            { print }
+            END { if (inw && !set) print "InputMethod=" im }
+        ' "$_k" > "$_tmp" && install -m 644 "$_tmp" "$_k" 2>/dev/null || true
+        rm -f "$_tmp" 2>/dev/null || true
+    fi
+    say "  KDE kwinrc InputMethod 已还原: ${_want:-（清空）}"
+}
+
+gnome_restore_sources() {
+    command -v gsettings >/dev/null 2>&1 || return 0
+    _cur_s=$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null || true)
+    _cur_m=$(gsettings get org.gnome.desktop.input-sources mru-sources 2>/dev/null || true)
+    _out=""
+    if command -v python3 >/dev/null 2>&1; then
+        _out=$(python3 - "$_cur_s" "$_cur_m" "${PREV_GNOME_SOURCES:-}" "${PREV_GNOME_MRU:-}" <<'PY'
+import ast, sys
+cur_s, cur_m, prev_s, prev_m = (a.strip() for a in sys.argv[1:5])
+def parse(raw):
+    if not raw:
+        return None
+    for pfx in ("@a(ss) ", "@as "):
+        if raw.startswith(pfx):
+            raw = raw[len(pfx):].strip()
+            break
+    try:
+        v = ast.literal_eval(raw)
+    except Exception:
+        return None
+    if not isinstance(v, (list, tuple)):
+        return None
+    out = []
+    for it in v:
+        if isinstance(it, (list, tuple)) and len(it) == 2:
+            out.append((str(it[0]), str(it[1])))
+    return out
+xime = ("ibus", "xime")
+s = parse(prev_s)
+if s is None:
+    s = parse(cur_s) or []
+m = parse(prev_m)
+if m is None:
+    m = parse(cur_m) or []
+s = [p for p in s if p != xime]
+m = [p for p in m if p != xime]
+if not s:
+    s = [("xkb", "us")]
+if not m:
+    m = list(s)
+def fmt(ps):
+    return "[" + ", ".join("(%r, %r)" % (a, b) for a, b in ps) + "]"
+print(fmt(s))
+print(fmt(m))
+PY
+) || _out=""
+    fi
+    if [ -n "$_out" ]; then
+        _s_new=$(printf '%s\n' "$_out" | sed -n '1p')
+        _m_new=$(printf '%s\n' "$_out" | sed -n '2p')
+    else
+        # 无 python3 的兜底：从当前/快照里移除 ('ibus', 'xime')
+        _s_new=${PREV_GNOME_SOURCES:-$_cur_s}
+        _m_new=${PREV_GNOME_MRU:-$_cur_m}
+        _s_new=$(printf '%s' "$_s_new" | sed 's/^@a(ss) //; s/^@as //')
+        _m_new=$(printf '%s' "$_m_new" | sed 's/^@a(ss) //; s/^@as //')
+        _s_new=$(printf '%s' "$_s_new" | sed "s/,[[:space:]]*('ibus', 'xime')//g; s/('ibus', 'xime'),[[:space:]]*//g; s/('ibus', 'xime')//g")
+        _m_new=$(printf '%s' "$_m_new" | sed "s/,[[:space:]]*('ibus', 'xime')//g; s/('ibus', 'xime'),[[:space:]]*//g; s/('ibus', 'xime')//g")
+        case "$_s_new" in ""|"[]"|"[ ]") _s_new="[('xkb', 'us')]" ;; esac
+        case "$_m_new" in ""|"[]"|"[ ]") _m_new=$_s_new ;; esac
+    fi
+    gsettings set org.gnome.desktop.input-sources sources "$_s_new" 2>/dev/null || true
+    gsettings set org.gnome.desktop.input-sources mru-sources "$_m_new" 2>/dev/null || true
+    say "  GNOME 输入源已清理/还原: sources=$_s_new mru-sources=$_m_new"
+}
+
+restore_fcitx5_manual() {
+    _as="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/org.fcitx.Fcitx5.desktop.xime-disabled"
+    if [ -f "$_as" ]; then
+        mv "$_as" "${_as%.xime-disabled}" 2>/dev/null || true
+        say "  已恢复 fcitx5 自启项"
+    fi
+    if command -v im-config >/dev/null 2>&1; then
+        _mark=${XDG_STATE_HOME:-$HOME/.local/state}/xime-gnome-im-config-switched
+        _want_im=${PREV_IM_CONFIG:-fcitx5}
+        case "$_want_im" in fcitx|fcitx5) ;; *) _want_im=fcitx5 ;; esac
+        if [ -f "$_mark" ] || [ "$PREV_IM_CONFIG" = fcitx ] || [ "$PREV_IM_CONFIG" = fcitx5 ]; then
+            im_config_set "$_want_im"
+            rm -f "$_mark" 2>/dev/null || true
+            say "  im-config 已恢复为 $_want_im"
+        fi
+    fi
+    if [ "${PREV_DESKTOP:-}" = kde ]; then
+        restore_kde_kwin_im_prev || true
+    fi
+}
+
+restore_prev() {
+    _pf=$(prev_im_file)
+    _has_snap=0
+    if load_prev_im_snapshot; then
+        _has_snap=1
+    fi
+    if [ "$_has_snap" -eq 0 ]; then
+        PREV_DESKTOP=$(detect_desktop)
+        say "  未找到原输入法快照（$_pf），执行安全清理"
+    fi
+    say "还原输入法状态（桌面=$PREV_DESKTOP 原输入法=$PREV_IM）"
+    if systemd_ready && unit_installed xime.service; then
+        systemctl --user disable --quiet xime.service 2>/dev/null || true
+        systemctl --user stop --quiet xime.service 2>/dev/null || true
+    fi
+    rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/dbus-1/services/org.fcitx.Fcitx5.service" 2>/dev/null || true
+    if [ "$DRY" -eq 1 ]; then
+        say "  [dry-run] 完成还原流程"
+        return 0
+    fi
+    if [ "$PREV_IM" = fcitx5 ] && fcitx5_bin_installed; then
+        if gui_session_reachable && [ -n "$(xime_switch_bin || true)" ]; then
+            say "  调用 xime-switch fcitx5 恢复原输入法"
+            call_xime_switch fcitx5 || true
+        else
+            restore_fcitx5_manual
+        fi
+        if [ "$PREV_DESKTOP" = gnome ]; then
+            gnome_restore_sources || true
+        fi
+    else
+        if [ "$PREV_IM" = fcitx5 ]; then
+            restore_fcitx5_manual
+        fi
+        if [ "$PREV_DESKTOP" = gnome ]; then
+            gnome_restore_sources || true
+            if systemd_ready && unit_installed org.freedesktop.IBus.session.GNOME.service; then
+                _act=$(systemctl --user is-active org.freedesktop.IBus.session.GNOME.service 2>/dev/null || true)
+                if [ "$_act" = active ]; then
+                    systemctl --user restart org.freedesktop.IBus.session.GNOME.service 2>/dev/null || true
+                    say "  已重启 org.freedesktop.IBus.session.GNOME.service"
+                fi
+            fi
+        fi
+        if [ "$PREV_DESKTOP" = kde ]; then
+            restore_kde_kwin_im_prev || true
+        fi
+    fi
+    rm -f "$_pf" 2>/dev/null || true
+    say "  已删除输入法快照: $_pf"
+    _mark=$(removed_marker_file)
+    mkdir -p "${_mark%/*}" 2>/dev/null || true
+    : > "$_mark" 2>/dev/null || true
+    say "  已写入干净卸载标记: $_mark"
 }
 
 append_once() {
@@ -392,8 +779,86 @@ ensure_frontends() {
     fi
 }
 
+# 查 org.freedesktop.IBus（或任意总线名）当前持有者进程名；busctl 里可激活服务的
+# PID 列是 "-"，这类未运行的服务不算持有者。
+bus_owner() {
+    command -v busctl >/dev/null 2>&1 || return 0
+    busctl --user list 2>/dev/null |
+        awk -v n="$1" '$1 == n && $2 != "-" { print $3; exit }'
+}
+
+gnome_ibus_owner() {
+    bus_owner org.freedesktop.IBus
+}
+
+# 检测 GNOME 下 fcitx5 冲突；有冲突时打印告警并返回 0
+gnome_conflict_check() {
+    _owner=$(gnome_ibus_owner || true)
+    if [ "$_owner" = fcitx5 ]; then
+        say "  ⚠ 冲突：fcitx5 正在占用 org.freedesktop.IBus（会杀掉 ibus-daemon），xime --ibus 无法工作；请运行 xime-switch xime 切回 IBus + xime"
+        return 0
+    fi
+    if pgrep -x fcitx5 >/dev/null 2>&1; then
+        say "  ⚠ 检测到 fcitx5 正在运行；它与 GNOME 的 IBus 输入法互斥，建议运行 xime-switch xime 切回 IBus + xime"
+        return 0
+    fi
+    return 1
+}
+
+gnome_status() {
+    say "GNOME / IBus 诊断:"
+    _gowner=$(gnome_ibus_owner || true)
+    case "$_gowner" in
+        fcitx5)
+            say "  ⚠ 冲突：fcitx5 正在占用 org.freedesktop.IBus（会杀掉 ibus-daemon），xime --ibus 无法工作；请运行 xime-switch xime 切回 IBus + xime" ;;
+        ibus-daemon)
+            say "  org.freedesktop.IBus: ibus-daemon（正常）" ;;
+        "")
+            say "  org.freedesktop.IBus: 无人持有；ibus-daemon 未运行，建议运行 xime-switch xime 或 systemctl --user restart org.freedesktop.IBus.session.GNOME.service" ;;
+        *)
+            say "  org.freedesktop.IBus: 由 $_gowner 持有（不是 ibus-daemon）" ;;
+    esac
+    if systemd_ready; then
+        _ist=$(systemctl --user is-active org.freedesktop.IBus.session.GNOME.service 2>/dev/null || true)
+        say "  org.freedesktop.IBus.session.GNOME.service: ${_ist:-unknown}"
+    else
+        say "  org.freedesktop.IBus.session.GNOME.service: 无法查询（systemd 用户会话不可用）"
+    fi
+    if command -v im-config >/dev/null 2>&1; then
+        _im=$(im_config_query)
+        _imsum=$(printf '%s\n' "$_im" | grep -E 'IM framework|^[A-Za-z0-9._-]+$' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        [ -n "$_imsum" ] || _imsum=$(printf '%s' "$_im" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        case "$_im" in
+            *fcitx*)
+                say "  ⚠ im-config 当前模式含 fcitx（$_imsum）；建议执行 im-config -w ibus（旧版 im-config -n ibus），或 xime-switch xime" ;;
+            *)
+                say "  im-config: ${_imsum:-未设置（空输出）}" ;;
+        esac
+    else
+        say "  im-config: 未安装"
+    fi
+    _busdir="${XDG_CONFIG_HOME:-$HOME/.config}/ibus/bus"
+    if [ -d "$_busdir" ] && grep -l 'fcitx_random_string' "$_busdir"/* 2>/dev/null | grep -q .; then
+        say "  ⚠ $_busdir 中发现 fcitx_random_string 残留（fcitx5 劫持地址文件）；xime-switch xime 可清理"
+    else
+        say "  ibus bus 文件: 无 fcitx_random_string 残留"
+    fi
+    if command -v gsettings >/dev/null 2>&1; then
+        _src=$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null || true)
+        case "$_src" in
+            *"'xime'"*)
+                say "  输入源: 已包含 xime（$_src）" ;;
+            *)
+                say "  ⚠ 输入源未包含 xime（$_src）；请在 设置 → 键盘 → 输入源 添加，或运行 xime-switch xime" ;;
+        esac
+    else
+        say "  gsettings 不可用，跳过输入源检查"
+    fi
+}
+
 status() {
-    say "会话: ${XDG_CURRENT_DESKTOP:-未知}  类型: $(detect_desktop)"
+    kind=$(detect_desktop)
+    say "会话: ${XDG_CURRENT_DESKTOP:-未知}  类型: $kind"
     say "二进制: $BIN $([ -x $BIN ] && echo 存在 || echo 缺失)"
     if [ -f "$DESKTOP" ]; then
         say "桌面条目: $DESKTOP 存在（KDE 系统设置的虚拟键盘列表里会显示）"
@@ -405,12 +870,24 @@ status() {
     pgrep -x fcitx5 >/dev/null 2>&1 && procs="$procs fcitx5"
     say "运行中的输入法进程: ${procs:-无}"
     if command -v systemctl >/dev/null 2>&1 && systemd_ready; then
-        xst=$(systemctl --user is-enabled xime.service 2>/dev/null || echo 未安装)
+        xst=$(systemctl --user is-enabled xime.service 2>/dev/null || true)
+        [ -n "$xst" ] || xst=未安装
         fst=""
         for u in $(fcitx_units); do
-            fst="$fst $u=$(systemctl --user is-enabled "$u" 2>/dev/null || echo ?)"
+            _uen=$(systemctl --user is-enabled "$u" 2>/dev/null || true)
+            [ -n "$_uen" ] || _uen=?
+            fst="$fst $u=$_uen"
         done
-        say "systemd 用户单元: xime=$xst${fst:-  fcitx5=未安装}"
+        if [ -n "$fst" ]; then
+            say "systemd 用户单元: xime=$xst$fst"
+        elif command -v fcitx5 >/dev/null 2>&1; then
+            say "systemd 用户单元: xime=$xst  fcitx5=已装（无 systemd 单元）"
+        else
+            say "systemd 用户单元: xime=$xst  fcitx5=未安装"
+        fi
+    fi
+    if [ "$kind" = gnome ]; then
+        gnome_status
     fi
     if [ -f /etc/xdg/kwinrc ]; then
         say "kwinrc 默认值: $(grep -h '^InputMethod=' /etc/xdg/kwinrc 2>/dev/null || echo 未设置)"
@@ -431,6 +908,9 @@ usage() {
 用法: xime-setup [选项]
 
   --auto                 自动检测当前桌合并完成接线（推荐）
+  --first-install        首次安装自动接管（可与 --auto 组合）
+  --upgrade              升级时无感刷新，不抢回用户已切走的 fcitx5（可与 --auto 组合）
+  --restore-prev         卸载时按快照自动还原原输入法
   --kde-default          只写 KDE/KWin 的系统级默认值
   --remove-kde-default   撤销上面的修改
   --bind [按键]          把 xime-switch 绑到快捷键（默认 CTRL + ALT + SPACE）
@@ -442,9 +922,14 @@ EOF
 
 MODE=auto
 BIND=
+FIRST_INSTALL=0
+UPGRADE=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --auto) MODE=auto ;;
+        --first-install) FIRST_INSTALL=1 ;;
+        --upgrade) UPGRADE=1 ;;
+        --restore-prev) MODE=restore-prev ;;
         --kde-default) MODE=kde ;;
         --remove-kde-default) MODE=kde-remove ;;
         --bind)
@@ -466,6 +951,7 @@ done
 
 case "$MODE" in
     status) status ;;
+    restore-prev) restore_prev ;;
     bind) bind_key "$BIND" ;;
     kde)
         # KWINRC 是给打包 QA 用的测试钩子：指向临时文件时不需要 root 也能跑合并逻辑
@@ -481,6 +967,21 @@ case "$MODE" in
         ;;
     kde-remove) kde_remove ;;
     auto)
+        if [ "$UPGRADE" -eq 1 ]; then
+            _removed_marker=$(removed_marker_file)
+            if [ -f "$_removed_marker" ]; then
+                say "检测到上次已干净卸载（$_removed_marker），本次按首次安装自动接管"
+                FIRST_INSTALL=1
+                UPGRADE=0
+            fi
+        fi
+        if [ "$FIRST_INSTALL" -eq 1 ]; then
+            _removed_marker=$(removed_marker_file)
+            if [ "$DRY" -eq 0 ]; then
+                rm -f "$_removed_marker" 2>/dev/null || true
+            fi
+            save_prev_im_snapshot
+        fi
         kind=$(detect_desktop)
         say "检测到桌面: $kind"
         case "$kind" in
@@ -492,11 +993,18 @@ case "$MODE" in
                 # component XML 随包安装，由 ibus-daemon 按需拉起 /usr/bin/xime --ibus。
                 say "检测到 GNOME：Mutter 不实现 zwp_input_method_v2，xime 走 --ibus 前端。"
                 say "  IBus 组件已随包安装到 /usr/share/ibus/component/xime.xml。"
-                say "  请执行 ibus restart（或重新登录），再到"
-                say "  设置 → 键盘 → 输入源 → 添加 → 中文 → xime 拼音 启用；Super+Space 切换。" ;;
+                gnome_conflict_check || true
+                if [ "$FIRST_INSTALL" -eq 1 ]; then
+                    say "  首次安装：将自动切换并启用 xime（已记录原输入法快照，卸载可还原）。"
+                else
+                    say "  请执行 xime-switch xime（或 ibus restart / 重新登录），再到"
+                    say "  设置 → 键盘 → 输入源 → 添加 → 中文 → xime 拼音 启用；Super+Space 切换。"
+                fi ;;
             *)
-                # 有 systemd 用户会话且包里带了单元：走和 fcitx5 一样的路
-                if systemd_ready && unit_installed xime.service && systemd_wiring; then
+                if [ "$UPGRADE" -eq 1 ] && fcitx5_running_or_enabled; then
+                    say "  升级：检测到当前使用 fcitx5，保持原状不动"
+                    if systemd_ready; then systemctl --user daemon-reload 2>/dev/null || true; fi
+                elif systemd_ready && unit_installed xime.service && systemd_wiring; then
                     :
                 else
                     if [ "$DRY" -eq 0 ]; then
@@ -507,6 +1015,37 @@ case "$MODE" in
         esac
         # X11/XWayland 覆盖：缺 fcitx5 客户端模块时自动补装（幂等）
         ensure_frontends
+        if [ "$FIRST_INSTALL" -eq 1 ]; then
+            if gui_session_reachable && [ -n "$(xime_switch_bin || true)" ]; then
+                say "首次安装：调用 xime-switch xime 自动接管输入法"
+                call_xime_switch xime || true
+            else
+                say "未检测到可连通的图形会话或 xime-switch，跳过首次安装热切换（下次登录生效）"
+            fi
+        elif [ "$UPGRADE" -eq 1 ]; then
+            if [ "$kind" = gnome ]; then
+                if gui_session_reachable; then
+                    _owner=$(gnome_ibus_owner || true)
+                    if [ "$_owner" = ibus-daemon ]; then
+                        if command -v ibus >/dev/null 2>&1; then
+                            ibus write-cache >/dev/null 2>&1 || true
+                        fi
+                        if systemd_ready && unit_installed org.freedesktop.IBus.session.GNOME.service; then
+                            systemctl --user restart org.freedesktop.IBus.session.GNOME.service 2>/dev/null || true
+                        fi
+                        say "  GNOME 升级：当前使用 IBus/xime，已刷新缓存并重启 IBus 服务"
+                    elif [ "$_owner" = fcitx5 ]; then
+                        say "  GNOME 升级：当前使用 fcitx5，保持原状不动"
+                    else
+                        say "  GNOME 升级：未检测到运行中的输入法，保持原状"
+                    fi
+                else
+                    say "  升级：图形会话不可达，跳过热刷新"
+                fi
+            else
+                say "  升级：保持现有输入法状态（不强制切换）"
+            fi
+        fi
         if [ "$kind" = gnome ]; then
             say "完成后执行 ibus restart 或重新登录即生效。"
             say "运行中切换输入法: Super+Space（GNOME 输入源）"

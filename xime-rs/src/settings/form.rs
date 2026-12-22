@@ -20,6 +20,7 @@ pub struct Diag {
     pub hooks: String,
     pub config: String,
     pub memory: String,
+    pub active_im: String,
 }
 
 /// 一项的当前值 + 该用哪种控件画。
@@ -187,6 +188,7 @@ fn field_value(f: &super::schema::Field, doc: &SettingsDoc, diag: &Diag) -> Opti
         field_id::DIAG_HOOKS => Some(diag.hooks.clone()),
         field_id::DIAG_CONFIG => Some(diag.config.clone()),
         field_id::DIAG_MEMORY => Some(diag.memory.clone()),
+        field_id::DIAG_ACTIVE_IM => Some(diag.active_im.clone()),
         _ => None,
     };
     if let Some(text) = runtime {
@@ -239,8 +241,9 @@ mod tests {
         let doc = doc_with(Settings::default());
         let form = FormModel::build(&doc, &Diag::default());
         assert_eq!(form.groups.len(), GROUPS.len());
-        assert_eq!(form.groups[0].id, "appearance");
-        assert_eq!(form.groups[1].id, "perapp");
+        assert_eq!(form.groups[0].id, "im");
+        assert_eq!(form.groups[1].id, "appearance");
+        assert_eq!(form.groups[2].id, "perapp");
     }
 
     #[test]
@@ -297,6 +300,24 @@ mod tests {
         match &form.field(field_id::DIAG_VERSION).unwrap().value {
             FieldValue::ReadOnly(s) => assert_eq!(s, "9.9.9"),
             other => panic!("诊断项应当是只读文本，实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn active_im_comes_from_diag() {
+        let doc = doc_with(Settings::default());
+        let diag = Diag {
+            active_im: "xime（IBus）；fcitx5 已安装".into(),
+            ..Default::default()
+        };
+        let form = FormModel::build(&doc, &diag);
+        let f = form
+            .field(field_id::DIAG_ACTIVE_IM)
+            .expect("缺少当前输入法只读项");
+        assert_eq!(f.label, "当前输入法");
+        match &f.value {
+            FieldValue::ReadOnly(s) => assert_eq!(s, "xime（IBus）；fcitx5 已安装"),
+            other => panic!("当前输入法应当是只读文本，实际 {:?}", other),
         }
     }
 }

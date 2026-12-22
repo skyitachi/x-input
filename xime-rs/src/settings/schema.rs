@@ -75,6 +75,32 @@ const BACKENDS: &[(&str, &str)] = &[
     ("client", "客户端"),
 ];
 
+/// 输入法切换：放在第一个分组，打开设置页就能看到当前输入法并一键切换。
+pub const INPUT_METHOD: Group = Group {
+    id: "im",
+    title: "输入法切换",
+    subtitle: "当前输入法与一键切换（GNOME / KDE / wlroots 通用，无需终端命令）。",
+    fields: &[Field {
+        id: crate::settings::model::id::DIAG_ACTIVE_IM,
+        label: "当前输入法",
+        help: "按当前桌面会话实时检测：GNOME 看 org.freedesktop.IBus 的持有者与当前引擎，KDE/wlroots 看运行中的输入法进程；同时标注系统是否已安装 fcitx5。",
+        kind: Kind::ReadOnly,
+        depends_on: None,
+    }],
+    actions: &[
+        Action {
+            id: "action.switch-xime",
+            label: "切换到 xime",
+            help: "立即切换到 xime 输入法（GNOME/KDE/wlroots 通用，无需终端命令）",
+        },
+        Action {
+            id: "action.switch-fcitx5",
+            label: "切回 fcitx5",
+            help: "停用 xime 并切回系统原有的 fcitx5 输入法",
+        },
+    ],
+};
+
 pub const APPEARANCE: Group = Group {
     id: "appearance",
     title: "候选窗外观",
@@ -208,4 +234,4 @@ pub const DIAGNOSTICS: Group = Group {
 };
 
 /// 全部页签，按显示顺序。
-pub const GROUPS: &[&Group] = &[&APPEARANCE, &PER_APP, &DIAGNOSTICS];
+pub const GROUPS: &[&Group] = &[&INPUT_METHOD, &APPEARANCE, &PER_APP, &DIAGNOSTICS];

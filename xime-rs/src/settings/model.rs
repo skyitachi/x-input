@@ -45,6 +45,8 @@ pub mod id {
     pub const DIAG_HOOKS: &str = "diag.hooks";
     pub const DIAG_CONFIG: &str = "diag.config";
     pub const DIAG_MEMORY: &str = "diag.memory";
+    /// 当前正在使用的输入法（运行时检测）
+    pub const DIAG_ACTIVE_IM: &str = "diag.active_im";
 }
 
 /// 一个设置项的值。故意做得比 `Settings` 更“扁平”：

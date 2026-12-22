@@ -1,4 +1,27 @@
-# pacman 安装/卸载钩子，等价于 deb 的 postinst / postrm。
+# pacman 安装/卸载钩子，等价于 deb 的 postinst / prerm / postrm。
+
+# 解析目标桌面用户：sudo 终端、图形软件中心（pkexec/PackageKit）或 loginctl 图形会话。
+xime_target_user() {
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        printf '%s\n' "$SUDO_USER"
+        return 0
+    fi
+    if [ -n "${PKEXEC_UID:-}" ] && [ "$PKEXEC_UID" != "0" ]; then
+        _u=$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || true)
+        if [ -n "$_u" ]; then
+            printf '%s\n' "$_u"
+            return 0
+        fi
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        _u=$(loginctl list-sessions --no-legend 2>/dev/null | awk '$4 != "-" && $2 >= 1000 && $3 != "root" { print $3; exit }' || true)
+        if [ -n "$_u" ]; then
+            printf '%s\n' "$_u"
+            return 0
+        fi
+    fi
+    return 1
+}
 
 post_install() {
     # 系统级默认值：让 KWin 下次启动会话时把 xime 当输入法拉起。
@@ -6,9 +29,10 @@ post_install() {
     if [ -x /usr/bin/xime-setup ]; then
         /usr/bin/xime-setup --kde-default --quiet || true
     fi
-    # sudo pacman -U 时把当前登录用户接上（systemd 单元 / 会话启动项）
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-        su -s /bin/sh "$SUDO_USER" -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u); xime-setup --auto --quiet' || true
+    # sudo pacman -U 时把当前登录用户接上（systemd 单元 / 会话启动项），首次安装自动接管
+    _user=$(xime_target_user || true)
+    if [ -n "$_user" ]; then
+        su -s /bin/sh "$_user" -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; xime-setup --auto --first-install --quiet' || true
     fi
 
     # 可选依赖提示：X11/XWayland 应用输入需 fcitx5 客户端模块（post_install 在
@@ -18,7 +42,22 @@ post_install() {
     echo "      sudo pacman -S --needed fcitx5-qt fcitx5-gtk   # 或 sudo xime-setup --auto"
 }
 
+post_upgrade() {
+    if [ -x /usr/bin/xime-setup ]; then
+        /usr/bin/xime-setup --kde-default --quiet || true
+    fi
+    # 升级只做无感刷新，不抢回用户已主动切走的 fcitx5
+    _user=$(xime_target_user || true)
+    if [ -n "$_user" ]; then
+        su -s /bin/sh "$_user" -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; xime-setup --auto --upgrade --quiet' || true
+    fi
+}
+
 pre_remove() {
+    _user=$(xime_target_user || true)
+    if [ -n "$_user" ]; then
+        su -s /bin/sh "$_user" -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; xime-setup --restore-prev --quiet || true' || true
+    fi
     if [ -x /usr/bin/xime-setup ]; then
         /usr/bin/xime-setup --remove-kde-default --quiet || true
     fi

@@ -74,6 +74,7 @@ export global Skin {
     in-out property <color> accent-text;
     in-out property <color> accent-hover;
     in-out property <color> danger;
+    in-out property <color> success;
     in-out property <color> track;
     in-out property <color> hover;
 
@@ -812,7 +813,7 @@ export component SettingsWindow inherits Window {
 
             Text {
                 text: root.status-text;
-                color: root.status-ok ? Skin.text-dim : Skin.danger;
+                color: root.status-ok ? Skin.success : Skin.danger;
                 font-size: Skin.body-size;
                 vertical-alignment: center;
                 horizontal-stretch: 1;

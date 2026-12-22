@@ -31,7 +31,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -82,6 +84,146 @@ fn attr_list() -> ZVariant<'static> {
     ))
 }
 
+/// `IBusPropList`：`(s "IBusPropList", a{sv} {}, av props)`
+fn ibus_prop_list(props: Vec<ZVariant<'static>>) -> ZVariant<'static> {
+    ZVariant::new((
+        "IBusPropList",
+        HashMap::<String, ZVariant<'static>>::new(),
+        props,
+    ))
+}
+
+/// `IBusProperty`（字段顺序对应上游 `ibus/src/ibusproperty.c` 的 serialize）：
+/// `(s type, a{sv} attrs, s key, u prop_type, v label, s icon, v tooltip,
+///   b sensitive, b visible, u state, v subprops, v symbol)`
+fn ibus_property(key: &str, label: &str, tooltip: &str) -> ZVariant<'static> {
+    ZVariant::new((
+        "IBusProperty",
+        HashMap::<String, ZVariant<'static>>::new(),
+        key.to_string(),
+        0u32,
+        ibus_text(label),
+        String::new(),
+        ibus_text(tooltip),
+        true,
+        true,
+        0u32,
+        ibus_prop_list(Vec::new()),
+        ibus_text(""),
+    ))
+}
+
+/// 引擎属性列表：GNOME 顶栏 `zh` 下拉菜单里的操作项。
+fn build_engine_properties(has_fcitx5: bool) -> ZVariant<'static> {
+    let mut props = vec![ibus_property(
+        "xime.settings",
+        "xime 设置…",
+        "打开 xime 设置窗口",
+    )];
+    if has_fcitx5 {
+        props.push(ibus_property(
+            "xime.switch.fcitx5",
+            "切换到 fcitx5",
+            "停用 xime 并切换回 fcitx5",
+        ));
+    }
+    ibus_prop_list(props)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// 系统是否安装了 fcitx5（决定顶栏菜单是否显示「切换到 fcitx5」）。
+pub(crate) fn fcitx5_installed() -> bool {
+    for p in ["/usr/bin/fcitx5", "/usr/local/bin/fcitx5"] {
+        if is_executable_file(Path::new(p)) {
+            return true;
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if is_executable_file(&dir.join("fcitx5")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn xime_bin_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if is_executable_file(&exe) {
+            return exe;
+        }
+    }
+    PathBuf::from("/usr/bin/xime")
+}
+
+fn xime_switch_bin_path() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("xime-switch");
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    for p in ["/usr/bin/xime-switch", "/usr/local/bin/xime-switch"] {
+        let p = PathBuf::from(p);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("xime-switch");
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 拉起一个与当前进程不同 cgroup 的后台进程。
+///
+/// `xime --ibus` 运行在 `org.freedesktop.IBus.session.GNOME.service` 的 cgroup 里，
+/// 直接 spawn 的 `xime-switch fcitx5` 会继承同一 cgroup，随后它 `systemctl stop`
+/// IBus 单元时会被 systemd 连带杀掉。优先用 `systemd-run --user` 放进独立瞬态
+/// 单元；`KillMode=process` 保证瞬态单元的主脚本退出后不会清理它拉起的
+/// `fcitx5 -d` 后台进程。`systemd-run` 不可用或执行失败时回退直接 spawn。
+fn spawn_detached_outside_cgroup(program: &Path, args: &[&str]) -> std::io::Result<()> {
+    let via_systemd_run = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--collect",
+            "--no-block",
+            "--quiet",
+            "--property=KillMode=process",
+            "--",
+        ])
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if matches!(via_systemd_run, Ok(status) if status.success()) {
+        return Ok(());
+    }
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
 /// `IBusText`：`(s "IBusText", a{sv} {}, s 文本, v 属性表)`
 fn ibus_text(text: &str) -> ZVariant<'static> {
     ZVariant::new((
@@ -123,6 +265,8 @@ struct IbusEngine {
     /// `[apps]` 规则。IBus 协议本身不带应用名，靠 `app_name` 从别处取
     /// （GNOME 上是 Shell 扩展推送），取到之后按这套规则定首次默认值。
     apps: Vec<crate::config::AppRule>,
+    /// 是否已经成功发过 RegisterProperties（focus_in 时兜底补发一次）。
+    props_sent: AtomicBool,
 }
 
 impl IbusEngine {
@@ -132,6 +276,7 @@ impl IbusEngine {
         IbusEngine {
             path,
             global,
+            props_sent: AtomicBool::new(false),
             inner: Mutex::new(CtxInner {
                 engine,
                 en: en::EnEngine::new(),
@@ -189,6 +334,14 @@ impl IbusEngine {
         Ok(())
     }
 
+    async fn send_engine_properties(&self, conn: &Connection) -> zbus::Result<()> {
+        let emitter = SignalEmitter::new(conn, self.path.as_str())?;
+        let props = build_engine_properties(fcitx5_installed());
+        IbusEngine::register_properties(&emitter, props).await?;
+        self.props_sent.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// 翻页：IBus 既可能在 ProcessKeyEvent 里送 `-`/`=`，也可能直接调
     /// PageUp/PageDown 方法（面板上的箭头就会走这条），两边都要认。
     async fn flip_page(&self, conn: &Connection, forward: bool) -> zbus::Result<()> {
@@ -239,6 +392,13 @@ impl IbusEngine {
         emitter: &SignalEmitter<'_>,
         table: ZVariant<'_>,
         visible: bool,
+    ) -> zbus::Result<()>;
+
+    /// 注册引擎属性列表（GNOME 顶栏 zh 菜单的操作项）。
+    #[zbus(signal)]
+    async fn register_properties(
+        emitter: &SignalEmitter<'_>,
+        props: ZVariant<'_>,
     ) -> zbus::Result<()>;
 
     // ---- 方法 ----
@@ -293,8 +453,13 @@ impl IbusEngine {
         Ok(out.consumed)
     }
 
-    async fn focus_in(&self) -> zbus::fdo::Result<()> {
+    async fn focus_in(&self, #[zbus(connection)] conn: &Connection) -> zbus::fdo::Result<()> {
         self.global.log("FocusIn");
+        if !self.props_sent.load(Ordering::Acquire) {
+            if let Err(e) = self.send_engine_properties(conn).await {
+                self.global.log(&format!("发送属性列表失败: {e}"));
+            }
+        }
         // IBus 协议不带应用名，但 GNOME 的 Shell 扩展会把焦点应用推到
         // org.xime.Focus。聚焦时解析一次，套用与 fcitx5 / Wayland 前端完全
         // 一致的顺序：记忆 > [apps] 规则 > 全局。拿不到就清掉覆盖跟随全局。
@@ -335,8 +500,11 @@ impl IbusEngine {
         Ok(())
     }
 
-    async fn enable(&self) -> zbus::fdo::Result<()> {
+    async fn enable(&self, #[zbus(connection)] conn: &Connection) -> zbus::fdo::Result<()> {
         self.global.log("Enable");
+        if let Err(e) = self.send_engine_properties(conn).await {
+            self.global.log(&format!("发送属性列表失败: {e}"));
+        }
         Ok(())
     }
 
@@ -388,7 +556,28 @@ impl IbusEngine {
         Ok(())
     }
 
-    async fn property_activate(&self, _name: &str, _state: u32) -> zbus::fdo::Result<()> {
+    async fn property_activate(&self, name: &str, _state: u32) -> zbus::fdo::Result<()> {
+        match name {
+            "xime.settings" => {
+                let bin = xime_bin_path();
+                match spawn_detached_outside_cgroup(&bin, &["--settings"]) {
+                    Ok(_) => self.global.log("顶栏菜单：拉起设置窗口"),
+                    Err(e) => self
+                        .global
+                        .log(&format!("拉起设置窗口失败（{}）: {e}", bin.display())),
+                }
+            }
+            "xime.switch.fcitx5" => match xime_switch_bin_path() {
+                Some(bin) => match spawn_detached_outside_cgroup(&bin, &["fcitx5"]) {
+                    Ok(_) => self.global.log("顶栏菜单：切换到 fcitx5"),
+                    Err(e) => self
+                        .global
+                        .log(&format!("切换到 fcitx5 失败（{}）: {e}", bin.display())),
+                },
+                None => self.global.log("找不到 xime-switch，无法切换到 fcitx5"),
+            },
+            other => self.global.log(&format!("未处理的属性操作: {other}")),
+        }
         Ok(())
     }
 
@@ -507,63 +696,139 @@ fn machine_id() -> Option<String> {
     None
 }
 
-/// 地址文件后缀里的 display 部分：
-/// - X11：`DISPLAY=:0` → `0`，文件名为 `<machine-id>-unix-0`
-/// - Wayland：`WAYLAND_DISPLAY=wayland-0` → `wayland-0`，文件名为 `<machine-id>-unix-wayland-0`
-fn display_suffix() -> Option<String> {
-    if let Ok(d) = std::env::var("DISPLAY") {
-        let d = d.trim();
-        if !d.is_empty() {
-            return Some(d.trim_start_matches(':').to_string());
-        }
-    }
-    if let Ok(w) = std::env::var("WAYLAND_DISPLAY") {
+/// 地址文件后缀里的 display 部分，与 libibus `ibus/src/ibusshare.c` 对齐：
+/// - Wayland 优先：`WAYLAND_DISPLAY=wayland-0` → `wayland-0`
+/// - 回退 X11：`DISPLAY=:0` / `:0.0` → `0`，`localhost:10.0` → `10`
+/// - 两者都没设时 libibus 也按 `wayland-0` 算
+fn display_suffix_from(wayland_display: Option<&str>, x_display: Option<&str>) -> String {
+    if let Some(w) = wayland_display {
         let w = w.trim();
         if !w.is_empty() {
-            return Some(w.to_string());
-        }
-    }
-    // 两个都没设时 libibus 也按 wayland-0 算
-    Some("wayland-0".to_string())
-}
-
-/// 从地址文件里取 `IBUS_ADDRESS=` 那一行
-fn read_address_file(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("IBUS_ADDRESS=") {
-            let rest = rest.trim();
-            if !rest.is_empty() {
-                return Some(rest.to_string());
+            // WAYLAND_DISPLAY 可能是绝对路径（/run/user/1000/wayland-0），只取 basename
+            let base = w.rsplit('/').next().unwrap_or(w);
+            if !base.is_empty() {
+                return base.to_string();
             }
         }
     }
-    None
+    if let Some(d) = x_display {
+        let d = d.trim();
+        if !d.is_empty() {
+            let after_colon = match d.rfind(':') {
+                Some(i) => &d[i + 1..],
+                None => d,
+            };
+            let screen = after_colon.split('.').next().unwrap_or(after_colon);
+            if !screen.is_empty() {
+                return screen.to_string();
+            }
+        }
+    }
+    "wayland-0".to_string()
 }
 
-/// 兜底：目录里挑一个 daemon 还在跑、且修改时间最新的地址文件。
-/// 这样即使 display 后缀算错（多屏、嵌套合成器、远程会话）也能连上。
-fn newest_live_address(dir: &Path) -> Option<String> {
-    let entries = std::fs::read_dir(dir).ok()?;
+fn display_suffix() -> String {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let x11 = std::env::var("DISPLAY").ok();
+    display_suffix_from(wayland.as_deref(), x11.as_deref())
+}
+
+/// `~/.config/ibus/bus` 下单个地址文件的结构化内容
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BusFileInfo {
+    address: Option<String>,
+    pid: Option<u32>,
+    is_fcitx_hijack: bool,
+}
+
+fn parse_bus_file(text: &str) -> BusFileInfo {
+    let mut info = BusFileInfo::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("IBUS_ADDRESS=") {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                info.address = Some(rest.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("IBUS_DAEMON_PID=") {
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                info.pid = Some(pid);
+            }
+        }
+    }
+    info.is_fcitx_hijack = info
+        .address
+        .as_deref()
+        .map(|a| a.contains("fcitx_random_string"))
+        .unwrap_or(false);
+    info
+}
+
+enum BusFileVerdict {
+    Usable(String),
+    /// fcitx5 的 ibusfrontend 写下的伪造地址（且 daemon 还活着）
+    LiveFcitxHijack,
+    Skip,
+}
+
+/// 校验一个地址文件是否可用。
+///
+/// - `require_pid`：目录里的默认文件/扫描文件必须带存活的 `IBUS_DAEMON_PID`
+///   （与 libibus 一致）；`$IBUS_ADDRESS_FILE` 允许没有 PID；
+/// - 含 `fcitx_random_string` 一律不得采纳（存活时报告为 fcitx5 劫持）；
+/// - 地址必须能被 zbus 解析。
+fn judge_bus_file(
+    info: &BusFileInfo,
+    require_pid: bool,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+) -> BusFileVerdict {
+    if let Some(pid) = info.pid {
+        if !is_pid_alive(pid) {
+            return BusFileVerdict::Skip;
+        }
+    } else if require_pid {
+        return BusFileVerdict::Skip;
+    }
+    if info.is_fcitx_hijack {
+        return BusFileVerdict::LiveFcitxHijack;
+    }
+    if let Some(addr) = info.address.as_deref() {
+        if zbus::Address::from_str(addr).is_ok() {
+            return BusFileVerdict::Usable(addr.to_string());
+        }
+    }
+    BusFileVerdict::Skip
+}
+
+fn pid_exists(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+const FCITX_HIJACK_HINT: &str = "检测到 fcitx5 正在接管 IBus（org.freedesktop.IBus），真 ibus-daemon 未运行；请运行 xime-switch xime（或停用 fcitx5 后重启 org.freedesktop.IBus.session.GNOME.service）";
+
+/// 兜底：目录里挑一个 daemon 还在跑、非 fcitx5 伪造、zbus 可解析、且修改时间最新的
+/// 地址文件。返回 `(可用地址, 是否见到存活的 fcitx5 劫持文件)`。
+fn newest_live_address(dir: &Path, is_pid_alive: &dyn Fn(u32) -> bool) -> (Option<String>, bool) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return (None, false),
+    };
     let mut best: Option<(SystemTime, String)> = None;
+    let mut saw_live_fcitx_hijack = false;
     for entry in entries.flatten() {
         let path = entry.path();
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(_) => continue,
         };
-        let alive = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("IBUS_DAEMON_PID="))
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|pid| Path::new(&format!("/proc/{pid}")).exists())
-            .unwrap_or(false);
-        if !alive {
-            continue;
-        }
-        let addr = match read_address_file(&path) {
-            Some(a) => a,
-            None => continue,
+        let info = parse_bus_file(&text);
+        let addr = match judge_bus_file(&info, true, is_pid_alive) {
+            BusFileVerdict::Usable(a) => a,
+            BusFileVerdict::LiveFcitxHijack => {
+                saw_live_fcitx_hijack = true;
+                continue;
+            }
+            BusFileVerdict::Skip => continue,
         };
         let mtime = entry
             .metadata()
@@ -573,42 +838,91 @@ fn newest_live_address(dir: &Path) -> Option<String> {
             best = Some((mtime, addr));
         }
     }
-    best.map(|(_, a)| a)
+    (best.map(|(_, a)| a), saw_live_fcitx_hijack)
 }
 
-fn resolve_address() -> Result<String, String> {
-    if let Ok(a) = std::env::var("IBUS_ADDRESS") {
-        let a = a.trim().to_string();
+#[allow(clippy::too_many_arguments)]
+fn resolve_address_from(
+    env_address: Option<&str>,
+    env_address_file: Option<&str>,
+    dir: &Path,
+    machine_id: Option<&str>,
+    suffix: &str,
+    is_pid_alive: &dyn Fn(u32) -> bool,
+) -> Result<String, String> {
+    if let Some(a) = env_address {
+        let a = a.trim();
         if !a.is_empty() {
-            return Ok(a);
+            if a.contains("fcitx_random_string") {
+                return Err(FCITX_HIJACK_HINT.to_string());
+            }
+            if let Err(e) = zbus::Address::from_str(a) {
+                return Err(format!("$IBUS_ADDRESS 不是合法的 D-Bus 地址（{a}）: {e}"));
+            }
+            return Ok(a.to_string());
         }
     }
 
-    let dir = bus_dir();
+    let mut saw_live_fcitx_hijack = false;
 
-    if let Ok(f) = std::env::var("IBUS_ADDRESS_FILE") {
-        if let Some(a) = read_address_file(Path::new(f.trim())) {
-            return Ok(a);
-        }
-    }
-
-    if let Some(mid) = machine_id() {
-        if let Some(suffix) = display_suffix() {
-            let p = dir.join(format!("{mid}-unix-{suffix}"));
-            if let Some(a) = read_address_file(&p) {
-                return Ok(a);
+    if let Some(f) = env_address_file {
+        let f = f.trim();
+        if !f.is_empty() {
+            if let Ok(text) = std::fs::read_to_string(f) {
+                let info = parse_bus_file(&text);
+                match judge_bus_file(&info, false, is_pid_alive) {
+                    BusFileVerdict::Usable(a) => return Ok(a),
+                    BusFileVerdict::LiveFcitxHijack => saw_live_fcitx_hijack = true,
+                    BusFileVerdict::Skip => {}
+                }
             }
         }
     }
 
-    if let Some(a) = newest_live_address(&dir) {
+    if let Some(mid) = machine_id {
+        let p = dir.join(format!("{mid}-unix-{suffix}"));
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            let info = parse_bus_file(&text);
+            match judge_bus_file(&info, true, is_pid_alive) {
+                BusFileVerdict::Usable(a) => return Ok(a),
+                BusFileVerdict::LiveFcitxHijack => saw_live_fcitx_hijack = true,
+                BusFileVerdict::Skip => {}
+            }
+        }
+    }
+
+    let (fallback, scan_hijack) = newest_live_address(dir, is_pid_alive);
+    if scan_hijack {
+        saw_live_fcitx_hijack = true;
+    }
+    if let Some(a) = fallback {
         return Ok(a);
     }
 
+    if saw_live_fcitx_hijack {
+        return Err(FCITX_HIJACK_HINT.to_string());
+    }
+
     Err(format!(
-        "找不到 ibus-daemon 地址（已查 $IBUS_ADDRESS、{}）",
+        "找不到活着的 ibus-daemon 地址（已查 $IBUS_ADDRESS、$IBUS_ADDRESS_FILE 与 {}）。请检查 org.freedesktop.IBus.session.GNOME.service（systemctl --user status org.freedesktop.IBus.session.GNOME.service），或运行 ibus-daemon -drx --panel=disable",
         dir.display()
     ))
+}
+
+fn resolve_address() -> Result<String, String> {
+    let env_address = std::env::var("IBUS_ADDRESS").ok();
+    let env_address_file = std::env::var("IBUS_ADDRESS_FILE").ok();
+    let dir = bus_dir();
+    let mid = machine_id();
+    let suffix = display_suffix();
+    resolve_address_from(
+        env_address.as_deref(),
+        env_address_file.as_deref(),
+        &dir,
+        mid.as_deref(),
+        &suffix,
+        &|pid| pid_exists(pid),
+    )
 }
 
 /// 解析地址，并给 daemon 一点启动时间。
@@ -700,5 +1014,221 @@ mod tests {
         );
         assert_eq!(t.2, PAGE_SIZE as u32, "每页条数得与数字键 1-9 对上");
         assert_eq!(t.7.len(), 2);
+    }
+
+    fn test_bus_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "xime-ibus-test-{}-{}-{}",
+            std::process::id(),
+            tag,
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp bus dir");
+        dir
+    }
+
+    #[test]
+    fn display_suffix_prefers_wayland_over_x11() {
+        assert_eq!(
+            display_suffix_from(Some("wayland-0"), Some(":0")),
+            "wayland-0"
+        );
+        assert_eq!(
+            display_suffix_from(Some("/run/user/1000/wayland-1"), Some(":0")),
+            "wayland-1"
+        );
+    }
+
+    #[test]
+    fn display_suffix_falls_back_to_x11_display() {
+        assert_eq!(display_suffix_from(None, Some(":0")), "0");
+        assert_eq!(display_suffix_from(Some("  "), Some(":0.0")), "0");
+        assert_eq!(display_suffix_from(None, Some("localhost:10.0")), "10");
+        assert_eq!(display_suffix_from(None, None), "wayland-0");
+    }
+
+    #[test]
+    fn resolve_address_skips_stale_unix0_and_picks_live_wayland0() {
+        let dir = test_bus_dir("stale-unix0");
+        let mid = "8b524add756d4e48b071d5de048b54df";
+        let live_addr = "unix:path=/home/skyitachi/.cache/ibus/dbus-3ycAd9dE,guid=4197c0946311456432dca27f6b2945e1";
+        std::fs::write(
+            dir.join(format!("{mid}-unix-0")),
+            "IBUS_ADDRESS=unix:path=/run/user/1000/bus,fcitx_random_string=41b830c3effa40a3ab3ee769ebb41202\nIBUS_DAEMON_PID=10794\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("{mid}-unix-wayland-0")),
+            format!(
+                "# This file is created by ibus-daemon\nIBUS_ADDRESS={live_addr}\nIBUS_DAEMON_PID=10821\n"
+            ),
+        )
+        .unwrap();
+        let alive = |pid: u32| pid == 10821;
+        // 即使 display 后缀算成 "0"，也必须跳过死 PID 的残留伪造文件，回退到活的 wayland-0
+        let got = resolve_address_from(None, None, &dir, Some(mid), "0", &alive);
+        assert_eq!(got.unwrap(), live_addr);
+        let got_direct = resolve_address_from(None, None, &dir, Some(mid), "wayland-0", &alive);
+        assert_eq!(got_direct.unwrap(), live_addr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_address_reports_live_fcitx_hijack() {
+        let dir = test_bus_dir("live-hijack");
+        let mid = "8b524add756d4e48b071d5de048b54df";
+        std::fs::write(
+            dir.join(format!("{mid}-unix-wayland-0")),
+            "IBUS_ADDRESS=unix:path=/run/user/1000/bus,fcitx_random_string=9d7f657a1abb4ee8aa76d99aa34f47ac\nIBUS_DAEMON_PID=10422\n",
+        )
+        .unwrap();
+        let alive = |pid: u32| pid == 10422;
+        let err = resolve_address_from(None, None, &dir, Some(mid), "wayland-0", &alive)
+            .expect_err("live fcitx hijack must not be adopted");
+        assert!(
+            err.contains("检测到 fcitx5 正在接管 IBus"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("xime-switch xime"), "unexpected error: {err}");
+
+        let err_env = resolve_address_from(
+            Some(
+                "unix:path=/run/user/1000/bus,fcitx_random_string=9d7f657a1abb4ee8aa76d99aa34f47ac",
+            ),
+            None,
+            &dir,
+            Some(mid),
+            "wayland-0",
+            &alive,
+        )
+        .expect_err("env hijack must be rejected");
+        assert!(err_env.contains("检测到 fcitx5 正在接管 IBus"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_address_skips_dead_pid_and_invalid_zbus_address() {
+        let dir = test_bus_dir("dead-invalid");
+        let mid = "8b524add756d4e48b071d5de048b54df";
+        let valid_but_dead =
+            "unix:path=/home/skyitachi/.cache/ibus/dbus-dead,guid=4197c0946311456432dca27f6b2945e1";
+        std::fs::write(
+            dir.join(format!("{mid}-unix-wayland-0")),
+            format!("IBUS_ADDRESS={valid_but_dead}\nIBUS_DAEMON_PID=999999\n"),
+        )
+        .unwrap();
+        let bad = "not a dbus address";
+        std::fs::write(
+            dir.join(format!("{mid}-unix-0")),
+            format!("IBUS_ADDRESS={bad}\nIBUS_DAEMON_PID=12345\n"),
+        )
+        .unwrap();
+        let alive = |pid: u32| pid == 12345;
+        let err = resolve_address_from(None, None, &dir, Some(mid), "wayland-0", &alive)
+            .expect_err("dead pid / invalid address must be skipped");
+        assert!(err.contains("找不到活着"), "unexpected error: {err}");
+        assert!(
+            err.contains("ibus-daemon -drx --panel=disable"),
+            "unexpected error: {err}"
+        );
+
+        let f = dir.join("env-address-file");
+        std::fs::write(&f, format!("IBUS_ADDRESS={bad}\nIBUS_DAEMON_PID=12345\n")).unwrap();
+        let err2 = resolve_address_from(
+            None,
+            Some(f.to_str().unwrap()),
+            &dir,
+            Some(mid),
+            "wayland-0",
+            &alive,
+        )
+        .expect_err("invalid env address file must be skipped");
+        assert!(err2.contains("找不到活着"), "unexpected error: {err2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prop_list_serializes_settings_and_optional_fcitx5() {
+        use zbus::OwnedVariant;
+        type Text = (String, HashMap<String, OwnedVariant>, String, OwnedVariant);
+        type PropList = (String, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
+        type Prop = (
+            String,
+            HashMap<String, OwnedVariant>,
+            String,
+            u32,
+            OwnedVariant,
+            String,
+            OwnedVariant,
+            bool,
+            bool,
+            u32,
+            OwnedVariant,
+            OwnedVariant,
+        );
+        let downcast_text = |ov: OwnedVariant| -> Text {
+            ZVariant::from(ov)
+                .downcast()
+                .expect("IBusText 结构必须与 ibus text 序列化签名一致")
+        };
+        let check_prop = |ov: OwnedVariant, key: &str, label: &str, tip: &str| {
+            let p: Prop = ZVariant::from(ov)
+                .downcast()
+                .expect("IBusProperty 结构必须与 ibusproperty.c 的序列化签名一致");
+            assert_eq!(p.0, "IBusProperty");
+            assert_eq!(p.2, key);
+            assert_eq!(p.3, 0, "IBUS_PROP_TYPE_NORMAL");
+            let lbl = downcast_text(p.4);
+            assert_eq!(lbl.0, "IBusText");
+            assert_eq!(lbl.2, label);
+            assert_eq!(p.5, "");
+            let tip_t = downcast_text(p.6);
+            assert_eq!(tip_t.0, "IBusText");
+            assert_eq!(tip_t.2, tip);
+            assert!(p.7 && p.8, "sensitive/visible 必须为 true");
+            assert_eq!(p.9, 0);
+            let sub: PropList = ZVariant::from(p.10)
+                .downcast()
+                .expect("subprops 应为 IBusPropList");
+            assert_eq!(sub.0, "IBusPropList");
+            assert!(sub.2.is_empty());
+            let sym = downcast_text(p.11);
+            assert_eq!(sym.0, "IBusText");
+            assert_eq!(sym.2, "");
+        };
+
+        let without: PropList = build_engine_properties(false)
+            .downcast()
+            .expect("顶层应为 IBusPropList");
+        assert_eq!(without.0, "IBusPropList");
+        assert_eq!(without.2.len(), 1);
+        check_prop(
+            without.2.into_iter().next().unwrap(),
+            "xime.settings",
+            "xime 设置…",
+            "打开 xime 设置窗口",
+        );
+
+        let with: PropList = build_engine_properties(true)
+            .downcast()
+            .expect("顶层应为 IBusPropList");
+        assert_eq!(with.2.len(), 2);
+        let mut it = with.2.into_iter();
+        check_prop(
+            it.next().unwrap(),
+            "xime.settings",
+            "xime 设置…",
+            "打开 xime 设置窗口",
+        );
+        check_prop(
+            it.next().unwrap(),
+            "xime.switch.fcitx5",
+            "切换到 fcitx5",
+            "停用 xime 并切换回 fcitx5",
+        );
     }
 }

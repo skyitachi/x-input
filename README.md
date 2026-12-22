@@ -17,28 +17,33 @@
   XWayland/X11 的 fcitx5-DBus 前端（`xime --both`），同进程共享解码器、词库与渲染线程
 - **自带排序能力**：35 万词条、三阶 Kneser-Ney 语言模型、模糊音与拼写容错、上屏学习
 - **候选窗**：Slint 软件渲染，MSIME 风格卡片 / 竖排 / 网格主题，自带彩色 emoji 与英文补全
+- **零命令安装与一键切换**：首次安装自动接管并记录原输入法快照（升级不抢回已切走的 fcitx5），卸载自动还原；`xime 设置` 的「输入法切换」页、桌面右键动作、GNOME 顶栏 `zh` 下拉菜单均可一键切回 `fcitx5` / 切回 `xime`
 - **许可**：代码 MIT；第三方数据与图形来源见 [THIRD_PARTY.md](THIRD_PARTY.md)
 
 ## 安装（推荐：直接下载 Release）
 
-到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.10.2）：
+到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.11.0）：
 
 ```sh
 # Debian / Ubuntu（x86_64 用 amd64 包；ARM64 机器下载 arm64 包）
-sudo apt install ./xime_0.10.2_amd64.deb
+sudo apt install ./xime_0.11.0_amd64.deb
 # ARM64（树莓派 / ARM 笔记本 / 服务器）
-# sudo apt install ./xime_0.10.2_arm64.deb
+# sudo apt install ./xime_0.11.0_arm64.deb
 
 # Arch / Omarchy 等（x86_64 / aarch64 各一份）
-sudo pacman -U ./xime-0.10.2-1-x86_64.pkg.tar.zst
-# ARM64: sudo pacman -U ./xime-0.10.2-1-aarch64.pkg.tar.zst
+sudo pacman -U ./xime-0.11.0-1-x86_64.pkg.tar.zst
+# ARM64: sudo pacman -U ./xime-0.11.0-1-aarch64.pkg.tar.zst
 
 xime-setup --status     # 查看接线结果与协议自检
 ```
 
 安装钩子会自动执行 `xime-setup --auto` 完成接线（KDE 写 `kwinrc`；有 systemd 用户会话则启用
-`xime.service`；都没有则写会话启动项）。GNOME 请按
-[`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md) 三步启用。
+`xime.service`；都没有则写会话启动项）。首次安装会在图形会话中自动接管输入法并把原输入法
+快照写入 `~/.local/state/xime/prev-im.env`（升级只做无感刷新，不抢回已切走的 fcitx5）；
+卸载时按快照自动还原。GNOME 细节见
+[`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md)；也可用 `xime-switch xime` /
+`xime-switch fcitx5` 或在 `xime 设置` 的「输入法切换」页、桌面右键菜单、GNOME 顶栏 `zh`
+下拉菜单一键切换，`xime-setup --status` 显示 IBus/冲突诊断。
 
 **运行要求**：x86_64 或 ARM64（aarch64）Linux + Wayland 会话；deb 依赖 `libc6`、`libfontconfig1`、`libgcc-s1`，
 XWayland/X11 应用需要系统里有 `fcitx5-qt` / `fcitx5-gtk` 客户端模块（`xime-setup --auto` 会补装）。
@@ -51,7 +56,7 @@ XWayland/X11 应用需要系统里有 `fcitx5-qt` / `fcitx5-gtk` 客户端模块
 
 ```sh
 xime-switch fcitx5      # 临时切回 fcitx5（没装 fcitx5 用 xime-compat stop 停掉 xime）
-sudo apt remove xime    # Arch: sudo pacman -R xime；postrm 会撤销 KWin 的系统级 InputMethod
+sudo apt remove xime    # Arch: sudo pacman -R xime；卸载前会按快照自动还原原输入法
 ```
 
 如果卸载后桌面仍指向 xime（表现为打不出字或候选窗残留）：

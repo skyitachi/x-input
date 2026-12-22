@@ -39,7 +39,7 @@ impl Desk {
 
     /// 从 `XDG_CURRENT_DESKTOP` 这类环境变量推断。值是冒号分隔的列表，
     /// 例如 `KDE`、`ubuntu:GNOME`、`Hyprland`、`Deepin`。
-    fn detect() -> Desk {
+    pub(crate) fn detect() -> Desk {
         let raw = [
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",
@@ -133,6 +133,8 @@ pub struct Tokens {
     /// 混色函数对 gamma 的处理不一样，同一份令牌算一次最稳。
     pub accent_hover: Rgba,
     pub danger: Rgba,
+    /// 成功/完成类状态文字（设置页底部状态条）。
+    pub success: Rgba,
     /// 分段控件的底槽、行悬停底色。都在 Rust 侧算好，
     /// 免得在 Slint 里调颜色函数（那会让换后端时每个后端都要重算一遍）。
     pub track: Rgba,
@@ -329,6 +331,11 @@ impl Tokens {
         } else {
             Rgba::rgb(198, 46, 46)
         };
+        let success = if dark {
+            Rgba::rgb(126, 200, 132)
+        } else {
+            Rgba::rgb(38, 130, 70)
+        };
         // 悬停态往白/黑方向挪 12%，深浅主题同一个系数就够了
         let accent_hover = accent.mix(
             if dark {
@@ -356,6 +363,7 @@ impl Tokens {
             accent_text,
             accent_hover,
             danger,
+            success,
             track,
             hover,
             metrics,

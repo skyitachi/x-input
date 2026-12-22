@@ -1,6 +1,29 @@
 #!/bin/sh
 set -e
 
+# 解析目标桌面用户：sudo 终端、图形软件中心（pkexec/PackageKit）或 loginctl 图形会话。
+xime_target_user() {
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        printf '%s\n' "$SUDO_USER"
+        return 0
+    fi
+    if [ -n "${PKEXEC_UID:-}" ] && [ "$PKEXEC_UID" != "0" ]; then
+        _u=$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || true)
+        if [ -n "$_u" ]; then
+            printf '%s\n' "$_u"
+            return 0
+        fi
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        _u=$(loginctl list-sessions --no-legend 2>/dev/null | awk '$4 != "-" && $2 >= 1000 && $3 != "root" { print $3; exit }' || true)
+        if [ -n "$_u" ]; then
+            printf '%s\n' "$_u"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 if [ "$1" = "configure" ]; then
     # 系统级默认值：让 KWin 下次启动会话时把 xime 当输入法拉起。
     # 只写 /etc/xdg/kwinrc（系统默认层），不碰任何用户的私有配置。
@@ -8,9 +31,16 @@ if [ "$1" = "configure" ]; then
         /usr/bin/xime-setup --kde-default --quiet || true
     fi
     # 给当前登录用户接线（systemd 单元 / sway/Hyprland/labwc 启动项）。
-    # su 不带 XDG_RUNTIME_DIR，systemctl --user 找不到用户管理器的 socket，得补上。
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
-        su -s /bin/sh "$SUDO_USER" -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u); xime-setup --auto --quiet' || true
+    # su 不带 XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS，systemctl --user 与
+    # busctl --user 找不到用户会话 socket，得补上。
+    # 首次安装（无旧版本参数 $2）自动接管；升级只做无感刷新，不抢回用户已切走的 fcitx5。
+    _user=$(xime_target_user || true)
+    if [ -n "$_user" ]; then
+        _setup_flag=--first-install
+        if [ -n "${2:-}" ]; then
+            _setup_flag=--upgrade
+        fi
+        su -s /bin/sh "$_user" -c "export XDG_RUNTIME_DIR=/run/user/\$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/\$(id -u)/bus; xime-setup --auto $_setup_flag --quiet" || true
     fi
 fi
 exit 0
