@@ -194,6 +194,12 @@ IBus 候选窗的 `orientation` 必须上报 0（水平）；传 2（交给系�
   modified Kneser-Ney 平滑 + ARPA 回退链，语义与 kenlm 一致，只存概率与回退权重，
   不分发原文。C 版（冻结）只有词频，没有上下文模型。
 
+## 致谢
+
+感谢 [MSIME](https://msime.app/) 及其开源项目
+[`metasequoiaime/msime`](https://github.com/metasequoiaime/msime) 在候选窗界面风格、
+皮肤主题、学习与词库数据处理等方面提供的参考与启发。
+
 ## 许可
 
 - 源代码、脚本与工具：`MIT`，见 [LICENSE](LICENSE)

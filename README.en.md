@@ -123,6 +123,13 @@ cd xime-rs
 | [`fcitx5-preedit-fix/`](fcitx5-preedit-fix/README.md) | Patch for an fcitx5 bug (unrelated to xime itself) |
 | [`THIRD_PARTY.md`](THIRD_PARTY.md) | Third-party data, fonts and emoji: sources, attribution and licenses |
 
+## Acknowledgements
+
+Thanks to [MSIME](https://msime.app/) and the open-source
+[`metasequoiaime/msime`](https://github.com/metasequoiaime/msime) project for
+inspiration and reference on candidate-window styling, skins/themes, learning,
+and dictionary data tooling.
+
 ## License
 
 - Source code, scripts and tools: **MIT**, see [LICENSE](LICENSE).
