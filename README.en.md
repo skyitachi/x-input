@@ -27,23 +27,25 @@ and starts typing Chinese right after installing a single package.
 
 ## Install (prebuilt packages)
 
-Download the latest [Release](https://github.com/skyitachi/xime/releases) (currently v0.10.2):
+Download the latest [Release](https://github.com/skyitachi/xime/releases) (currently v0.11.0):
 
 ```sh
 # Debian / Ubuntu — amd64 for x86_64, arm64 for ARM64
-sudo apt install ./xime_0.10.2_amd64.deb
-# ARM64: sudo apt install ./xime_0.10.2_arm64.deb
+sudo apt install ./xime_0.11.0_amd64.deb
+# ARM64: sudo apt install ./xime_0.11.0_arm64.deb
 
 # Arch / Omarchy and friends — x86_64 or aarch64
-sudo pacman -U ./xime-0.10.2-1-x86_64.pkg.tar.zst
-# ARM64: sudo pacman -U ./xime-0.10.2-1-aarch64.pkg.tar.zst
+sudo pacman -U ./xime-0.11.0-1-x86_64.pkg.tar.zst
+# ARM64: sudo pacman -U ./xime-0.11.0-1-aarch64.pkg.tar.zst
 
 xime-setup --status     # check wiring and protocol self-test
 ```
 
 The package hook runs `xime-setup --auto`: on KDE it writes `kwinrc`, on systems with
 a systemd user session it enables `xime.service`, otherwise it adds a session startup
-entry. On GNOME follow [docs/ubuntu-xime-guide.md](docs/ubuntu-xime-guide.md).
+entry. On GNOME follow [docs/ubuntu-xime-guide.md](docs/ubuntu-xime-guide.md); if fcitx5
+was previously installed, `xime-switch xime` / `xime-switch fcitx5` toggles between
+IBus + xime and fcitx5, and `xime-setup --status` reports IBus / conflict diagnostics.
 
 **Requirements**: x86_64 or ARM64 (aarch64) Linux with a Wayland session. The deb depends on `libc6`,
 `libfontconfig1`, `libgcc-s1`. XWayland/X11 apps additionally need the `fcitx5-qt` /

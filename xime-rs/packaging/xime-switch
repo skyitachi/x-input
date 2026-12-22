@@ -41,6 +41,10 @@ LOG=${XDG_STATE_HOME:-${HOME}/.local/state}/xime.log
 # xime-both 启动时会写这个用户级服务文件（压过系统里指向真 fcitx5 的同名文件）。
 # 切到 fcitx5 时必须删掉，否则 D-Bus 激活会把 xime 又拉回来。
 DBUS_SERVICE="${XDG_DATA_HOME:-${HOME}/.local/share}/dbus-1/services/org.fcitx.Fcitx5.service"
+# GNOME/Ubuntu 的 IBus 用户单元（注意 IBus 大写）与状态目录。
+GNOME_IBUS_UNIT=org.freedesktop.IBus.session.GNOME.service
+XIME_STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}"
+IBUS_BUS_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/ibus/bus"
 
 say() { printf '%s\n' "$*"; }
 # 走 stderr：这些提示出现在被 $(...) 捕获的函数里（如 kde_xime_desktop），
@@ -88,6 +92,28 @@ unit_installed() {
 
 unit_active() { systemctl --user is-active --quiet "$1" 2>/dev/null; }
 
+# im-config 兼容：Ubuntu 26.10 的 im-config 1.1 改为 -r（查询）/ -w（写入），
+# 旧版用 -m / -n；直接对 1.1 调 -m 会报 unknown option。
+im_config_uses_rw() {
+    im-config -h 2>&1 | grep -q -- '-r '
+}
+
+im_config_query() {
+    if im_config_uses_rw; then
+        im-config -r 2>/dev/null || true
+    else
+        im-config -m 2>/dev/null || true
+    fi
+}
+
+im_config_set() {
+    if im_config_uses_rw; then
+        im-config -w "$1" >/dev/null 2>&1 || true
+    else
+        im-config -n "$1" >/dev/null 2>&1 || true
+    fi
+}
+
 # fcitx5 的 systemd 单元（Omarchy 用 omarchy-fcitx5.service，发行版也可能叫 fcitx5.service）
 fcitx_units() {
     for u in omarchy-fcitx5.service fcitx5.service; do
@@ -118,11 +144,39 @@ kde_im_kind() {
     esac
 }
 
-# current [kde]：不带参数按进程判（X11/Wayland 通用逻辑）；
-# 传 kde 时按 kwinrc 判，与 kde_switch 的决策依据保持一致。
+# 查 `busctl --user list` 中某总线名的持有者进程名（PID 列为 "-" 视为未运行/可激活）。
+bus_owner() {
+    have busctl || return 0
+    busctl --user list 2>/dev/null |
+        awk -v n="$1" '$1 == n && $2 != "-" { print $3; exit }'
+}
+
+# GNOME 下 org.freedesktop.IBus 的持有者（ibus-daemon / fcitx5 / 空）。
+gnome_ibus_owner() {
+    bus_owner org.freedesktop.IBus
+}
+
+# current [kde|gnome]：不带参数按进程判（X11/Wayland 通用逻辑）；
+# 传 kde 时按 kwinrc 判，与 kde_switch 的决策依据保持一致；
+# 传 gnome 时按 org.freedesktop.IBus 的持有者判（ibus-daemon=xime，fcitx5=fcitx5）。
 current() {
     if [ "${1:-}" = kde ]; then
         kde_im_kind
+        return
+    fi
+    if [ "${1:-}" = gnome ]; then
+        _owner=$(gnome_ibus_owner || true)
+        case "$_owner" in
+            fcitx5) echo fcitx5; return ;;
+            ibus-daemon) echo xime; return ;;
+        esac
+        if running fcitx5; then
+            echo fcitx5
+        elif running ibus-daemon; then
+            echo xime
+        else
+            echo none
+        fi
         return
     fi
     if running xime; then
@@ -359,6 +413,307 @@ say_dbus_owner() {
     say "  服务名 org.fcitx.Fcitx5 持有者: ${_o:-无人}"
 }
 
+# GNOME：清理 ~/.config/ibus/bus 下空文件、fcitx5 伪造文件与死 PID 残留文件
+gnome_clean_ibus_bus_files() {
+    [ -d "$IBUS_BUS_DIR" ] || return 0
+    _removed=0
+    for _f in "$IBUS_BUS_DIR"/*; do
+        [ -f "$_f" ] || continue
+        _drop=0
+        if [ ! -s "$_f" ]; then
+            _drop=1
+        elif grep -q 'fcitx_random_string' "$_f" 2>/dev/null; then
+            _drop=1
+        else
+            _pid=$(sed -n 's/^IBUS_DAEMON_PID=//p' "$_f" 2>/dev/null | head -n1 | tr -d ' \r')
+            if [ -z "$_pid" ] || [ ! -d "/proc/$_pid" ]; then
+                _drop=1
+            fi
+        fi
+        if [ "$_drop" -eq 1 ]; then
+            rm -f "$_f" 2>/dev/null || true
+            _removed=$((_removed + 1))
+        fi
+    done
+    if [ "$_removed" -gt 0 ]; then
+        say "  已清理 $_removed 个残留 IBus 地址文件（空/伪造/死 PID）"
+    fi
+}
+
+# GNOME：SSH 等场景下补齐会话环境变量（拉起 fcitx5/ibus 需要 Wayland、Xwayland 授权等）
+gnome_import_session_env() {
+    systemd_ready || return 0
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] && [ -n "${XAUTHORITY:-}" ]; then
+        return 0
+    fi
+    _envout=$(systemctl --user show-environment 2>/dev/null || true)
+    [ -n "$_envout" ] || return 0
+    _imported=""
+    for _key in WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE; do
+        eval "_cur=\${$_key:-}"
+        [ -n "$_cur" ] && continue
+        _val=$(printf '%s\n' "$_envout" | sed -n "s/^${_key}=//p" | head -n1)
+        if [ -n "$_val" ]; then
+            export "$_key=$_val"
+            _imported="$_imported $_key"
+        fi
+    done
+    if [ -n "$_imported" ]; then
+        say "  已从 systemd 用户环境补齐:$_imported"
+    fi
+}
+
+# GNOME：确保 sources 含 ('ibus', 'xime') 并把 mru-sources 的 xime 放到第一位。
+# 先写 mru-sources 再重启 IBus，GNOME Shell 才会在引擎就绪后自动激活 xime。
+gnome_prepare_xime_sources() {
+    have gsettings || return 0
+    _cur=$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null || true)
+    [ -n "$_cur" ] || return 0
+    _sources_new=""
+    _mru_new=""
+    if have python3; then
+        _pair=$(python3 - "$_cur" <<'PY'
+import ast, sys
+raw = sys.argv[1].strip()
+for pfx in ("@a(ss) ", "@as "):
+    if raw.startswith(pfx):
+        raw = raw[len(pfx):].strip()
+        break
+try:
+    items = ast.literal_eval(raw)
+except Exception:
+    sys.exit(2)
+if not isinstance(items, (list, tuple)):
+    sys.exit(2)
+pairs = []
+for it in items:
+    if not (isinstance(it, (list, tuple)) and len(it) == 2):
+        sys.exit(2)
+    pairs.append((str(it[0]), str(it[1])))
+xime = ("ibus", "xime")
+if xime not in pairs:
+    pairs.append(xime)
+mru = [xime] + [p for p in pairs if p != xime]
+def fmt(ps):
+    return "[" + ", ".join("(%r, %r)" % (a, b) for a, b in ps) + "]"
+print(fmt(pairs))
+print(fmt(mru))
+PY
+) || _pair=""
+        if [ -n "$_pair" ]; then
+            _sources_new=$(printf '%s\n' "$_pair" | sed -n '1p')
+            _mru_new=$(printf '%s\n' "$_pair" | sed -n '2p')
+        fi
+    fi
+    if [ -z "$_sources_new" ] || [ -z "$_mru_new" ]; then
+        case "$_cur" in
+            "@a(ss) []"|"@as []"|"[]")
+                _sources_new="[('xkb', 'us'), ('ibus', 'xime')]" ;;
+            \[*\])
+                case "$_cur" in
+                    *"'xime'"*) _sources_new=$_cur ;;
+                    *)
+                        _inner=${_cur%]}
+                        _sources_new="$_inner, ('ibus', 'xime')]" ;;
+                esac ;;
+            *)
+                say "  ⚠ 无法解析当前 GNOME 输入源（$_cur），请手动在设置中添加 xime"
+                return 1 ;;
+        esac
+        _rest=${_sources_new#\[}
+        _rest=${_rest%\]}
+        _rest=$(printf '%s' "$_rest" | sed "s/,[[:space:]]*('ibus', 'xime')//; s/('ibus', 'xime'),[[:space:]]*//")
+        [ "$_rest" = "('ibus', 'xime')" ] && _rest=""
+        if [ -n "$_rest" ]; then
+            _mru_new="[('ibus', 'xime'), $_rest]"
+        else
+            _mru_new="[('ibus', 'xime')]"
+        fi
+    fi
+    if [ "$_sources_new" != "$_cur" ]; then
+        if gsettings set org.gnome.desktop.input-sources sources "$_sources_new" 2>/dev/null; then
+            say "  已更新 GNOME 输入源 sources: $_sources_new"
+        else
+            say "  ⚠ 写入 GNOME 输入源 sources 失败，请手动添加 xime"
+            return 1
+        fi
+    else
+        say "  GNOME 输入源 sources 已包含 xime: $_sources_new"
+    fi
+    _cur_mru=$(gsettings get org.gnome.desktop.input-sources mru-sources 2>/dev/null || true)
+    if gsettings set org.gnome.desktop.input-sources mru-sources "$_mru_new" 2>/dev/null; then
+        if [ "$_mru_new" != "$_cur_mru" ]; then
+            say "  已更新 GNOME 输入源 mru-sources: $_mru_new"
+        else
+            say "  GNOME 输入源 mru-sources 已就绪: $_mru_new"
+        fi
+    else
+        say "  ⚠ 写入 GNOME 输入源 mru-sources 失败"
+        return 1
+    fi
+}
+
+gnome_restart_ibus() {
+    if systemd_ready && unit_installed "$GNOME_IBUS_UNIT"; then
+        if systemctl --user restart "$GNOME_IBUS_UNIT" 2>/dev/null; then
+            say "  已重启 $GNOME_IBUS_UNIT"
+            return 0
+        fi
+        ibus-daemon -drx --panel=disable >/dev/null 2>&1 || true
+        say "  systemctl 重启失败，已回退 ibus-daemon -drx --panel=disable"
+    else
+        # 必须带 -d：不带 -d 的后台进程会随父 shell 退出被 PR_SET_PDEATHSIG 秒退
+        ibus-daemon -drx --panel=disable >/dev/null 2>&1 || true
+        say "  已启动 ibus-daemon -drx --panel=disable"
+    fi
+}
+
+gnome_wait_ibus_owner() {
+    _i=0
+    while [ "$_i" -lt 25 ]; do
+        _o=$(gnome_ibus_owner || true)
+        [ "$_o" = ibus-daemon ] && break
+        if ! have busctl && running ibus-daemon; then break; fi
+        _i=$((_i + 1))
+        sleep 0.2
+    done
+}
+
+gnome_current_engine() {
+    have ibus || return 0
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        env -u DISPLAY ibus engine 2>/dev/null || true
+    else
+        ibus engine 2>/dev/null || true
+    fi
+}
+
+gnome_switch() {
+    _target=$1
+    gnome_import_session_env
+    case "$_target" in
+        xime)
+            say "GNOME: 切换到 xime（IBus + xime）"
+            stop_fcitx5
+            _i=0
+            while [ "$_i" -lt 25 ]; do
+                running fcitx5 || break
+                _i=$((_i + 1))
+                sleep 0.2
+            done
+            if running fcitx5; then
+                pkill -9 -x fcitx5 2>/dev/null || true
+                say "  fcitx5 未在 5 秒内退出，已强制终止"
+            fi
+            _autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/org.fcitx.Fcitx5.desktop"
+            if [ -f "$_autostart" ]; then
+                mv "$_autostart" "${_autostart}.xime-disabled"
+                say "  已停用 fcitx5 自启项: ${_autostart}（重命名为 .xime-disabled）"
+            fi
+            if have im-config; then
+                _im=$(im_config_query)
+                case "$_im" in
+                    *fcitx*)
+                        im_config_set ibus
+                        mkdir -p "$XIME_STATE_DIR" 2>/dev/null || true
+                        : >"$XIME_STATE_DIR/xime-gnome-im-config-switched"
+                        say "  im-config 已切到 ibus" ;;
+                esac
+            fi
+            gnome_clean_ibus_bus_files
+            gnome_prepare_xime_sources || true
+            gnome_restart_ibus
+            gnome_wait_ibus_owner
+            if have ibus && ! ibus list-engine 2>/dev/null | grep -q 'xime'; then
+                ibus write-cache >/dev/null 2>&1 || true
+                gnome_restart_ibus
+                gnome_wait_ibus_owner
+            fi
+            _o=$(gnome_ibus_owner || true)
+            say "  org.freedesktop.IBus 持有者: ${_o:-无人}"
+            if have ibus && ibus list-engine 2>/dev/null | grep -qi xime; then
+                say "  ibus list-engine: 已找到 xime"
+            else
+                say "  ⚠ ibus list-engine 未找到 xime（可尝试 ibus write-cache && ibus restart）"
+            fi
+            _eng=""
+            _i=0
+            while [ "$_i" -lt 15 ]; do
+                _eng=$(gnome_current_engine || true)
+                case "$_eng" in
+                    *xime*) break ;;
+                esac
+                _i=$((_i + 1))
+                sleep 0.2
+            done
+            say "  当前 IBus 引擎: ${_eng:-未知}"
+            say "  切换输入源: Super+Space（若当前窗口未立即响应，切换一次窗口焦点即可）"
+            case "${GTK_IM_MODULE:-}:${QT_IM_MODULE:-}" in
+                *fcitx*)
+                    say "  提示: 当前环境仍设置 GTK_IM_MODULE/QT_IM_MODULE=fcitx；注销重登后更干净" ;;
+            esac
+            ;;
+        fcitx5)
+            if [ ! -x "$FCITX" ] && ! have fcitx5; then
+                say "  ⚠ 未安装 fcitx5（$FCITX 不存在），无法切换到 fcitx5；当前 IBus 保持不变"
+                return 1
+            fi
+            say "GNOME: 切换到 fcitx5"
+            # 关键：先停 xime 并删用户级 D-Bus 服务文件，否则 fcitx5 会因
+            # Unable to request dbus name 拿不到 org.fcitx.Fcitx5。
+            stop_xime
+            if systemd_ready && unit_installed "$GNOME_IBUS_UNIT" && unit_active "$GNOME_IBUS_UNIT"; then
+                systemctl --user stop "$GNOME_IBUS_UNIT" 2>/dev/null || true
+                say "  已停止 $GNOME_IBUS_UNIT"
+            fi
+            if running ibus-daemon; then
+                pkill -x ibus-daemon 2>/dev/null || true
+                say "  已终止残留 ibus-daemon"
+            fi
+            if running xime; then
+                pkill -x xime 2>/dev/null || true
+                say "  已清理残留 xime 进程"
+            fi
+            _autostart_disabled="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/org.fcitx.Fcitx5.desktop.xime-disabled"
+            if [ -f "$_autostart_disabled" ]; then
+                mv "$_autostart_disabled" "${_autostart_disabled%.xime-disabled}"
+                say "  已恢复 fcitx5 自启项"
+            fi
+            _im_mark="$XIME_STATE_DIR/xime-gnome-im-config-switched"
+            if [ -f "$_im_mark" ] && have im-config; then
+                im_config_set fcitx5
+                rm -f "$_im_mark"
+                say "  im-config 已切回 fcitx5"
+            fi
+            start_fcitx5
+            _i=0
+            while [ "$_i" -lt 25 ]; do
+                _o1=$(bus_owner org.fcitx.Fcitx5 || true)
+                _o2=$(gnome_ibus_owner || true)
+                [ "$_o1" = fcitx5 ] && [ "$_o2" = fcitx5 ] && break
+                _i=$((_i + 1))
+                sleep 0.2
+            done
+            _o1=$(bus_owner org.fcitx.Fcitx5 || true)
+            _o2=$(gnome_ibus_owner || true)
+            say "  org.fcitx.Fcitx5 持有者: ${_o1:-无人}"
+            say "  org.freedesktop.IBus 持有者: ${_o2:-无人}"
+            if [ "$_o1" = fcitx5 ] && [ "$_o2" = fcitx5 ]; then
+                say "  fcitx5 已接管输入法服务名 ✅"
+            else
+                say "  ⚠ fcitx5 尚未完全接管（org.fcitx.Fcitx5=${_o1:-无人}, org.freedesktop.IBus=${_o2:-无人}）"
+            fi
+            if have fcitx5-remote; then
+                fcitx5-remote -o >/dev/null 2>&1 || true
+            fi
+            say "  切换中英: Ctrl+Space（若当前窗口未立即响应，切换一次窗口焦点）"
+            ;;
+        *)
+            say "xime-switch: 未知目标 $_target" >&2
+            return 2 ;;
+    esac
+}
+
 kde_switch() {
     target=$1
     f=${KWINRC:-${HOME}/.config/kwinrc}
@@ -466,13 +821,9 @@ case "$_desk" in
         ;;
     gnome)
         # GNOME/Mutter 不实现 zwp_input_method_v2，xime 走 --ibus 前端：
-        # 由 ibus-daemon 读 component XML 按需拉起，不归 systemd/xime-switch 管。
-        # 切输入法要用 GNOME 的输入源，这里只给引导，不做进程级切换。
-        say "GNOME 下 xime 走 IBus 前端，无需也不通过 xime-switch 切换。"
-        say "  启用：ibus restart（或重新登录）后，"
-        say "        设置 → 键盘 → 输入源 → 添加 → 中文 → xime 拼音"
-        say "  切换：Super+Space 在输入源间轮换"
-        exit 0
+        # 这里负责在 IBus + xime 与 fcitx5（会抢占 org.freedesktop.IBus）之间切换。
+        gnome_switch "$target"
+        exit $?
         ;;
 esac
 

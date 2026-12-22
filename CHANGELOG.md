@@ -3,6 +3,20 @@
 本项目遵循语义化版本（主版本在 1.0 前：次版本号用于功能与行为变更，修订号用于修复）。
 下载见 [Releases](https://github.com/skyitachi/xime/releases)。
 
+## [0.11.0] - 2026-12-22
+
+### 新增
+- GNOME Wayland 下 `xime-switch xime` / `xime-switch fcitx5` 支持：停用/切换 fcitx5、清理残留 IBus 地址文件、重启 `org.freedesktop.IBus.session.GNOME.service`（无 systemd 时回退到带 `-d` 的 `ibus-daemon`）、按需切换 `im-config` 并管理 fcitx5 自启项。
+- `xime-setup --status` 新增 GNOME / IBus 专属诊断：显示 `org.freedesktop.IBus` 持有者、`org.freedesktop.IBus.session.GNOME.service` 状态，检查 fcitx5 劫持、`im-config`、`fcitx_random_string` 残留与输入源中的 `xime`；`--auto` 在 GNOME 下提示冲突。
+
+### 修复
+- 修复 GNOME Wayland 同时存在 `DISPLAY` 与 `WAYLAND_DISPLAY` 时 `xime --ibus` 误读残留 `*-unix-0` 地址导致 `Invalid address`、`ibus engine xime` 超时的问题：display 后缀优先 `WAYLAND_DISPLAY`（与 libibus 对齐），并校验地址文件 PID 存活与 zbus 合法性，忽略 fcitx5 写入的 `fcitx_random_string` 伪造地址。
+- 检测到存活的 fcitx5 正在占用 `org.freedesktop.IBus` 时输出明确中文提示与恢复命令，不再暴露底层解析错误。
+- `xime-setup --status` 在无 fcitx5 systemd 单元的发行版（如 Ubuntu 26.10）上不再误报 `fcitx5=未安装`，改为区分 `已装（无 systemd 单元）`。
+
+### 文档
+- 更新 Ubuntu 26.10 指南：修正 2.4 节 `WAYLAND_DISPLAY` 优先级与 SSH 下 `XAUTHORITY` 提示，新增 fcitx5 冲突处理与切换章节，并补充排错表条目。
+
 ## [0.10.2] - 2026-12-21
 
 ### 新增

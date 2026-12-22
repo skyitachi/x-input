@@ -121,20 +121,48 @@ md5sum /usr/bin/xime /proc/<pid>/exe         # 两个哈希必须相同
 
 ### 2.4 SSH 远程时的坑
 
-`ibus` 命令行工具靠 `$DISPLAY` 去 `~/.config/ibus/bus/` 找地址文件
-（文件名形如 `<machine-id>-unix-wayland-0`）。SSH 会话里 `DISPLAY` 是空的，
-于是所有子命令集体失败：
+`ibus` 命令行工具按 `libibus` 的规则去 `~/.config/ibus/bus/` 找地址文件：
+**Wayland 下优先读 `$WAYLAND_DISPLAY`**（取 basename，如 `wayland-0`，对应
+`<machine-id>-unix-wayland-0`），为空时才回退到 `$DISPLAY`（去掉 `:` 与 `.screen`，
+如 `:0` / `:0.0` → `0`，对应 `<machine-id>-unix-0`）。SSH 会话里这两个变量通常
+都是空的，于是所有子命令集体失败：
 
 ```
 (process:5893): IBUS-CRITICAL **: ibus_bus_get_global_engine: assertion 'IBUS_IS_BUS (bus)' failed
 No engine is set.
 ```
 
-补上地址即可：
+补上会话环境与地址即可（GNOME Wayland 里通常 `WAYLAND_DISPLAY=wayland-0`、
+`DISPLAY=:0`，即使两者都有也以 `WAYLAND_DISPLAY` 为准）：
 
 ```sh
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
-export IBUS_ADDRESS=$(grep '^IBUS_ADDRESS=' ~/.config/ibus/bus/*-unix-wayland-0 | cut -d= -f2-)
+export WAYLAND_DISPLAY=wayland-0
+export IBUS_ADDRESS=$(grep -h '^IBUS_ADDRESS=' ~/.config/ibus/bus/*-unix-wayland-0 | tail -n1 | cut -d= -f2-)
+```
+
+> 0.11.0 起 `xime --ibus` 自己也会优先看 `WAYLAND_DISPLAY`，并校验地址文件里的
+> `IBUS_DAEMON_PID` 是否存活、跳过 fcitx5 写入的 `fcitx_random_string` 伪造文件。
+
+在 SSH 里执行 `ibus engine xime` 时，IBus 还会调用 `setxkbmap` 同步 XKB 布局。
+如果环境里带了 `DISPLAY=:0` 却没有 Xwayland 授权文件，会看到告警并返回 1
+（引擎往往已经切换，`ibus engine` 会显示 `xime`）：
+
+```
+IBUS-WARNING **: main.vala:541: Execute setxkbmap failed: Authorization required, but no authorization protocol specified
+Cannot open display ":0"
+```
+
+两种处理方式：
+
+```sh
+# 1) 带上真实的 Xwayland 授权文件
+ls /run/user/$(id -u)/.mutter-Xwaylandauth.*
+export XAUTHORITY=/run/user/$(id -u)/.mutter-Xwaylandauth.XXXXXX
+ibus engine xime
+
+# 2) 或者去掉 DISPLAY，只走 Wayland 地址文件
+env -u DISPLAY ibus engine xime
 ```
 
 还查不到引擎时，重建一次缓存再试：
@@ -178,6 +206,102 @@ ibus engine        # 切到中文后：xime；切到英文后：xkb:us::eng
 
 ---
 
+## 如果系统此前装过 fcitx5（GNOME 冲突处理与切换）
+
+GNOME 里 xime 走 IBus 前端，而 fcitx5 的 `ibusfrontend` 插件也会注册并抢占
+`org.freedesktop.IBus`、`org.freedesktop.IBus.Panel`、`org.freedesktop.portal.IBus`。
+一旦 fcitx5 起来，systemd 托管的 `org.freedesktop.IBus.session.GNOME.service`
+（`Type=dbus BusName=org.freedesktop.IBus`）会因总线名丢失而退出，`ibus-daemon`
+和它拉起的 `xime --ibus` 一起消失，表现为 `ibus list-engine` 只告警、`ibus engine`
+显示 `No engine is set.`。此外 fcitx5 会把 `~/.config/ibus/bus/` 下的
+`*-unix-0` 与 `*-unix-wayland-0` 改写成：
+
+```
+IBUS_ADDRESS=unix:path=/run/user/1000/bus,fcitx_random_string=...
+IBUS_DAEMON_PID=<fcitx5 pid>
+```
+
+几个容易误判的点：
+
+- **真 `ibus-daemon` 使用私有总线 `~/.cache/ibus/dbus-...` 是正常设计**，不是降级或
+  异常；地址文件里的 `IBUS_ADDRESS=unix:path=.../.cache/ibus/dbus-...` 才是对的。
+- **手动后台启动 `ibus-daemon` 必须带 `-d`**。`sh -c 'ibus-daemon --xim --panel=disable &'`
+  这类写法在父 shell 退出时会因 `PR_SET_PDEATHSIG` 静默秒退（没有任何报错，只留下
+  一个 PID 已死的地址文件），客户端随后报 `Can't connect to IBus.` 或
+  `IBUS_IS_BUS (bus) assertion failed`。优先用
+  `systemctl --user restart org.freedesktop.IBus.session.GNOME.service`，兜底用
+  `ibus-daemon -drx --panel=disable`。
+- **fcitx5 残留的 `*-unix-0` 会干扰 `xime --ibus`**（0.11.0 前）：GNOME Wayland 同时
+  设置 `DISPLAY=:0` 与 `WAYLAND_DISPLAY=wayland-0`，旧版 `display_suffix` 先看
+  `DISPLAY` 误读残留的 `*-unix-0`，解析 `fcitx_random_string` 失败，导致
+  `ibus engine xime` 卡 15 秒超时。0.11.0 已改为 `WAYLAND_DISPLAY` 优先并校验 PID/地址
+  合法性，检测到存活的 fcitx5 劫持还会直接提示运行 `xime-switch xime`。
+
+### 一键切换（推荐）
+
+```sh
+xime-switch xime        # 停 fcitx5 → 清理残留 bus 文件 → 重启 IBus 服务 → 确认 xime 引擎
+xime-switch fcitx5      # 停 xime（含 xime.service 与用户级 D-Bus 服务文件）→ 停 IBus → 起 fcitx5
+xime-setup --status     # 查看 org.freedesktop.IBus 持有者、IBus 单元状态与冲突诊断
+```
+
+`xime-switch xime` 在 GNOME 下会：停止 fcitx5（必要时强杀）、重命名
+`~/.config/autostart/org.fcitx.Fcitx5.desktop` 为 `.xime-disabled`、在 `im-config -r`
+（旧版 `-m`）含 fcitx 时执行 `im-config -w ibus`（旧版 `-n ibus`）并记下状态标记、
+清理 `~/.config/ibus/bus/` 下空/伪造/死 PID 文件、写入 `sources` 并同步生成把
+`('ibus', 'xime')` 放在第一位的 `mru-sources`，然后重启
+`org.freedesktop.IBus.session.GNOME.service`（无 systemd 时回退
+`ibus-daemon -drx --panel=disable`）、必要时 `ibus write-cache` 并再次重启 IBus 服务，
+等待 GNOME 自动切到 `xime` 引擎（无需手工 `ibus engine xime`）。
+
+`xime-switch fcitx5` 会先停 `xime.service` 并删除
+`~/.local/share/dbus-1/services/org.fcitx.Fcitx5.service`（否则 `fcitx5 -d` 会报
+`Unable to request dbus name`），再停 IBus 单元并清理 `xime --ibus`，恢复被停用的
+fcitx5 自启项与 `im-config` 设置，最后启动 fcitx5 并确认它接管
+`org.fcitx.Fcitx5` 与 `org.freedesktop.IBus`。若在 SSH 里执行时缺少
+`WAYLAND_DISPLAY` / `DISPLAY` / `XAUTHORITY`，脚本会先从
+`systemctl --user show-environment` 补齐并导出，避免拉起无头的 fcitx5。
+
+### 完整手工步骤（等价）
+
+从 fcitx5 切回 IBus + xime：
+
+```sh
+pkill -x fcitx5                       # 有 systemd 单元就先 disable --now
+# 若 ~/.config/autostart/org.fcitx.Fcitx5.desktop 存在，改名停用
+# 若 im-config -r（旧版 -m）含 fcitx：im-config -w ibus（旧版 -n ibus）
+rm -f ~/.config/ibus/bus/*            # 清掉空/伪造/死 PID 的地址文件
+gsettings set org.gnome.desktop.input-sources sources "[('xkb', 'us'), ('ibus', 'xime')]"
+gsettings set org.gnome.desktop.input-sources mru-sources "[('ibus', 'xime'), ('xkb', 'us')]"  # xime 放首位
+systemctl --user restart org.freedesktop.IBus.session.GNOME.service
+sleep 2
+ibus write-cache && ibus restart
+sleep 2
+ibus list-engine | grep -i xime       # 应出现 xime - xime 拼音
+ibus engine xime                      # SSH 下记得带 XAUTHORITY 或 env -u DISPLAY
+gsettings get org.gnome.desktop.input-sources sources   # 确保包含 ('ibus', 'xime')
+```
+
+从 xime 切到 fcitx5：
+
+```sh
+systemctl --user disable --now xime.service        # 释放 org.fcitx.Fcitx5
+rm -f ~/.local/share/dbus-1/services/org.fcitx.Fcitx5.service
+systemctl --user stop org.freedesktop.IBus.session.GNOME.service
+pkill -x xime 2>/dev/null || true                  # 清理残留 xime --ibus
+# 若之前改过 im-config：im-config -w fcitx5（旧版 -n fcitx5）；若改过自启项：改回原名
+fcitx5 -d
+sleep 2
+busctl --user list | grep -E 'Fcitx|IBus'          # Fcitx5 与 freedesktop.IBus 都应由 fcitx5 持有
+```
+
+> **`im-config` 参数版本差异**：Ubuntu 26.10 自带 `im-config 1.1`，查询配置用
+> `im-config -r`、写入用 `im-config -w <name>`；旧版（≤ 1.0）使用 `im-config -m` /
+> `im-config -n <name>`。直接对 1.1 执行 `-m` 会报 `im-config: E: unknown option: -m`。
+> `xime-switch` 与 `xime-setup` 已自动探测帮助信息并兼容两套参数。
+
+---
+
 ## 4. 用法速查
 
 | 操作 | 按键 |
@@ -202,7 +326,11 @@ ibus engine        # 切到中文后：xime；切到英文后：xkb:us::eng
 | 按 Shift 不切中英，只能用 `Ctrl+Space` | 0.3.9 之前 IBus 前端没实现 Shift 单击判定 | 同上，升到 ≥0.3.9 |
 | 升级了但行为没变 | 忘了 `ibus restart`，旧进程还在跑被删的 inode | `ibus restart`，比对 `/proc/<pid>/exe` 哈希 |
 | 输入源列表里找不到「xime 拼音」 | `ibus-daemon` 没读到 `xime.xml` | `ls /usr/share/ibus/component/xime.xml`；`ibus write-cache && ibus restart` |
-| `ibus` 命令报 `IBUS_IS_BUS (bus)` 断言失败 | SSH 下 `DISPLAY` 为空，找不到 bus 地址 | 导出 `IBUS_ADDRESS`（见 2.4） |
+| `ibus` 命令报 `IBUS_IS_BUS (bus)` 断言失败 | SSH 下 `WAYLAND_DISPLAY` / `DISPLAY` 为空，找不到 bus 地址 | 导出 `WAYLAND_DISPLAY` 与 `IBUS_ADDRESS`（见 2.4） |
+| `ibus list-engine` 报 `Unknown interface org.freedesktop.IBus or property Engines`，`ibus engine` 显示 `No engine is set.` | fcitx5 的 `ibusfrontend` 抢占了 `org.freedesktop.IBus` 并杀掉 `ibus-daemon` | 运行 `xime-switch xime`（或停 fcitx5、清 bus 文件后重启 `org.freedesktop.IBus.session.GNOME.service`） |
+| `xime --ibus` 报 `IBus 地址无法解析（...fcitx_random_string=...）: Invalid address`；`ibus engine xime` 卡 15 秒 `Set global engine failed: Timeout was reached` | 残留 `*-unix-0` 含 fcitx5 伪造地址，旧版优先看 `DISPLAY=:0` 误选；0.11.0 已修复 | 升到 ≥0.11.0；或 `rm -f ~/.config/ibus/bus/* && systemctl --user restart org.freedesktop.IBus.session.GNOME.service` |
+| `sh -c 'ibus-daemon ... &'` 后进程秒退且无报错，客户端报 `Can't connect to IBus.` | 手动后台启动未带 `-d`，父 shell 退出触发 `PR_SET_PDEATHSIG` | 用 `systemctl --user restart org.freedesktop.IBus.session.GNOME.service` 或 `ibus-daemon -drx --panel=disable` |
+| SSH 下 `ibus engine xime` 报 `Execute setxkbmap failed: Authorization required` 且返回 1 | 继承了 `DISPLAY=:0` 但缺 Xwayland 授权文件 | 设置 `XAUTHORITY=/run/user/$(id -u)/.mutter-Xwaylandauth.*`，或 `env -u DISPLAY ibus engine xime`（见 2.4） |
 | 有两个 `xime` 进程（`--dbus` + `--ibus`） | 之前的 `xime-setup` 把 `xime.service` enable 了；GNOME 不需要 Wayland 前端 | `systemctl --user disable --now xime.service`（`--ibus` 那份由 ibus 自己管） |
 | 候选窗位置偶尔不贴光标 | IBus 前端只应答 `SetCursorLocation`、不用它（位置由 gnome-shell 自己算） | 已知限制；要自绘定位得用支持 im-v2 的合成器（KDE / wlroots） |
 

@@ -108,6 +108,28 @@ systemd_ready() {
     [ -d "$dir/systemd" ]
 }
 
+# im-config 兼容：Ubuntu 26.10 的 im-config 1.1 改用 -r（查询）/ -w（写入），
+# 旧版用 -m / -n；直接对 1.1 调 -m 会报 unknown option。
+im_config_uses_rw() {
+    im-config -h 2>&1 | grep -q -- '-r '
+}
+
+im_config_query() {
+    if im_config_uses_rw; then
+        im-config -r 2>/dev/null || true
+    else
+        im-config -m 2>/dev/null || true
+    fi
+}
+
+im_config_set() {
+    if im_config_uses_rw; then
+        im-config -w "$1" >/dev/null 2>&1 || true
+    else
+        im-config -n "$1" >/dev/null 2>&1 || true
+    fi
+}
+
 unit_installed() {
     u=$1
     [ -f "/usr/lib/systemd/user/$u" ] || [ -f "${HOME}/.config/systemd/user/$u" ]
@@ -392,8 +414,86 @@ ensure_frontends() {
     fi
 }
 
+# 查 org.freedesktop.IBus（或任意总线名）当前持有者进程名；busctl 里可激活服务的
+# PID 列是 "-"，这类未运行的服务不算持有者。
+bus_owner() {
+    command -v busctl >/dev/null 2>&1 || return 0
+    busctl --user list 2>/dev/null |
+        awk -v n="$1" '$1 == n && $2 != "-" { print $3; exit }'
+}
+
+gnome_ibus_owner() {
+    bus_owner org.freedesktop.IBus
+}
+
+# 检测 GNOME 下 fcitx5 冲突；有冲突时打印告警并返回 0
+gnome_conflict_check() {
+    _owner=$(gnome_ibus_owner || true)
+    if [ "$_owner" = fcitx5 ]; then
+        say "  ⚠ 冲突：fcitx5 正在占用 org.freedesktop.IBus（会杀掉 ibus-daemon），xime --ibus 无法工作；请运行 xime-switch xime 切回 IBus + xime"
+        return 0
+    fi
+    if pgrep -x fcitx5 >/dev/null 2>&1; then
+        say "  ⚠ 检测到 fcitx5 正在运行；它与 GNOME 的 IBus 输入法互斥，建议运行 xime-switch xime 切回 IBus + xime"
+        return 0
+    fi
+    return 1
+}
+
+gnome_status() {
+    say "GNOME / IBus 诊断:"
+    _gowner=$(gnome_ibus_owner || true)
+    case "$_gowner" in
+        fcitx5)
+            say "  ⚠ 冲突：fcitx5 正在占用 org.freedesktop.IBus（会杀掉 ibus-daemon），xime --ibus 无法工作；请运行 xime-switch xime 切回 IBus + xime" ;;
+        ibus-daemon)
+            say "  org.freedesktop.IBus: ibus-daemon（正常）" ;;
+        "")
+            say "  org.freedesktop.IBus: 无人持有；ibus-daemon 未运行，建议运行 xime-switch xime 或 systemctl --user restart org.freedesktop.IBus.session.GNOME.service" ;;
+        *)
+            say "  org.freedesktop.IBus: 由 $_gowner 持有（不是 ibus-daemon）" ;;
+    esac
+    if systemd_ready; then
+        _ist=$(systemctl --user is-active org.freedesktop.IBus.session.GNOME.service 2>/dev/null || true)
+        say "  org.freedesktop.IBus.session.GNOME.service: ${_ist:-unknown}"
+    else
+        say "  org.freedesktop.IBus.session.GNOME.service: 无法查询（systemd 用户会话不可用）"
+    fi
+    if command -v im-config >/dev/null 2>&1; then
+        _im=$(im_config_query)
+        _imsum=$(printf '%s\n' "$_im" | grep -E 'IM framework|^[A-Za-z0-9._-]+$' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        [ -n "$_imsum" ] || _imsum=$(printf '%s' "$_im" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        case "$_im" in
+            *fcitx*)
+                say "  ⚠ im-config 当前模式含 fcitx（$_imsum）；建议执行 im-config -w ibus（旧版 im-config -n ibus），或 xime-switch xime" ;;
+            *)
+                say "  im-config: ${_imsum:-未设置（空输出）}" ;;
+        esac
+    else
+        say "  im-config: 未安装"
+    fi
+    _busdir="${XDG_CONFIG_HOME:-$HOME/.config}/ibus/bus"
+    if [ -d "$_busdir" ] && grep -l 'fcitx_random_string' "$_busdir"/* 2>/dev/null | grep -q .; then
+        say "  ⚠ $_busdir 中发现 fcitx_random_string 残留（fcitx5 劫持地址文件）；xime-switch xime 可清理"
+    else
+        say "  ibus bus 文件: 无 fcitx_random_string 残留"
+    fi
+    if command -v gsettings >/dev/null 2>&1; then
+        _src=$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null || true)
+        case "$_src" in
+            *"'xime'"*)
+                say "  输入源: 已包含 xime（$_src）" ;;
+            *)
+                say "  ⚠ 输入源未包含 xime（$_src）；请在 设置 → 键盘 → 输入源 添加，或运行 xime-switch xime" ;;
+        esac
+    else
+        say "  gsettings 不可用，跳过输入源检查"
+    fi
+}
+
 status() {
-    say "会话: ${XDG_CURRENT_DESKTOP:-未知}  类型: $(detect_desktop)"
+    kind=$(detect_desktop)
+    say "会话: ${XDG_CURRENT_DESKTOP:-未知}  类型: $kind"
     say "二进制: $BIN $([ -x $BIN ] && echo 存在 || echo 缺失)"
     if [ -f "$DESKTOP" ]; then
         say "桌面条目: $DESKTOP 存在（KDE 系统设置的虚拟键盘列表里会显示）"
@@ -405,12 +505,24 @@ status() {
     pgrep -x fcitx5 >/dev/null 2>&1 && procs="$procs fcitx5"
     say "运行中的输入法进程: ${procs:-无}"
     if command -v systemctl >/dev/null 2>&1 && systemd_ready; then
-        xst=$(systemctl --user is-enabled xime.service 2>/dev/null || echo 未安装)
+        xst=$(systemctl --user is-enabled xime.service 2>/dev/null || true)
+        [ -n "$xst" ] || xst=未安装
         fst=""
         for u in $(fcitx_units); do
-            fst="$fst $u=$(systemctl --user is-enabled "$u" 2>/dev/null || echo ?)"
+            _uen=$(systemctl --user is-enabled "$u" 2>/dev/null || true)
+            [ -n "$_uen" ] || _uen=?
+            fst="$fst $u=$_uen"
         done
-        say "systemd 用户单元: xime=$xst${fst:-  fcitx5=未安装}"
+        if [ -n "$fst" ]; then
+            say "systemd 用户单元: xime=$xst$fst"
+        elif command -v fcitx5 >/dev/null 2>&1; then
+            say "systemd 用户单元: xime=$xst  fcitx5=已装（无 systemd 单元）"
+        else
+            say "systemd 用户单元: xime=$xst  fcitx5=未安装"
+        fi
+    fi
+    if [ "$kind" = gnome ]; then
+        gnome_status
     fi
     if [ -f /etc/xdg/kwinrc ]; then
         say "kwinrc 默认值: $(grep -h '^InputMethod=' /etc/xdg/kwinrc 2>/dev/null || echo 未设置)"
@@ -492,7 +604,8 @@ case "$MODE" in
                 # component XML 随包安装，由 ibus-daemon 按需拉起 /usr/bin/xime --ibus。
                 say "检测到 GNOME：Mutter 不实现 zwp_input_method_v2，xime 走 --ibus 前端。"
                 say "  IBus 组件已随包安装到 /usr/share/ibus/component/xime.xml。"
-                say "  请执行 ibus restart（或重新登录），再到"
+                gnome_conflict_check || true
+                say "  请执行 xime-switch xime（或 ibus restart / 重新登录），再到"
                 say "  设置 → 键盘 → 输入源 → 添加 → 中文 → xime 拼音 启用；Super+Space 切换。" ;;
             *)
                 # 有 systemd 用户会话且包里带了单元：走和 fcitx5 一样的路

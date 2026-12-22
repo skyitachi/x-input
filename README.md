@@ -21,24 +21,26 @@
 
 ## 安装（推荐：直接下载 Release）
 
-到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.10.2）：
+到 [Releases](https://github.com/skyitachi/xime/releases) 下载最新版安装包（当前 v0.11.0）：
 
 ```sh
 # Debian / Ubuntu（x86_64 用 amd64 包；ARM64 机器下载 arm64 包）
-sudo apt install ./xime_0.10.2_amd64.deb
+sudo apt install ./xime_0.11.0_amd64.deb
 # ARM64（树莓派 / ARM 笔记本 / 服务器）
-# sudo apt install ./xime_0.10.2_arm64.deb
+# sudo apt install ./xime_0.11.0_arm64.deb
 
 # Arch / Omarchy 等（x86_64 / aarch64 各一份）
-sudo pacman -U ./xime-0.10.2-1-x86_64.pkg.tar.zst
-# ARM64: sudo pacman -U ./xime-0.10.2-1-aarch64.pkg.tar.zst
+sudo pacman -U ./xime-0.11.0-1-x86_64.pkg.tar.zst
+# ARM64: sudo pacman -U ./xime-0.11.0-1-aarch64.pkg.tar.zst
 
 xime-setup --status     # 查看接线结果与协议自检
 ```
 
 安装钩子会自动执行 `xime-setup --auto` 完成接线（KDE 写 `kwinrc`；有 systemd 用户会话则启用
 `xime.service`；都没有则写会话启动项）。GNOME 请按
-[`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md) 三步启用。
+[`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md) 三步启用；若系统此前装过 fcitx5，
+可用 `xime-switch xime` / `xime-switch fcitx5` 在 IBus + xime 与 fcitx5 之间一键切换，
+`xime-setup --status` 会显示 IBus/冲突诊断。
 
 **运行要求**：x86_64 或 ARM64（aarch64）Linux + Wayland 会话；deb 依赖 `libc6`、`libfontconfig1`、`libgcc-s1`，
 XWayland/X11 应用需要系统里有 `fcitx5-qt` / `fcitx5-gtk` 客户端模块（`xime-setup --auto` 会补装）。
