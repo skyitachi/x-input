@@ -40,10 +40,11 @@ xime-setup --status     # 查看接线结果与协议自检
 安装钩子会自动执行 `xime-setup --auto` 完成接线（KDE 写 `kwinrc`；有 systemd 用户会话则启用
 `xime.service`；都没有则写会话启动项）。首次安装会在图形会话中自动接管输入法并把原输入法
 快照写入 `~/.local/state/xime/prev-im.env`（升级只做无感刷新，不抢回已切走的 fcitx5）；
-卸载时按快照自动还原。GNOME 细节见
-[`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md)；也可用 `xime-switch xime` /
-`xime-switch fcitx5` 或在 `xime 设置` 的「输入法切换」页、桌面右键菜单、GNOME 顶栏 `zh`
-下拉菜单一键切换，`xime-setup --status` 显示 IBus/冲突诊断。
+卸载时按快照自动还原。GNOME 下与 fcitx5 的互切与冲突排查见
+[`docs/gnome-wayland-fcitx-switch.md`](docs/gnome-wayland-fcitx-switch.md)，安装与输入源
+配置见 [`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md)；也可用
+`xime-switch xime` / `xime-switch fcitx5` 或在 `xime 设置` 的「输入法切换」页、桌面右键菜单、
+GNOME 顶栏 `zh` 下拉菜单一键切换，`xime-setup --status` 显示 IBus/冲突诊断。
 
 **运行要求**：x86_64 或 ARM64（aarch64）Linux + Wayland 会话；deb 依赖 `libc6`、`libfontconfig1`、`libgcc-s1`，
 XWayland/X11 应用需要系统里有 `fcitx5-qt` / `fcitx5-gtk` 客户端模块（`xime-setup --auto` 会补装）。
@@ -156,6 +157,7 @@ IBus 候选窗的 `orientation` 必须上报 0（水平）；传 2（交给系�
 | [`docs/fcitx5-known-issues.md`](docs/fcitx5-known-issues.md) | fcitx5 自身的问题清单（与 xime 无关），含空预编辑丢更新的根因与补丁 |
 | [`docs/xime-association.md`](docs/xime-association.md) | 上屏后联想：搜狗的四层流水线与熵触发、`ngram.bin` 前向索引的复用、缺的 `val_str`/`assoc` 两张表 |
 | [`docs/ubuntu-xime-guide.md`](docs/ubuntu-xime-guide.md) | Ubuntu 26.10 / GNOME 51 三步启用：装包 → `ibus restart` → 加输入源，含 SSH 下 `IBUS_ADDRESS` 与排错表 |
+| [`docs/gnome-wayland-fcitx-switch.md`](docs/gnome-wayland-fcitx-switch.md) | GNOME Wayland 下在 xime（IBus）与 fcitx5 之间一键/手工切换、冲突根因、验证清单与排错 |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 参与方式：如何报告问题、提交 PR、补词与改数据的约定 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本变更记录 |
 | [`docs/internal/`](docs/internal/) | 历史施工计划与内部设计稿（AI 辅助产出，归档备查，非用户文档） |

@@ -49,8 +49,10 @@ The package hook runs `xime-setup --auto`: on KDE it writes `kwinrc`, on systems
 a systemd user session it enables `xime.service`, otherwise it adds a session startup
 entry. First install takes over in a graphical session and saves the previous input
 method to `~/.local/state/xime/prev-im.env`; upgrades only refresh without taking back a
-user-chosen fcitx5, and uninstall restores the snapshot automatically. On GNOME follow
-[docs/ubuntu-xime-guide.md](docs/ubuntu-xime-guide.md); you can also switch via
+user-chosen fcitx5, and uninstall restores the snapshot automatically. On GNOME, see
+[docs/gnome-wayland-fcitx-switch.md](docs/gnome-wayland-fcitx-switch.md) for switching
+between xime (IBus) and fcitx5 and for conflict troubleshooting; initial setup is covered
+in [docs/ubuntu-xime-guide.md](docs/ubuntu-xime-guide.md). You can also switch via
 `xime-switch xime` / `xime-switch fcitx5`, the `xime Settings` page, desktop actions, or
 the GNOME top-bar `zh` menu, and `xime-setup --status` reports IBus / conflict diagnostics.
 

@@ -212,6 +212,9 @@ ibus engine        # 切到中文后：xime；切到英文后：xkb:us::eng
 
 ## 如果系统此前装过 fcitx5（GNOME 冲突处理与切换）
 
+> 完整的一键/图形入口、切换机理、验证清单与排错见独立文档
+> [`gnome-wayland-fcitx-switch.md`](gnome-wayland-fcitx-switch.md)；本节保留最小上手步骤。
+
 GNOME 里 xime 走 IBus 前端，而 fcitx5 的 `ibusfrontend` 插件也会注册并抢占
 `org.freedesktop.IBus`、`org.freedesktop.IBus.Panel`、`org.freedesktop.portal.IBus`。
 一旦 fcitx5 起来，systemd 托管的 `org.freedesktop.IBus.session.GNOME.service`
