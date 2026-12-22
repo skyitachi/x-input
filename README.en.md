@@ -24,6 +24,10 @@ and starts typing Chinese right after installing a single package.
 - **Candidate window** — Slint software renderer with MSIME-style card / vertical /
   grid layouts and themes; color emoji and English word completion included.
 - **Hot reload** — `[apps]` rules, layout and theme changes apply without restarting.
+- **Zero-command install & one-click switching** — the first install takes over the session and
+  snapshots the previous input method (upgrades never steal back a user-chosen fcitx5); uninstall
+  restores it automatically. Switch between xime and fcitx5 from the `xime Settings` page, the
+  desktop context menu, or the GNOME top-bar `zh` menu.
 
 ## Install (prebuilt packages)
 
@@ -43,9 +47,12 @@ xime-setup --status     # check wiring and protocol self-test
 
 The package hook runs `xime-setup --auto`: on KDE it writes `kwinrc`, on systems with
 a systemd user session it enables `xime.service`, otherwise it adds a session startup
-entry. On GNOME follow [docs/ubuntu-xime-guide.md](docs/ubuntu-xime-guide.md); if fcitx5
-was previously installed, `xime-switch xime` / `xime-switch fcitx5` toggles between
-IBus + xime and fcitx5, and `xime-setup --status` reports IBus / conflict diagnostics.
+entry. First install takes over in a graphical session and saves the previous input
+method to `~/.local/state/xime/prev-im.env`; upgrades only refresh without taking back a
+user-chosen fcitx5, and uninstall restores the snapshot automatically. On GNOME follow
+[docs/ubuntu-xime-guide.md](docs/ubuntu-xime-guide.md); you can also switch via
+`xime-switch xime` / `xime-switch fcitx5`, the `xime Settings` page, desktop actions, or
+the GNOME top-bar `zh` menu, and `xime-setup --status` reports IBus / conflict diagnostics.
 
 **Requirements**: x86_64 or ARM64 (aarch64) Linux with a Wayland session. The deb depends on `libc6`,
 `libfontconfig1`, `libgcc-s1`. XWayland/X11 apps additionally need the `fcitx5-qt` /
@@ -59,7 +66,7 @@ An input method sits in the desktop session's input path, so know your way out f
 
 ```sh
 xime-switch fcitx5      # temporarily switch back to fcitx5 (or: xime-compat stop)
-sudo apt remove xime    # Arch: sudo pacman -R xime; postrm reverts the KWin default
+sudo apt remove xime    # Arch: sudo pacman -R xime; removal restores the previous input method
 ```
 
 If the desktop still points at xime after removal:

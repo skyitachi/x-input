@@ -1,3 +1,38 @@
 #!/bin/sh
 set -e
+
+# 解析目标桌面用户：sudo 终端、图形软件中心（pkexec/PackageKit）或 loginctl 图形会话。
+xime_target_user() {
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        printf '%s\n' "$SUDO_USER"
+        return 0
+    fi
+    if [ -n "${PKEXEC_UID:-}" ] && [ "$PKEXEC_UID" != "0" ]; then
+        _u=$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || true)
+        if [ -n "$_u" ]; then
+            printf '%s\n' "$_u"
+            return 0
+        fi
+    fi
+    if command -v loginctl >/dev/null 2>&1; then
+        _u=$(loginctl list-sessions --no-legend 2>/dev/null | awk '$4 != "-" && $2 >= 1000 && $3 != "root" { print $3; exit }' || true)
+        if [ -n "$_u" ]; then
+            printf '%s\n' "$_u"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# 卸载前还原安装前记录的输入法状态（必须在 prerm 做：postrm 时
+# /usr/bin/xime-setup 与 /usr/bin/xime-switch 已被删除）。
+# upgrade 时绝不触发还原。
+if [ "$1" = "remove" ]; then
+    if [ -x /usr/bin/xime-setup ]; then
+        _user=$(xime_target_user || true)
+        if [ -n "$_user" ]; then
+            su -s /bin/sh "$_user" -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus; /usr/bin/xime-setup --restore-prev --quiet || true' || true
+        fi
+    fi
+fi
 exit 0

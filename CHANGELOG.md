@@ -6,7 +6,9 @@
 ## [0.11.0] - 2026-12-22
 
 ### 新增
-- GNOME Wayland 下 `xime-switch xime` / `xime-switch fcitx5` 支持：停用/切换 fcitx5、清理残留 IBus 地址文件、重启 `org.freedesktop.IBus.session.GNOME.service`（无 systemd 时回退到带 `-d` 的 `ibus-daemon`）、按需切换 `im-config` 并管理 fcitx5 自启项。
+- GNOME Wayland 下 `xime-switch xime` / `xime-switch fcitx5` 支持：停用/切换 fcitx5、清理残留 IBus 地址文件、重启 `org.freedesktop.IBus.session.GNOME.service`（无 systemd 时回退到带 `-d` 的 `ibus-daemon`）、按需切换 `im-config` 并管理 fcitx5 自启项；切回 xime 时同步写入置顶 `('ibus','xime')` 的 `mru-sources` 并自动激活 `xime` 引擎，无需手工 `ibus engine xime`。SSH 下会自动从 `systemctl --user show-environment` 补齐 `WAYLAND_DISPLAY`/`DISPLAY`/`XAUTHORITY`，并兼容 `im-config 1.1` 的 `-r`/`-w` 与旧版 `-m`/`-n`。
+- **零命令首次安装接管与卸载还原**：`postinst` 首次安装自动执行 `xime-setup --auto --first-install`，先在 `~/.local/state/xime/prev-im.env` 记录原输入法快照（幂等不覆盖），再自动调用 `xime-switch xime` 接管；升级走 `--upgrade`，只刷新缓存/重启 IBus（若用户已主动切到 fcitx5 则保持不动）；卸载时 `prerm` 执行 `--restore-prev` 按快照还原原输入法（fcitx5 自启项、`im-config`、GNOME 输入源、KDE `kwinrc` 等），无头 SSH/容器环境静默跳过，绝不让 apt 失败。Arch 的 `xime.install` 同步增加 `post_upgrade` 与 `pre_remove` 还原。
+- **GUI 一键切换输入法**：`xime 设置` 新增第一分组「输入法切换」，实时显示当前输入法（标注 fcitx5 是否已安装）并提供「切换到 xime」「切回 fcitx5」按钮，执行结果回显在底部状态栏并自动刷新；`xime-settings.desktop` 增加桌面右键菜单 Actions；GNOME 顶栏 `zh` 下拉菜单注册 `IBusProperty`（`xime 设置…`，以及系统装有 fcitx5 时的 `切换到 fcitx5`），点击异步执行不阻塞 D-Bus。
 - `xime-setup --status` 新增 GNOME / IBus 专属诊断：显示 `org.freedesktop.IBus` 持有者、`org.freedesktop.IBus.session.GNOME.service` 状态，检查 fcitx5 劫持、`im-config`、`fcitx_random_string` 残留与输入源中的 `xime`；`--auto` 在 GNOME 下提示冲突。
 
 ### 修复

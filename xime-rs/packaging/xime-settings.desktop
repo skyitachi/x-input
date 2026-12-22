@@ -23,3 +23,14 @@ Keywords=xime;ime;input;settings;输入法;设置;候选窗;快捷键;
 StartupWMClass=xime-settings
 StartupNotify=true
 X-KDE-StartupNotify=true
+Actions=SwitchXime;SwitchFcitx5;
+
+[Desktop Action SwitchXime]
+Name=Switch to xime
+Name[zh_CN]=切换到 xime
+Exec=/usr/bin/xime-switch xime
+
+[Desktop Action SwitchFcitx5]
+Name=Switch to fcitx5
+Name[zh_CN]=切换到 fcitx5
+Exec=/usr/bin/xime-switch fcitx5

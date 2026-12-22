@@ -31,7 +31,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -82,6 +84,146 @@ fn attr_list() -> ZVariant<'static> {
     ))
 }
 
+/// `IBusPropList`：`(s "IBusPropList", a{sv} {}, av props)`
+fn ibus_prop_list(props: Vec<ZVariant<'static>>) -> ZVariant<'static> {
+    ZVariant::new((
+        "IBusPropList",
+        HashMap::<String, ZVariant<'static>>::new(),
+        props,
+    ))
+}
+
+/// `IBusProperty`（字段顺序对应上游 `ibus/src/ibusproperty.c` 的 serialize）：
+/// `(s type, a{sv} attrs, s key, u prop_type, v label, s icon, v tooltip,
+///   b sensitive, b visible, u state, v subprops, v symbol)`
+fn ibus_property(key: &str, label: &str, tooltip: &str) -> ZVariant<'static> {
+    ZVariant::new((
+        "IBusProperty",
+        HashMap::<String, ZVariant<'static>>::new(),
+        key.to_string(),
+        0u32,
+        ibus_text(label),
+        String::new(),
+        ibus_text(tooltip),
+        true,
+        true,
+        0u32,
+        ibus_prop_list(Vec::new()),
+        ibus_text(""),
+    ))
+}
+
+/// 引擎属性列表：GNOME 顶栏 `zh` 下拉菜单里的操作项。
+fn build_engine_properties(has_fcitx5: bool) -> ZVariant<'static> {
+    let mut props = vec![ibus_property(
+        "xime.settings",
+        "xime 设置…",
+        "打开 xime 设置窗口",
+    )];
+    if has_fcitx5 {
+        props.push(ibus_property(
+            "xime.switch.fcitx5",
+            "切换到 fcitx5",
+            "停用 xime 并切换回 fcitx5",
+        ));
+    }
+    ibus_prop_list(props)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// 系统是否安装了 fcitx5（决定顶栏菜单是否显示「切换到 fcitx5」）。
+pub(crate) fn fcitx5_installed() -> bool {
+    for p in ["/usr/bin/fcitx5", "/usr/local/bin/fcitx5"] {
+        if is_executable_file(Path::new(p)) {
+            return true;
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if is_executable_file(&dir.join("fcitx5")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn xime_bin_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if is_executable_file(&exe) {
+            return exe;
+        }
+    }
+    PathBuf::from("/usr/bin/xime")
+}
+
+fn xime_switch_bin_path() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("xime-switch");
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    for p in ["/usr/bin/xime-switch", "/usr/local/bin/xime-switch"] {
+        let p = PathBuf::from(p);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("xime-switch");
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 拉起一个与当前进程不同 cgroup 的后台进程。
+///
+/// `xime --ibus` 运行在 `org.freedesktop.IBus.session.GNOME.service` 的 cgroup 里，
+/// 直接 spawn 的 `xime-switch fcitx5` 会继承同一 cgroup，随后它 `systemctl stop`
+/// IBus 单元时会被 systemd 连带杀掉。优先用 `systemd-run --user` 放进独立瞬态
+/// 单元；`KillMode=process` 保证瞬态单元的主脚本退出后不会清理它拉起的
+/// `fcitx5 -d` 后台进程。`systemd-run` 不可用或执行失败时回退直接 spawn。
+fn spawn_detached_outside_cgroup(program: &Path, args: &[&str]) -> std::io::Result<()> {
+    let via_systemd_run = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--collect",
+            "--no-block",
+            "--quiet",
+            "--property=KillMode=process",
+            "--",
+        ])
+        .arg(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if matches!(via_systemd_run, Ok(status) if status.success()) {
+        return Ok(());
+    }
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
 /// `IBusText`：`(s "IBusText", a{sv} {}, s 文本, v 属性表)`
 fn ibus_text(text: &str) -> ZVariant<'static> {
     ZVariant::new((
@@ -123,6 +265,8 @@ struct IbusEngine {
     /// `[apps]` 规则。IBus 协议本身不带应用名，靠 `app_name` 从别处取
     /// （GNOME 上是 Shell 扩展推送），取到之后按这套规则定首次默认值。
     apps: Vec<crate::config::AppRule>,
+    /// 是否已经成功发过 RegisterProperties（focus_in 时兜底补发一次）。
+    props_sent: AtomicBool,
 }
 
 impl IbusEngine {
@@ -132,6 +276,7 @@ impl IbusEngine {
         IbusEngine {
             path,
             global,
+            props_sent: AtomicBool::new(false),
             inner: Mutex::new(CtxInner {
                 engine,
                 en: en::EnEngine::new(),
@@ -189,6 +334,14 @@ impl IbusEngine {
         Ok(())
     }
 
+    async fn send_engine_properties(&self, conn: &Connection) -> zbus::Result<()> {
+        let emitter = SignalEmitter::new(conn, self.path.as_str())?;
+        let props = build_engine_properties(fcitx5_installed());
+        IbusEngine::register_properties(&emitter, props).await?;
+        self.props_sent.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// 翻页：IBus 既可能在 ProcessKeyEvent 里送 `-`/`=`，也可能直接调
     /// PageUp/PageDown 方法（面板上的箭头就会走这条），两边都要认。
     async fn flip_page(&self, conn: &Connection, forward: bool) -> zbus::Result<()> {
@@ -239,6 +392,13 @@ impl IbusEngine {
         emitter: &SignalEmitter<'_>,
         table: ZVariant<'_>,
         visible: bool,
+    ) -> zbus::Result<()>;
+
+    /// 注册引擎属性列表（GNOME 顶栏 zh 菜单的操作项）。
+    #[zbus(signal)]
+    async fn register_properties(
+        emitter: &SignalEmitter<'_>,
+        props: ZVariant<'_>,
     ) -> zbus::Result<()>;
 
     // ---- 方法 ----
@@ -293,8 +453,13 @@ impl IbusEngine {
         Ok(out.consumed)
     }
 
-    async fn focus_in(&self) -> zbus::fdo::Result<()> {
+    async fn focus_in(&self, #[zbus(connection)] conn: &Connection) -> zbus::fdo::Result<()> {
         self.global.log("FocusIn");
+        if !self.props_sent.load(Ordering::Acquire) {
+            if let Err(e) = self.send_engine_properties(conn).await {
+                self.global.log(&format!("发送属性列表失败: {e}"));
+            }
+        }
         // IBus 协议不带应用名，但 GNOME 的 Shell 扩展会把焦点应用推到
         // org.xime.Focus。聚焦时解析一次，套用与 fcitx5 / Wayland 前端完全
         // 一致的顺序：记忆 > [apps] 规则 > 全局。拿不到就清掉覆盖跟随全局。
@@ -335,8 +500,11 @@ impl IbusEngine {
         Ok(())
     }
 
-    async fn enable(&self) -> zbus::fdo::Result<()> {
+    async fn enable(&self, #[zbus(connection)] conn: &Connection) -> zbus::fdo::Result<()> {
         self.global.log("Enable");
+        if let Err(e) = self.send_engine_properties(conn).await {
+            self.global.log(&format!("发送属性列表失败: {e}"));
+        }
         Ok(())
     }
 
@@ -388,7 +556,28 @@ impl IbusEngine {
         Ok(())
     }
 
-    async fn property_activate(&self, _name: &str, _state: u32) -> zbus::fdo::Result<()> {
+    async fn property_activate(&self, name: &str, _state: u32) -> zbus::fdo::Result<()> {
+        match name {
+            "xime.settings" => {
+                let bin = xime_bin_path();
+                match spawn_detached_outside_cgroup(&bin, &["--settings"]) {
+                    Ok(_) => self.global.log("顶栏菜单：拉起设置窗口"),
+                    Err(e) => self
+                        .global
+                        .log(&format!("拉起设置窗口失败（{}）: {e}", bin.display())),
+                }
+            }
+            "xime.switch.fcitx5" => match xime_switch_bin_path() {
+                Some(bin) => match spawn_detached_outside_cgroup(&bin, &["fcitx5"]) {
+                    Ok(_) => self.global.log("顶栏菜单：切换到 fcitx5"),
+                    Err(e) => self
+                        .global
+                        .log(&format!("切换到 fcitx5 失败（{}）: {e}", bin.display())),
+                },
+                None => self.global.log("找不到 xime-switch，无法切换到 fcitx5"),
+            },
+            other => self.global.log(&format!("未处理的属性操作: {other}")),
+        }
         Ok(())
     }
 
@@ -619,10 +808,7 @@ const FCITX_HIJACK_HINT: &str = "检测到 fcitx5 正在接管 IBus（org.freede
 
 /// 兜底：目录里挑一个 daemon 还在跑、非 fcitx5 伪造、zbus 可解析、且修改时间最新的
 /// 地址文件。返回 `(可用地址, 是否见到存活的 fcitx5 劫持文件)`。
-fn newest_live_address(
-    dir: &Path,
-    is_pid_alive: &dyn Fn(u32) -> bool,
-) -> (Option<String>, bool) {
+fn newest_live_address(dir: &Path, is_pid_alive: &dyn Fn(u32) -> bool) -> (Option<String>, bool) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return (None, false),
@@ -910,7 +1096,9 @@ mod tests {
         assert!(err.contains("xime-switch xime"), "unexpected error: {err}");
 
         let err_env = resolve_address_from(
-            Some("unix:path=/run/user/1000/bus,fcitx_random_string=9d7f657a1abb4ee8aa76d99aa34f47ac"),
+            Some(
+                "unix:path=/run/user/1000/bus,fcitx_random_string=9d7f657a1abb4ee8aa76d99aa34f47ac",
+            ),
             None,
             &dir,
             Some(mid),
@@ -949,11 +1137,7 @@ mod tests {
         );
 
         let f = dir.join("env-address-file");
-        std::fs::write(
-            &f,
-            format!("IBUS_ADDRESS={bad}\nIBUS_DAEMON_PID=12345\n"),
-        )
-        .unwrap();
+        std::fs::write(&f, format!("IBUS_ADDRESS={bad}\nIBUS_DAEMON_PID=12345\n")).unwrap();
         let err2 = resolve_address_from(
             None,
             Some(f.to_str().unwrap()),
@@ -965,5 +1149,86 @@ mod tests {
         .expect_err("invalid env address file must be skipped");
         assert!(err2.contains("找不到活着"), "unexpected error: {err2}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prop_list_serializes_settings_and_optional_fcitx5() {
+        use zbus::OwnedVariant;
+        type Text = (String, HashMap<String, OwnedVariant>, String, OwnedVariant);
+        type PropList = (String, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
+        type Prop = (
+            String,
+            HashMap<String, OwnedVariant>,
+            String,
+            u32,
+            OwnedVariant,
+            String,
+            OwnedVariant,
+            bool,
+            bool,
+            u32,
+            OwnedVariant,
+            OwnedVariant,
+        );
+        let downcast_text = |ov: OwnedVariant| -> Text {
+            ZVariant::from(ov)
+                .downcast()
+                .expect("IBusText 结构必须与 ibus text 序列化签名一致")
+        };
+        let check_prop = |ov: OwnedVariant, key: &str, label: &str, tip: &str| {
+            let p: Prop = ZVariant::from(ov)
+                .downcast()
+                .expect("IBusProperty 结构必须与 ibusproperty.c 的序列化签名一致");
+            assert_eq!(p.0, "IBusProperty");
+            assert_eq!(p.2, key);
+            assert_eq!(p.3, 0, "IBUS_PROP_TYPE_NORMAL");
+            let lbl = downcast_text(p.4);
+            assert_eq!(lbl.0, "IBusText");
+            assert_eq!(lbl.2, label);
+            assert_eq!(p.5, "");
+            let tip_t = downcast_text(p.6);
+            assert_eq!(tip_t.0, "IBusText");
+            assert_eq!(tip_t.2, tip);
+            assert!(p.7 && p.8, "sensitive/visible 必须为 true");
+            assert_eq!(p.9, 0);
+            let sub: PropList = ZVariant::from(p.10)
+                .downcast()
+                .expect("subprops 应为 IBusPropList");
+            assert_eq!(sub.0, "IBusPropList");
+            assert!(sub.2.is_empty());
+            let sym = downcast_text(p.11);
+            assert_eq!(sym.0, "IBusText");
+            assert_eq!(sym.2, "");
+        };
+
+        let without: PropList = build_engine_properties(false)
+            .downcast()
+            .expect("顶层应为 IBusPropList");
+        assert_eq!(without.0, "IBusPropList");
+        assert_eq!(without.2.len(), 1);
+        check_prop(
+            without.2.into_iter().next().unwrap(),
+            "xime.settings",
+            "xime 设置…",
+            "打开 xime 设置窗口",
+        );
+
+        let with: PropList = build_engine_properties(true)
+            .downcast()
+            .expect("顶层应为 IBusPropList");
+        assert_eq!(with.2.len(), 2);
+        let mut it = with.2.into_iter();
+        check_prop(
+            it.next().unwrap(),
+            "xime.settings",
+            "xime 设置…",
+            "打开 xime 设置窗口",
+        );
+        check_prop(
+            it.next().unwrap(),
+            "xime.switch.fcitx5",
+            "切换到 fcitx5",
+            "停用 xime 并切换回 fcitx5",
+        );
     }
 }

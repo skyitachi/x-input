@@ -645,8 +645,8 @@ impl Win {
                         push_model(ui, ctl.model());
                         return Ok(true);
                     }
-                    // Ctrl+1/2/3 切页：纯键盘操作与 ydotool 验收用。
-                    if self.ctrl && matches!(key, 2..=4) {
+                    // Ctrl+1/2/3/4 切页：纯键盘操作与 ydotool 验收用。
+                    if self.ctrl && matches!(key, 2..=5) {
                         if ui.get_picker_open() {
                             self.cmds.borrow_mut().push(Cmd::PickerClose);
                         }

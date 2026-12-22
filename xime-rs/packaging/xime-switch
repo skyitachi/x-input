@@ -277,8 +277,12 @@ start_fcitx5() {
         say "  fcitx5 已启动（systemd 用户单元 $started，登录自启）"
     elif ! running fcitx5; then
         if [ -x "$FCITX" ]; then
-            fcitx5 -d >/dev/null 2>&1 || true
-            say "  fcitx5 已启动（daemon 模式）"
+            if have systemd-run && systemd_ready && systemd-run --user --collect --no-block --quiet --property=KillMode=process -- "$FCITX" >/dev/null 2>&1; then
+                say "  fcitx5 已启动（systemd-run 瞬态服务，KillMode=process）"
+            else
+                "$FCITX" -d >/dev/null 2>&1 || fcitx5 -d >/dev/null 2>&1 || true
+                say "  fcitx5 已启动（daemon 模式）"
+            fi
         else
             say "  未找到 fcitx5，没法切过去（pacman -S fcitx5）"
             return 1

@@ -73,11 +73,15 @@ sudo apt install ./dist/xime_<ver>_amd64.deb
 | `/usr/share/ibus/component/xime.xml` | **GNOME 靠它发现引擎**（`org.freedesktop.IBus.Xime` / engine `xime`） |
 | `/usr/lib/systemd/user/xime.service` | 用户单元（`WantedBy=graphical-session.target`） |
 | `/etc/xdg/autostart/xime.desktop` | 会话自启，带 `NotShowIn=KDE;GNOME` |
+| `/usr/share/applications/xime-settings.desktop` | `xime 设置` 入口，带「切换到 xime / 切换到 fcitx5」桌面右键 Actions |
 | `/usr/share/doc/xime/config.ini.example` | 候选窗外观样例 |
 
-`postinst` 只做两件事：写 `/etc/xdg/kwinrc` 的系统默认值（GNOME 无影响），
-以及以 `$SUDO_USER` 身份跑 `xime-setup --auto`。后者在 GNOME 分支**只打印提示、
-不改任何用户配置**——所以装完不会自动加输入源，第 3 步必须手做。
+`postinst` 在安装时会写 `/etc/xdg/kwinrc` 系统默认值，并以 `$SUDO_USER` 身份运行
+`xime-setup --auto --first-install --quiet`（升级时改为 `--auto --upgrade --quiet`）。
+首次安装会先把原输入法快照写入 `~/.local/state/xime/prev-im.env`（幂等不覆盖），
+再在可连通的图形会话中自动调用 `xime-switch xime` 接管输入法；无头 SSH / 容器 /
+沙箱环境会自动跳过热切换，不会让 `apt install` 失败。升级只做无感刷新，若用户已
+主动切到 `fcitx5` 则保持原状；卸载时 `prerm` 会按快照自动还原（见下文）。
 
 ### 1.4 自检
 
@@ -299,6 +303,62 @@ busctl --user list | grep -E 'Fcitx|IBus'          # Fcitx5 与 freedesktop.IBus
 > `im-config -r`、写入用 `im-config -w <name>`；旧版（≤ 1.0）使用 `im-config -m` /
 > `im-config -n <name>`。直接对 1.1 执行 `-m` 会报 `im-config: E: unknown option: -m`。
 > `xime-switch` 与 `xime-setup` 已自动探测帮助信息并兼容两套参数。
+
+---
+
+## 零命令安装即用、一键切回原输入法（0.11.0+）
+
+### 首次安装自动接管与快照
+
+`sudo apt install ./xime_0.11.0_amd64.deb` 或 `sudo pacman -U ...` 后：
+
+1. `xime-setup --auto --first-install` 先把原输入法状态写入
+   `~/.local/state/xime/prev-im.env`（`PREV_DESKTOP`、`PREV_IM`、`PREV_GNOME_SOURCES`、
+   `PREV_GNOME_MRU`、`PREV_KWIN_IM`、`PREV_IM_CONFIG`，重复安装/升级绝不覆盖）；
+2. 完成原有接线（KDE `/etc/xdg/kwinrc`、systemd 用户单元 / wlroots 自启项）；
+3. 若当前图形会话可连通，自动调用 `xime-switch xime`：GNOME 下停 `fcitx5`、
+   备份停用其自启项、切换 `im-config`、清理残留 bus 文件、写入保留原布局的
+   `sources` 与置顶 `('ibus', 'xime')` 的 `mru-sources`、重启
+   `org.freedesktop.IBus.session.GNOME.service` 并自动激活 `xime`；KDE 写入用户
+   `~/.config/kwinrc` 并通知 KWin 热加载。
+
+升级时走 `--auto --upgrade`：GNOME 下若当前是 `ibus-daemon` 就刷新 `ibus write-cache`
+并重启 IBus 服务（避免旧 deleted inode 残留）；若当前是 `fcitx5` 则保持原状，
+**绝不抢回**用户主动切走的 fcitx5。手动命令：
+
+```sh
+xime-setup --auto --first-install     # 首次安装/手动接管（幂等，不覆盖已有快照）
+xime-setup --auto --upgrade           # 升级无感刷新
+xime-setup --restore-prev             # 按快照还原原输入法
+```
+
+### 卸载自动还原
+
+卸载时 `prerm` 会在删除 `/usr/bin/xime-setup`、`/usr/bin/xime-switch` 之前以
+`$SUDO_USER` 身份执行 `xime-setup --restore-prev --quiet || true`（仅 `remove`，
+升级不触发）：停用并停止 `xime.service`、删除用户级
+`~/.local/share/dbus-1/services/org.fcitx.Fcitx5.service`，然后：
+
+- 原输入法是 `fcitx5`：有图形会话就调用 `xime-switch fcitx5` 恢复 fcitx5 自启项、
+  `im-config` 与进程；无图形/无头环境至少手动恢复自启项、`im-config` 与 KDE
+  `kwinrc`；GNOME 下移除 `sources` / `mru-sources` 中的 `('ibus', 'xime')`；
+- 原输入法不是 `fcitx5`：GNOME 下清理输入源中的 xime（优先还原快照）并重启活跃的
+  IBus 服务；KDE 下若 `InputMethod` 仍指向 xime 则按快照还原/清空并 `--notify`。
+
+全过程容错 `|| true`，无头 SSH / 容器 / 沙箱下静默跳过，不会阻断 `apt remove`。
+
+### GUI 一键切换（设置页 / 桌面右键 / GNOME 顶栏菜单）
+
+- **`xime 设置`**：第一分组「输入法切换」实时显示「当前输入法」（含系统是否已安装
+  fcitx5），下方两个按钮「切换到 xime」「切回 fcitx5」；点击后执行
+  `xime-switch xime|fcitx5`，结果显示在底部状态栏（成功绿字 / 失败红字），并自动
+  刷新当前输入法状态。快捷键 `Ctrl+1/2/3/4` 可在四个分组间切换。
+- **桌面右键菜单**：`xime-settings.desktop` 增加了 `Actions=SwitchXime;SwitchFcitx5;`，
+  在支持桌面 Actions 的启动器/文件管理器里可右键选择「切换到 xime」/「切换到 fcitx5」。
+- **GNOME 顶栏 `zh` 菜单**：`xime --ibus` 引擎会向 `gnome-shell` 注册
+  `IBusProperty` 列表——「xime 设置…」（打开 `xime --settings`）以及系统已安装
+  fcitx5 时的「切换到 fcitx5」（调用 `xime-switch fcitx5`）。点击操作以异步子进程
+  执行，不阻塞 IBus 的 D-Bus 回调。
 
 ---
 

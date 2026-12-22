@@ -35,7 +35,8 @@ pub mod view;
 pub mod view_slint;
 pub mod window;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use form::{Action, Diag, FormModel, Status};
 use model::SettingsDoc;
@@ -111,6 +112,35 @@ impl App {
         self.model.refresh_visibility();
         self.model.status = status;
     }
+
+    fn switch_im(&self, target: &str) -> (String, bool) {
+        let Some(sw) = find_xime_switch() else {
+            return ("未找到 xime-switch，无法切换输入法".to_string(), false);
+        };
+        let out = match Command::new(&sw).arg(target).stdin(Stdio::null()).output() {
+            Ok(o) => o,
+            Err(e) => return (format!("执行 {} {target} 失败：{e}", sw.display()), false),
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            let last = stdout.lines().rev().map(str::trim).find(|l| !l.is_empty());
+            let text = match last {
+                Some(line) => format!("已切换到 {target}：{line}"),
+                None => format!("已切换到 {target}"),
+            };
+            (text, true)
+        } else {
+            let detail = stderr
+                .lines()
+                .rev()
+                .chain(stdout.lines().rev())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("未知错误");
+            (format!("切换到 {target} 失败：{detail}"), false)
+        }
+    }
 }
 
 impl Controller for App {
@@ -145,6 +175,8 @@ impl Controller for App {
                         crate::app_mode::clear();
                         ("已清空记住的状态".to_string(), true)
                     }
+                    "action.switch-xime" => self.switch_im("xime"),
+                    "action.switch-fcitx5" => self.switch_im("fcitx5"),
                     other => (format!("未知操作：{other}"), false),
                 };
                 self.refresh(Some(Status { text, ok }));
@@ -189,6 +221,116 @@ impl Controller for App {
     }
 }
 
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// 找 `xime-switch`：优先与当前可执行文件同目录（解包装/开发态），
+/// 再查系统目录与 PATH。
+fn find_xime_switch() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("xime-switch");
+            if is_executable(&p) {
+                return Some(p);
+            }
+        }
+    }
+    for p in ["/usr/bin/xime-switch", "/usr/local/bin/xime-switch"] {
+        let p = PathBuf::from(p);
+        if is_executable(&p) {
+            return Some(p);
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("xime-switch");
+            if is_executable(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn command_output(prog: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+/// 从 `busctl --user list` 文本里取 `org.freedesktop.IBus` 的持有者进程名。
+/// PID 列为 `-` 的 activatable 服务不算持有者。
+fn gnome_ibus_owner_from_busctl(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 3 && cols[0] == "org.freedesktop.IBus" && cols[1] != "-" {
+            return Some(cols[2].to_string());
+        }
+    }
+    None
+}
+
+fn process_running(name: &str) -> bool {
+    Command::new("pgrep")
+        .args(["-x", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn detect_gnome_active_im(busctl_output: &str) -> String {
+    match gnome_ibus_owner_from_busctl(busctl_output).as_deref() {
+        Some("ibus-daemon") => {
+            let engine = command_output("ibus", &["engine"]).unwrap_or_default();
+            if engine.to_ascii_lowercase().contains("xime") {
+                "xime（IBus）".to_string()
+            } else {
+                "IBus（未选 xime）".to_string()
+            }
+        }
+        Some("fcitx5") => "fcitx5".to_string(),
+        Some(other) => other.to_string(),
+        None => "未检测到运行中的输入法".to_string(),
+    }
+}
+
+/// 检测当前输入法：GNOME 看 org.freedesktop.IBus 持有者/当前引擎；
+/// KDE / wlroots / 其他看运行中的 xime / fcitx5 进程。
+pub(crate) fn detect_active_im() -> String {
+    let base = match theme::Desk::detect() {
+        theme::Desk::Gnome => {
+            let busctl = command_output("busctl", &["--user", "list"]).unwrap_or_default();
+            detect_gnome_active_im(&busctl)
+        }
+        _ => match (process_running("xime"), process_running("fcitx5")) {
+            (true, true) => "xime + fcitx5".to_string(),
+            (true, false) => "xime".to_string(),
+            (false, true) => "fcitx5".to_string(),
+            (false, false) => "未检测到运行中的输入法".to_string(),
+        },
+    };
+    let fcitx = if crate::ibus::fcitx5_installed() {
+        "已安装"
+    } else {
+        "未安装"
+    };
+    format!("{base}；fcitx5 {fcitx}")
+}
+
 /// 采集诊断值。这些是运行时状态（版本、焦点应用、组件安装情况），
 /// 不算配置，所以不进 `Settings`，每次打开面板现算。
 fn collect_diag(doc: &SettingsDoc) -> Diag {
@@ -220,6 +362,7 @@ fn collect_diag(doc: &SettingsDoc) -> Diag {
         hooks: crate::app_hooks::status(),
         config: doc.path().display().to_string(),
         memory,
+        active_im: detect_active_im(),
     }
 }
 
@@ -400,5 +543,39 @@ mod tests {
             coerce(&doc, model::id::APPS, "").unwrap(),
             model::Value::Table(vec![])
         );
+    }
+
+    #[test]
+    fn gnome_ibus_owner_ignores_activatable_and_parses_owner() {
+        let text = "\
+org.fcitx.Fcitx5   - - - (activatable) - -
+org.freedesktop.IBus 12345 ibus-daemon skyitachi :1.4 user@1000.service - -
+";
+        assert_eq!(
+            gnome_ibus_owner_from_busctl(text).as_deref(),
+            Some("ibus-daemon")
+        );
+        assert_eq!(
+            gnome_ibus_owner_from_busctl("org.freedesktop.IBus - - - (activatable) - -"),
+            None
+        );
+    }
+
+    #[test]
+    fn switch_actions_are_declared_in_schema() {
+        let actions: Vec<&str> = schema::GROUPS
+            .iter()
+            .flat_map(|g| g.actions.iter().map(|a| a.id))
+            .collect();
+        assert!(actions.contains(&"action.switch-xime"));
+        assert!(actions.contains(&"action.switch-fcitx5"));
+        let im_group = schema::GROUPS
+            .iter()
+            .find(|g| g.id == "im")
+            .expect("应有独立输入法切换分组");
+        assert!(im_group
+            .fields
+            .iter()
+            .any(|f| f.id == model::id::DIAG_ACTIVE_IM && f.label == "当前输入法"));
     }
 }

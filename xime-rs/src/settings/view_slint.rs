@@ -172,6 +172,7 @@ pub(crate) fn push_tokens(ui: &SettingsWindow, t: &Tokens) {
     g.set_accent_text(to_slint_color(t.accent_text));
     g.set_accent_hover(to_slint_color(t.accent_hover));
     g.set_danger(to_slint_color(t.danger));
+    g.set_success(to_slint_color(t.success));
     g.set_track(to_slint_color(t.track));
     g.set_hover(to_slint_color(t.hover));
     let m = t.metrics;
@@ -1061,7 +1062,9 @@ mod pointer {
         // 标题栏只在本桌面没有服务端装饰时出现，测试里默认是显示的。
         let m0 = Tokens::detect().metrics;
         let (head, gap, btn) = (26.0f32, 2.0f32, 38.0f32);
-        for i in 0..3 {
+        let page_count = ui.get_groups().row_count() as i32;
+        assert!(page_count >= 4, "应有输入法/外观/按应用/诊断至少四个分组");
+        for i in 0..page_count {
             ui.set_current(0);
             let y = m0.title_h + m0.pad + head + gap + (btn + gap) * i as f32 + btn / 2.0;
             click(&ui, 84.0, y);
@@ -1075,7 +1078,13 @@ mod pointer {
         let doc = SettingsDoc::load();
         let mut m = FormModel::build(&doc, &Diag::default());
         m.refresh_visibility();
+        let appearance_page = m
+            .groups
+            .iter()
+            .position(|g| g.id == "appearance")
+            .expect("缺少外观分组") as i32;
         let (_w, ui, q) = setup(&m);
+        ui.set_current(appearance_page);
 
         // 「布局」是外观页第一行，分段控件靠右。不写死 y：横向扫过整行，
         // 收集点出来的值，再和 schema 里的三个选项对账。
